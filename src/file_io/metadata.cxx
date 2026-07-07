@@ -70,13 +70,14 @@ root::Task<void> FileReader::async_unlink(
 	int dir_fd,
 	std::string path,
 	int flags) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto path_owner = std::make_shared<std::string>(std::move(path));
+	auto path_owner = std::make_unique<std::string>(std::move(path));
 	sqe.prep_unlinkat(conflux::uring::SqeFd{dir_fd}, path_owner->c_str(), flags);
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [path_owner](IoResult) mutable {});
+	auto [slot, gen] =
+		reserve_bridge_direct<void>(std::move(src), [path_owner = std::move(path_owner)](IoResult) mutable {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -87,18 +88,18 @@ root::Task<void> FileReader::async_rename(
 	int new_dir_fd,
 	std::string new_path,
 	unsigned flags) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto paths = std::make_shared<std::pair<std::string, std::string>>(std::move(old_path), std::move(new_path));
+	auto paths = std::make_unique<std::pair<std::string, std::string>>(std::move(old_path), std::move(new_path));
 	sqe.prep_renameat(
 		conflux::uring::SqeFd{old_dir_fd},
 		paths->first.c_str(),
 		conflux::uring::SqeFd{new_dir_fd},
 		paths->second.c_str(),
 		flags);
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [paths](IoResult) mutable {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [paths = std::move(paths)](IoResult) mutable {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -107,13 +108,14 @@ root::Task<void> FileReader::async_mkdirat(
 	int dir_fd,
 	std::string path,
 	mode_t mode) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto path_owner = std::make_shared<std::string>(std::move(path));
+	auto path_owner = std::make_unique<std::string>(std::move(path));
 	sqe.prep_mkdirat(conflux::uring::SqeFd{dir_fd}, path_owner->c_str(), mode);
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [path_owner](IoResult) mutable {});
+	auto [slot, gen] =
+		reserve_bridge_direct<void>(std::move(src), [path_owner = std::move(path_owner)](IoResult) mutable {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -122,13 +124,13 @@ root::Task<void> FileReader::async_symlinkat(
 	std::string target,
 	int new_dir_fd,
 	std::string link_path) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto paths = std::make_shared<std::pair<std::string, std::string>>(std::move(target), std::move(link_path));
+	auto paths = std::make_unique<std::pair<std::string, std::string>>(std::move(target), std::move(link_path));
 	sqe.prep_symlinkat(paths->first.c_str(), conflux::uring::SqeFd{new_dir_fd}, paths->second.c_str());
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [paths](IoResult) mutable {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [paths = std::move(paths)](IoResult) mutable {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -152,18 +154,18 @@ root::Task<void> FileReader::async_linkat(
 	int new_dir_fd,
 	std::string new_path,
 	int flags) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto paths = std::make_shared<std::pair<std::string, std::string>>(std::move(old_path), std::move(new_path));
+	auto paths = std::make_unique<std::pair<std::string, std::string>>(std::move(old_path), std::move(new_path));
 	sqe.prep_linkat(
 		conflux::uring::SqeFd{old_dir_fd},
 		paths->first.c_str(),
 		conflux::uring::SqeFd{new_dir_fd},
 		paths->second.c_str(),
 		flags);
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [paths](IoResult) mutable {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [paths = std::move(paths)](IoResult) mutable {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
