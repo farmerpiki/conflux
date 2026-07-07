@@ -1,7 +1,7 @@
 # T2-C: Dedicated IOPOLL Ring for Storage I/O
 
 Date: 2026-05-10
-Status: open TODO — storage-only primitive landed; HTTP/static integration remains benchmark-gated
+Status: historical proposal; storage-only primitive landed and HTTP/static integration remains benchmark-gated in `todo/io_uring_remaining.md`
 Branch: `uring/iopoll-static-evidence`
 State note: historical implementation rationale plus deferred evidence gate.
 Effort: primitive landed; remaining consumer work depends on storage/static benchmark evidence
@@ -255,7 +255,8 @@ Implemented primitive criteria:
 4. [x] Graceful fallback if IOPOLL ring creation or fixed-buffer setup fails.
 5. [x] `read_nocache_fixed` used for storage reads, not plain `read_fixed`.
 
-Still open for HTTP/static consumer integration:
+Historical HTTP/static consumer checklist retained as rationale; live branch
+selection is `todo/io_uring_remaining.md`:
 
 6. [ ] Per-device `EINVAL`/`EOPNOTSUPP` negative cache and diagnostic policy.
 7. [ ] File-ring pumping model that cannot stall behind `submit_and_wait(&socket_ring, 1)` when used by HTTP/server code.
@@ -284,15 +285,11 @@ Benchmark must prove the file ring was exercised:
 Hypothesis: 10–30% throughput improvement for direct-read storage workloads
 on NVMe. Must pass --compare-bins non-regression.
 
-## Remaining Implementation Order
+## Historical Remaining Implementation Order
 
-- [ ] Add a storage/static benchmark that proves `O_DIRECT + read_nocache_fixed` is the bottleneck on target hardware.
-- [ ] Design buffer ownership/release across file thread and socket ring thread for HTTP consumers.
-- [ ] Design cancellation/late-completion rules (conn_gen token, fd lifetime).
-- [ ] Add file-ring thread or explicit pump integration with coalesced owner-ring wakeup.
-- [ ] Add cross-thread completion delivery back to owner ring.
-- [ ] Add direct-read static path only after standalone storage benchmark wins.
-- [ ] Test TLS static serving without kTLS.
+Live HTTP/static IOPOLL adoption remains evidence-gated in
+`todo/io_uring_remaining.md`. Do not use this historical order as branch
+selection.
 
 ## Priority
 

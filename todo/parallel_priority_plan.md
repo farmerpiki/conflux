@@ -11,10 +11,6 @@ historical planning notes.
 - None. Current work is tracked by the component TODO files rather than by
   parallel implementation branches.
 
-## Component Cleanup
-
-- Deferred release gate: full compiler/test/example/package matrix before tagging.
-
 ## Explicit Non-Branches
 
 - Performance proof repository and final public proof capture are out of scope.

@@ -9,7 +9,8 @@ replacement for the release checklist.
 - `json`
 - `file_io_sync`
 - `http` and runtime-facing components such as `work` only from real-liburing installs
-- `db` only when DB is enabled and libpq is available
+- `pg` only when DB is enabled, libpq and real liburing/runtime support are
+  available, and the matching DB evidence lane is attached
 
 ## Interface Modes
 
@@ -36,6 +37,10 @@ and `http`; consumers must be able to find `liburing` through `pkg-config`.
 DB-off installs must not ship generated `db`/`pg` headers and must not advertise
 `db` or `pg` package components.
 
+DB-on installs may publish the `pg` package component when libpq and real
+liburing/runtime support are available and the selected release evidence includes
+the `release-pg` lane. `db` is not an advertised preview package component.
+
 ## Toolchain Baseline
 
 Current prerelease support lanes use CMake 4.2+ with Ninja and the checked-in
@@ -58,10 +63,11 @@ via node/python3), HTTP throughput benchmarks (4 workloads, 6 rounds, recorded
 under source-equivalent commit `6466c3cb`), JSON throughput benchmarks (6 rounds,
 3 compilers: clang/gcc/gcc16), Docker conformance (h2spec/wstest/spectral).
 
-Not attached in this preview: HTTP/2 multiplexing /
+Not attached in this preview: `release-pg` PostgreSQL integration/pipeline
+evidence, DB-on generated-header artifact staging, HTTP/2 multiplexing /
 WebSocket throughput / static file benchmarks, exact-commit formal HTTP
-benchmark proof, formal JSON benchmark proof (public JSON benchmark proof
-with full benchmark-schema is not in this preview).
+benchmark proof, formal JSON benchmark proof (public JSON benchmark proof with
+full benchmark-schema is not in this preview).
 
 Third-party protocol conformance (h2spec/wstest/spectral) is attached via
 Docker in `conflux_evidence/conformance-docker/`. external OpenAPI validation

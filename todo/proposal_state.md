@@ -28,6 +28,12 @@ active implementation TODOs:
   tests, and storage-read benchmark gate landed; HTTP/static adoption remains
   evidence-gated in `todo/io_uring_remaining.md`.
 
+| Status | Branch | Historical proposal |
+|---|---|---|
+| DONE | `work/composable-race` | `proposals/conflux_composable_race_full_proposal.md` |
+| DONE | `simd/dispatch-independence-stage1` | `proposals/simd_dispatch_independence_stage1_proposal.md` |
+| DONE | `uring/iopoll-static-evidence` | `proposals/t2_c_iopoll_ring_proposal.md` |
+
 ## Active Cleanup TODOs
 
 | Area | TODO state |

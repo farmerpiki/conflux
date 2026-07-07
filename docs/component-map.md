@@ -81,7 +81,7 @@ consumers request the package component and link the exported target.
 | `import conflux.net.app;` | `conflux_http_app` | `http_app` | `conflux::http_app` | Built by HTTP app/server feature bundles. |
 | `import conflux.work;` | `conflux_work` | `work` | `conflux::work` | Runtime feature bundles; requires runtime support. |
 | `import conflux.uring;` | `conflux_uring` | `uring` | `conflux::uring` | Runtime feature bundles; requires liburing. |
-| `import conflux.pg;` | `conflux_pg` | `pg` | `conflux::pg` | Built when DB support is enabled and release evidence includes PG. |
+| `import conflux.pg;` | `conflux_pg` | `pg` | `conflux::pg` | Built when DB support and runtime dependencies are enabled; advertise only when release evidence includes PG. |
 
 The full component reference below is the broader import-to-target map. The
 machine-readable source of truth is `cmake/ConfluxComponentRegistry.cmake`.

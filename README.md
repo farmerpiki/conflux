@@ -164,7 +164,8 @@ setup.
   optional reflection and standard-SIMD targets are C++26-gated.
 - Runtime and benchmark evidence are release artifacts, not tracked source-tree
   payloads.
-- DB examples require DB support enabled and usable libpq headers.
+- DB examples require DB support enabled, usable libpq headers, and real
+  liburing/runtime support.
 - Preview APIs may still break before v1.
 
 ## License

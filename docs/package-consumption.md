@@ -107,7 +107,9 @@ flags unless the package metadata declares that CPU baseline.
   configure found real `liburing` and consumers can find it through
   `pkg-config`.
 - DB-off install: no generated DB headers and no `db` / `pg` package contract.
-- DB-on install: `db` is available only when libpq headers/library are found.
+- DB-on install: `pg` is available only when libpq headers/library and real
+  liburing/runtime support are found and the producer build includes the `pg`
+  component. `db` is not an advertised preview package component.
 - `MODULE_INTERFACE` is the prerelease primary interface.
 - `HEADER_INTERFACE` exists for generated release artifacts and compatibility.
 

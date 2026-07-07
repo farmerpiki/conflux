@@ -104,6 +104,10 @@ scripts/stage-release-artifacts.sh \
   --no-tarball
 ```
 
+The default generated-header artifact staging path is DB-off. Treat `release-pg`
+as a DB package-smoke/pre-evidence lane until DB-on artifact staging is selected
+with a LIBPQ producer build.
+
 Installed liburing-free package smoke from outside the source tree. This is the
 required generated-header artifact lane for dependency-light installs and does
 not publish runtime-facing/http package components.

@@ -11,9 +11,10 @@ repository.
   standard-SIMD targets are C++26-gated.
 - Runtime-facing components require a host that can configure and run against
   real liburing.
-- DB examples and generated DB headers require `CONFLUX_POSTGRES_PROVIDER=LIBPQ`, libpq
-  headers, and the `conflux_pg` target. When DB is disabled, DB examples and
-  DB headers are skipped even if libpq is installed on the host.
+- DB examples and generated DB headers require `CONFLUX_POSTGRES_PROVIDER=LIBPQ`,
+  libpq headers, real liburing/runtime support, and the `conflux_pg` target.
+  When DB is disabled, DB examples and DB headers are skipped even if libpq is
+  installed on the host.
 - Header-interface package smoke is a generated compatibility-artifact lane and
   should not require import-std discovery. It is not the design center for new
   API work and is best-effort outside the component/toolchain matrix covered by
