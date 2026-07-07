@@ -10,14 +10,14 @@ namespace conflux::file_io {
 root::Task<void> FileReader::async_fsync(
 	FileHandle const &fh,
 	bool data_only) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
 	visit_fd(fh, [&](RingFd auto fd) {
 		sqe.prep_fsync(fd, conflux::uring::FsyncFlags{data_only ? IORING_FSYNC_DATASYNC : 0U});
 	});
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -27,12 +27,12 @@ root::Task<void> FileReader::async_fallocate(
 	int mode,
 	std::uint64_t offset,
 	std::uint64_t len) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
 	visit_fd(fh, [&](RingFd auto fd) { sqe.prep_fallocate(fd, static_cast<std::uint32_t>(mode), offset, len); });
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -42,12 +42,12 @@ root::Task<void> FileReader::async_fadvise(
 	std::uint64_t offset,
 	std::uint32_t len,
 	int advice) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
 	visit_fd(fh, [&](RingFd auto fd) { sqe.prep_fadvise(fd, offset, len, static_cast<std::uint32_t>(advice)); });
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -56,12 +56,12 @@ root::Task<void> FileReader::async_madvise(
 	void *addr,
 	std::uint32_t length,
 	int advice) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
 	sqe.prep_madvise(addr, length, static_cast<std::uint32_t>(advice));
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -136,12 +136,12 @@ root::Task<void> FileReader::async_symlinkat(
 root::Task<void> FileReader::async_ftruncate(
 	FileHandle const &fh,
 	std::uint64_t length) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
 	visit_fd(fh, [&](RingFd auto fd) { sqe.prep_ftruncate(fd, static_cast<std::int64_t>(length)); });
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -173,12 +173,12 @@ root::Task<void> FileReader::async_sync_file_range(
 	std::uint64_t offset,
 	unsigned len,
 	int flags) {
-	auto [task, shared_src, sqe] = prepare_sqe<void>();
+	auto [task, src, sqe] = prepare_sqe_direct<void>();
 	if (!sqe) {
 		return std::move(task);
 	}
 	visit_fd(fh, [&](RingFd auto fd) { sqe.prep_sync_file_range(fd, len, offset, flags); });
-	auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+	auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
