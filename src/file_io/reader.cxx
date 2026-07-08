@@ -231,17 +231,19 @@ public:
 		std::string path,
 		int flags = 0,
 		unsigned mask = STATX_BASIC_STATS) {
-		auto [task, shared_src, sqe] = prepare_sqe<conflux::file_io_sync::FileStat>();
+		auto [task, src, sqe] = prepare_sqe_direct<conflux::file_io_sync::FileStat>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto path_owner = std::shared_ptr<std::string>{new std::string(std::move(path))};
-		auto stx_owner = std::shared_ptr<struct statx>{new struct statx()};
+		auto path_owner = std::make_unique<std::string>(std::move(path));
+		auto stx_owner = std::make_unique<struct statx>();
 		sqe.prep_statx(dir_fd, path_owner->c_str(), flags, mask, stx_owner.get());
-		auto [slot, gen] = completions_->reserve([shared_src, path_owner, stx_owner](IoResult r) mutable {
+		auto [slot, gen] = completions_->reserve([src = std::move(src),
+												  path_owner = std::move(path_owner),
+												  stx_owner = std::move(stx_owner)](IoResult r) mutable {
 			try {
 				if (r.res < 0) {
-					auto _ = shared_src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: statx"}));
+					auto _ = src.try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: statx"}));
 					return;
 				}
 				auto const &s = *stx_owner;
@@ -252,8 +254,8 @@ public:
 					.dev = (static_cast<std::uint64_t>(s.stx_dev_major) << 32U) | s.stx_dev_minor,
 					.ino = s.stx_ino,
 					.mode = s.stx_mode};
-				auto _ = shared_src->try_set_value({out});
-			} catch (...) { auto _ = shared_src->try_set_exception(std::current_exception()); }
+				auto _ = src.try_set_value(root::Success<conflux::file_io_sync::FileStat>{out});
+			} catch (...) { auto _ = src.try_set_exception(std::current_exception()); }
 		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
@@ -388,20 +390,20 @@ public:
 	// Create a pipe asynchronously. Returns (read_fd, write_fd) on success.
 	[[nodiscard]] root::Task<std::pair<int, int>> async_pipe(
 		int pipe_flags = O_CLOEXEC | O_NONBLOCK) {
-		auto [task, shared_src, sqe] = prepare_sqe<std::pair<int, int>>();
+		auto [task, src, sqe] = prepare_sqe_direct<std::pair<int, int>>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto fds = std::shared_ptr<std::array<int, 2>>{new std::array<int, 2>{-1, -1}};
+		auto fds = std::make_unique<std::array<int, 2>>(std::array<int, 2>{-1, -1});
 		sqe.prep_pipe(fds->data(), pipe_flags);
-		auto [slot, gen] = completions_->reserve([shared_src, fds](IoResult r) mutable {
+		auto [slot, gen] = completions_->reserve([src = std::move(src), fds = std::move(fds)](IoResult r) mutable {
 			try {
 				if (r.res < 0) {
-					auto _ = shared_src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: pipe"}));
+					auto _ = src.try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: pipe"}));
 					return;
 				}
-				auto _ = shared_src->try_set_value({std::make_pair((*fds)[0], (*fds)[1])});
-			} catch (...) { auto _ = shared_src->try_set_exception(std::current_exception()); }
+				auto _ = src.try_set_value(root::Success<std::pair<int, int>>{std::make_pair((*fds)[0], (*fds)[1])});
+			} catch (...) { auto _ = src.try_set_exception(std::current_exception()); }
 		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
@@ -411,15 +413,16 @@ public:
 		FileHandle const &fh,
 		sockaddr_storage addr,
 		socklen_t addrlen) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto addr_owner = std::shared_ptr<sockaddr_storage>{new sockaddr_storage(addr)};
+		auto addr_owner = std::make_unique<sockaddr_storage>(addr);
 		visit_fd(fh, [&](RingFd auto fd) {
 			sqe.prep_bind(fd, reinterpret_cast<sockaddr *>(addr_owner.get()), addrlen);
 		});
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [addr_owner](IoResult) mutable {});
+		auto [slot, gen] =
+			reserve_bridge_direct<void>(std::move(src), [addr_owner = std::move(addr_owner)](IoResult) mutable {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -753,13 +756,13 @@ public:
 	[[nodiscard]] root::Task<void> async_futex_waitv(
 		std::vector<futex_waitv> waiters,
 		unsigned flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto wv = std::shared_ptr<std::vector<futex_waitv>>{new std::vector<futex_waitv>(std::move(waiters))};
+		auto wv = std::make_unique<std::vector<futex_waitv>>(std::move(waiters));
 		sqe.prep_futex_waitv(wv->data(), static_cast<std::uint32_t>(wv->size()), flags);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [wv](IoResult) mutable {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [wv = std::move(wv)](IoResult) mutable {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -814,15 +817,16 @@ public:
 		FileHandle const &fh,
 		sockaddr_storage addr,
 		socklen_t addrlen) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto addr_owner = std::shared_ptr<sockaddr_storage>{new sockaddr_storage(addr)};
+		auto addr_owner = std::make_unique<sockaddr_storage>(addr);
 		visit_fd(fh, [&](RingFd auto fd) {
 			sqe.prep_connect(fd, reinterpret_cast<sockaddr *>(addr_owner.get()), addrlen);
 		});
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [addr_owner](IoResult) mutable {});
+		auto [slot, gen] =
+			reserve_bridge_direct<void>(std::move(src), [addr_owner = std::move(addr_owner)](IoResult) mutable {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -892,15 +896,16 @@ public:
 		void const *buf,
 		std::size_t len,
 		int flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<std::size_t>();
+		auto [task, src, sqe] = prepare_sqe_direct<std::size_t>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		visit_fd(fh, [&](RingFd auto fd) {
 			sqe.prep_send(fd, buf, len, conflux::uring::MsgFlags{static_cast<unsigned>(flags)});
 		});
-		auto [slot, gen] =
-			reserve_bridge<std::size_t>(shared_src, [](IoResult r) { return static_cast<std::size_t>(r.res); });
+		auto [slot, gen] = reserve_bridge_direct<std::size_t>(std::move(src), [](IoResult r) {
+			return static_cast<std::size_t>(r.res);
+		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -910,15 +915,16 @@ public:
 		void *buf,
 		std::size_t len,
 		int flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<std::size_t>();
+		auto [task, src, sqe] = prepare_sqe_direct<std::size_t>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		visit_fd(fh, [&](RingFd auto fd) {
 			sqe.prep_recv(fd, buf, len, conflux::uring::MsgFlags{static_cast<unsigned>(flags)});
 		});
-		auto [slot, gen] =
-			reserve_bridge<std::size_t>(shared_src, [](IoResult r) { return static_cast<std::size_t>(r.res); });
+		auto [slot, gen] = reserve_bridge_direct<std::size_t>(std::move(src), [](IoResult r) {
+			return static_cast<std::size_t>(r.res);
+		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -927,13 +933,14 @@ public:
 		FileHandle const &fh,
 		msghdr const *msg,
 		unsigned flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<std::size_t>();
+		auto [task, src, sqe] = prepare_sqe_direct<std::size_t>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		visit_fd(fh, [&](RingFd auto fd) { sqe.prep_sendmsg(fd, msg, conflux::uring::MsgFlags{flags}); });
-		auto [slot, gen] =
-			reserve_bridge<std::size_t>(shared_src, [](IoResult r) { return static_cast<std::size_t>(r.res); });
+		auto [slot, gen] = reserve_bridge_direct<std::size_t>(std::move(src), [](IoResult r) {
+			return static_cast<std::size_t>(r.res);
+		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -942,13 +949,14 @@ public:
 		FileHandle const &fh,
 		msghdr *msg,
 		unsigned flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<std::size_t>();
+		auto [task, src, sqe] = prepare_sqe_direct<std::size_t>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		visit_fd(fh, [&](RingFd auto fd) { sqe.prep_recvmsg(fd, msg, conflux::uring::MsgFlags{flags}); });
-		auto [slot, gen] =
-			reserve_bridge<std::size_t>(shared_src, [](IoResult r) { return static_cast<std::size_t>(r.res); });
+		auto [slot, gen] = reserve_bridge_direct<std::size_t>(std::move(src), [](IoResult r) {
+			return static_cast<std::size_t>(r.res);
+		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -960,12 +968,12 @@ public:
 		int nr,
 		int bgid,
 		int bid = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		sqe.prep_provide_buffers(addr, len, nr, conflux::uring::BufGroupId{static_cast<std::uint16_t>(bgid)}, bid);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -973,12 +981,12 @@ public:
 	[[nodiscard]] root::Task<void> async_remove_buffers(
 		int nr,
 		int bgid) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		sqe.prep_remove_buffers(nr, conflux::uring::BufGroupId{static_cast<std::uint16_t>(bgid)});
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -989,12 +997,12 @@ public:
 		int *fds,
 		unsigned nr_fds,
 		int offset = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		sqe.prep_files_update(fds, nr_fds, offset);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1004,12 +1012,12 @@ public:
 		int fd,
 		int op,
 		epoll_event const *ev = nullptr) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		sqe.prep_epoll_ctl(conflux::uring::SqeFd{epfd}, conflux::uring::SqeFd{fd}, op, ev);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1020,12 +1028,12 @@ public:
 		epoll_event *events,
 		int maxevents,
 		unsigned flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<int>();
+		auto [task, src, sqe] = prepare_sqe_direct<int>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		sqe.prep_epoll_wait(conflux::uring::SqeFd{epfd}, events, static_cast<std::uint32_t>(maxevents), flags);
-		auto [slot, gen] = reserve_bridge<int>(shared_src, [](IoResult r) { return r.res; });
+		auto [slot, gen] = reserve_bridge_direct<int>(std::move(src), [](IoResult r) { return r.res; });
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1055,11 +1063,11 @@ public:
 		int flags,
 		sockaddr_storage addr,
 		socklen_t addrlen) {
-		auto [task, shared_src, sqe] = prepare_sqe<std::size_t>();
+		auto [task, src, sqe] = prepare_sqe_direct<std::size_t>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto sa = std::shared_ptr<sockaddr_storage>{new sockaddr_storage(addr)};
+		auto sa = std::make_unique<sockaddr_storage>(addr);
 		visit_fd(fh, [&](RingFd auto fd) {
 			sqe.prep_sendto(
 				fd,
@@ -1069,7 +1077,7 @@ public:
 				reinterpret_cast<sockaddr *>(sa.get()),
 				addrlen);
 		});
-		auto [slot, gen] = reserve_bridge<std::size_t>(shared_src, [sa](IoResult r) mutable {
+		auto [slot, gen] = reserve_bridge_direct<std::size_t>(std::move(src), [sa = std::move(sa)](IoResult r) mutable {
 			return static_cast<std::size_t>(r.res);
 		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
@@ -1129,13 +1137,13 @@ public:
 		int dir_fd,
 		std::string path,
 		int flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto p = std::shared_ptr<std::string>{new std::string(std::move(path))};
+		auto p = std::make_unique<std::string>(std::move(path));
 		sqe.prep_unlinkat(conflux::uring::SqeFd{dir_fd}, p->c_str(), flags);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [p](IoResult) mutable {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [p = std::move(p)](IoResult) mutable {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1146,19 +1154,18 @@ public:
 		int new_dir_fd,
 		std::string new_path,
 		unsigned flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto paths = std::shared_ptr<std::pair<std::string, std::string>>{
-			new std::pair<std::string, std::string>(std::move(old_path), std::move(new_path))};
+		auto paths = std::make_unique<std::pair<std::string, std::string>>(std::move(old_path), std::move(new_path));
 		sqe.prep_renameat(
 			conflux::uring::SqeFd{old_dir_fd},
 			paths->first.c_str(),
 			conflux::uring::SqeFd{new_dir_fd},
 			paths->second.c_str(),
 			flags);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [paths](IoResult) mutable {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [paths = std::move(paths)](IoResult) mutable {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1166,13 +1173,13 @@ public:
 	[[nodiscard]] root::Task<void> async_mkdir(
 		std::string path,
 		mode_t mode = 0755) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto p = std::shared_ptr<std::string>{new std::string(std::move(path))};
+		auto p = std::make_unique<std::string>(std::move(path));
 		sqe.prep_mkdir(p->c_str(), mode);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [p](IoResult) mutable {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [p = std::move(p)](IoResult) mutable {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1188,13 +1195,14 @@ public:
 		int type,
 		int protocol,
 		unsigned flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<FileHandle>();
+		auto [task, src, sqe] = prepare_sqe_direct<FileHandle>();
 		if (!sqe) {
 			return std::move(task);
 		}
 		sqe.prep_socket_direct_alloc(domain, type, protocol, flags);
-		auto [slot, gen] =
-			reserve_bridge<FileHandle>(shared_src, [](IoResult r) { return FileHandle::from_direct_slot(r.res); });
+		auto [slot, gen] = reserve_bridge_direct<FileHandle>(std::move(src), [](IoResult r) {
+			return FileHandle::from_direct_slot(r.res);
+		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1213,7 +1221,7 @@ public:
 		int source_fd,
 		std::uint64_t data = 0,
 		unsigned flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
@@ -1222,7 +1230,7 @@ public:
 			conflux::uring::SqeFd{source_fd},
 			conflux::uring::UserData{data},
 			conflux::uring::MsgRingFlags{flags});
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}
@@ -1232,23 +1240,20 @@ public:
 	[[nodiscard]] root::Task<std::pair<int, int>> async_pipe_direct(
 		unsigned file_index = IORING_FILE_INDEX_ALLOC,
 		int pipe_flags = O_CLOEXEC | O_NONBLOCK) {
-		auto [task, shared_src, sqe] = prepare_sqe<std::pair<int, int>>();
+		auto [task, src, sqe] = prepare_sqe_direct<std::pair<int, int>>();
 		if (!sqe) {
 			return std::move(task);
 		}
-		auto fds = std::shared_ptr<std::array<int, 2>>{
-			new std::array<int, 2>{-1, -1}
-        };
+		auto fds = std::make_unique<std::array<int, 2>>(std::array<int, 2>{-1, -1});
 		sqe.prep_pipe_direct(fds->data(), pipe_flags, conflux::uring::DirectSlot{file_index});
-		auto [slot, gen] = completions_->reserve([shared_src, fds](IoResult r) mutable {
+		auto [slot, gen] = completions_->reserve([src = std::move(src), fds = std::move(fds)](IoResult r) mutable {
 			try {
 				if (r.res < 0) {
-					auto _ =
-						shared_src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: pipe_direct"}));
+					auto _ = src.try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: pipe_direct"}));
 					return;
 				}
-				auto _ = shared_src->try_set_value({std::make_pair((*fds)[0], (*fds)[1])});
-			} catch (...) { auto _ = shared_src->try_set_exception(std::current_exception()); }
+				auto _ = src.try_set_value(root::Success<std::pair<int, int>>{std::make_pair((*fds)[0], (*fds)[1])});
+			} catch (...) { auto _ = src.try_set_exception(std::current_exception()); }
 		});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
@@ -1261,7 +1266,7 @@ public:
 		std::uint64_t data,
 		unsigned flags = 0,
 		unsigned cqe_flags = 0) {
-		auto [task, shared_src, sqe] = prepare_sqe<void>();
+		auto [task, src, sqe] = prepare_sqe_direct<void>();
 		if (!sqe) {
 			return std::move(task);
 		}
@@ -1271,7 +1276,7 @@ public:
 			conflux::uring::UserData{data},
 			conflux::uring::MsgRingFlags{flags},
 			cqe_flags);
-		auto [slot, gen] = reserve_bridge<void>(shared_src, [](IoResult) {});
+		auto [slot, gen] = reserve_bridge_direct<void>(std::move(src), [](IoResult) {});
 		io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 		return std::move(task);
 	}

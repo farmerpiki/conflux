@@ -50,21 +50,22 @@ root::Task<FileHandle> FileReader::async_open(
 	std::string path,
 	int flags,
 	mode_t mode) {
-	auto [task, shared_src, sqe] = prepare_sqe<FileHandle>();
+	auto [task, src, sqe] = prepare_sqe_direct<FileHandle>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto path_owner = std::make_shared<std::string>(std::move(path));
+	auto path_owner = std::make_unique<std::string>(std::move(path));
 	sqe.prep_openat(conflux::uring::SqeFd{dir_fd}, path_owner->c_str(), flags, mode);
-	auto [slot, gen] = completions_->reserve([shared_src, path_owner](IoResult r) mutable {
-		try {
-			if (r.res < 0) {
-				auto _ = shared_src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: open"}));
-				return;
-			}
-			auto _ = shared_src->try_set_value({FileHandle::from_fd(r.res)});
-		} catch (...) { auto _ = shared_src->try_set_exception(std::current_exception()); }
-	});
+	auto [slot, gen] =
+		completions_->reserve([src = std::move(src), path_owner = std::move(path_owner)](IoResult r) mutable {
+			try {
+				if (r.res < 0) {
+					auto _ = src.try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: open"}));
+					return;
+				}
+				auto _ = src.try_set_value(root::Success<FileHandle>{FileHandle::from_fd(r.res)});
+			} catch (...) { auto _ = src.try_set_exception(std::current_exception()); }
+		});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -111,14 +112,15 @@ root::Task<FileHandle> FileReader::async_openat2(
 	int dir_fd,
 	std::string path,
 	open_how how) {
-	auto [task, shared_src, sqe] = prepare_sqe<FileHandle>();
+	auto [task, src, sqe] = prepare_sqe_direct<FileHandle>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto ctx = std::make_shared<std::pair<std::string, open_how>>(std::move(path), how);
+	auto ctx = std::make_unique<std::pair<std::string, open_how>>(std::move(path), how);
 	sqe.prep_openat2(conflux::uring::SqeFd{dir_fd}, ctx->first.c_str(), &ctx->second);
-	auto [slot, gen] =
-		reserve_bridge<FileHandle>(shared_src, [ctx](IoResult r) mutable { return FileHandle::from_fd(r.res); });
+	auto [slot, gen] = reserve_bridge_direct<FileHandle>(std::move(src), [ctx = std::move(ctx)](IoResult r) mutable {
+		return FileHandle::from_fd(r.res);
+	});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -128,19 +130,20 @@ root::Task<FileHandle> FileReader::async_openat2_direct(
 	std::string path,
 	open_how how,
 	unsigned file_index) {
-	auto [task, shared_src, sqe] = prepare_sqe<FileHandle>();
+	auto [task, src, sqe] = prepare_sqe_direct<FileHandle>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto ctx = std::make_shared<std::pair<std::string, open_how>>(std::move(path), how);
+	auto ctx = std::make_unique<std::pair<std::string, open_how>>(std::move(path), how);
 	sqe.prep_openat2_direct(
 		conflux::uring::SqeFd{dir_fd},
 		ctx->first.c_str(),
 		&ctx->second,
 		conflux::uring::DirectSlot{file_index});
-	auto [slot, gen] = reserve_bridge<FileHandle>(shared_src, [ctx, file_index](IoResult) mutable {
-		return FileHandle::from_direct_slot(static_cast<int>(file_index));
-	});
+	auto [slot, gen] =
+		reserve_bridge_direct<FileHandle>(std::move(src), [ctx = std::move(ctx), file_index](IoResult) mutable {
+			return FileHandle::from_direct_slot(static_cast<int>(file_index));
+		});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }
@@ -151,21 +154,22 @@ root::Task<FileHandle> FileReader::async_openat_direct(
 	int flags,
 	mode_t mode,
 	unsigned file_index) {
-	auto [task, shared_src, sqe] = prepare_sqe<FileHandle>();
+	auto [task, src, sqe] = prepare_sqe_direct<FileHandle>();
 	if (!sqe) {
 		return std::move(task);
 	}
-	auto p = std::make_shared<std::string>(std::move(path));
+	auto p = std::make_unique<std::string>(std::move(path));
 	sqe.prep_openat_direct(
 		conflux::uring::SqeFd{dir_fd},
 		p->c_str(),
 		flags,
 		mode,
 		conflux::uring::DirectSlot{file_index});
-	auto [slot, gen] = reserve_bridge<FileHandle>(shared_src, [p, file_index](IoResult r) mutable {
-		int const s = (file_index == IORING_FILE_INDEX_ALLOC) ? r.res : static_cast<int>(file_index);
-		return FileHandle::from_direct_slot(s);
-	});
+	auto [slot, gen] =
+		reserve_bridge_direct<FileHandle>(std::move(src), [p = std::move(p), file_index](IoResult r) mutable {
+			int const s = (file_index == IORING_FILE_INDEX_ALLOC) ? r.res : static_cast<int>(file_index);
+			return FileHandle::from_direct_slot(s);
+		});
 	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
 	return std::move(task);
 }

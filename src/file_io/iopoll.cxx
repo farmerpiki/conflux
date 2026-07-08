@@ -51,21 +51,19 @@ export class IopollFileReader {
 	root::Task<T> fail(
 		int err,
 		char const *message) const {
-		auto [task, raw_src] = root::make_task_source<T>(root::SubmitOptions{.enable_cancellation = false});
-		auto shared_src = std::shared_ptr<root::TaskSource<T>>{new root::TaskSource<T>(std::move(raw_src))};
-		auto _ = shared_src->try_set_exception(std::make_exception_ptr(IoError{err, message}));
+		auto [task, src] = root::make_task_source<T>(root::SubmitOptions{.enable_cancellation = false});
+		auto _ = src.try_set_exception(std::make_exception_ptr(IoError{err, message}));
 		return std::move(task);
 	}
 
 	[[nodiscard]] root::Task<FileReader::ReadFixedResult> ready_read_result(
 		FixedBuffer buf,
 		std::size_t bytes) const {
-		auto [task, raw_src] =
+		auto [task, src] =
 			root::make_task_source<FileReader::ReadFixedResult>(root::SubmitOptions{.enable_cancellation = false});
-		auto shared_src = std::shared_ptr<root::TaskSource<FileReader::ReadFixedResult>>{
-			new root::TaskSource<FileReader::ReadFixedResult>(std::move(raw_src))};
-		auto _ = shared_src->try_set_value({
-			FileReader::ReadFixedResult{.buffer = std::move(buf), .bytes = bytes}
+		auto _ = src.try_set_value(
+			root::Success<FileReader::ReadFixedResult>{
+				FileReader::ReadFixedResult{.buffer = std::move(buf), .bytes = bytes}
         });
 		return std::move(task);
 	}
@@ -118,17 +116,15 @@ public:
 			aligned_bytes = ((actual_cap + block_size - 1) / block_size) * block_size;
 			aligned_bytes = std::min(aligned_bytes, buf.size());
 		}
-		auto [task, raw_src] =
+		auto [task, src] =
 			root::make_task_source<FileReader::ReadFixedResult>(root::SubmitOptions{.enable_cancellation = false});
-		auto shared_src = std::shared_ptr<root::TaskSource<FileReader::ReadFixedResult>>{
-			new root::TaskSource<FileReader::ReadFixedResult>(std::move(raw_src))};
 		auto *sqe = io_uring_get_sqe(ring_);
 		if (sqe == nullptr) {
-			auto _ = shared_src->try_set_exception(std::make_exception_ptr(IoError{ENOSPC, "file_io: iopoll SQ full"}));
+			auto _ = src.try_set_exception(std::make_exception_ptr(IoError{ENOSPC, "file_io: iopoll SQ full"}));
 			return std::move(task);
 		}
 		unsigned const slot_idx = buf.slot();
-		auto holder = std::make_shared<FixedBuffer>(std::move(buf));
+		auto holder = std::make_unique<FixedBuffer>(std::move(buf));
 		conflux::uring::Sqe sqe_view{sqe};
 		visit_fd(fh, [&](RingFd auto fd) {
 			sqe_view.prep_read_fixed(
@@ -138,19 +134,21 @@ public:
 				offset,
 				conflux::uring::FixedBufIdx{static_cast<int>(slot_idx)});
 		});
-		auto [slot, gen] = completions_->reserve([shared_src, holder, actual_cap](IoResult r) mutable {
-			try {
-				if (r.res < 0) {
-					auto _ = shared_src->try_set_exception(
-						std::make_exception_ptr(IoError{-r.res, "file_io: iopoll read_nocache_fixed"}));
-					return;
-				}
-				std::size_t const bytes = std::min(static_cast<std::size_t>(r.res), actual_cap);
-				auto _ = shared_src->try_set_value({
-					FileReader::ReadFixedResult{.buffer = std::move(*holder), .bytes = bytes}
-                });
-			} catch (...) { auto _ = shared_src->try_set_exception(std::current_exception()); }
-		});
+		auto [slot, gen] =
+			completions_->reserve([src = std::move(src), holder = std::move(holder), actual_cap](IoResult r) mutable {
+				try {
+					if (r.res < 0) {
+						auto _ = src.try_set_exception(
+							std::make_exception_ptr(IoError{-r.res, "file_io: iopoll read_nocache_fixed"}));
+						return;
+					}
+					std::size_t const bytes = std::min(static_cast<std::size_t>(r.res), actual_cap);
+					auto _ = src.try_set_value(
+						root::Success<FileReader::ReadFixedResult>{
+							FileReader::ReadFixedResult{.buffer = std::move(*holder), .bytes = bytes}
+                    });
+				} catch (...) { auto _ = src.try_set_exception(std::current_exception()); }
+			});
 		io_uring_sqe_set_data64(sqe, encode_ud_(slot, gen));
 		return std::move(task);
 	}
