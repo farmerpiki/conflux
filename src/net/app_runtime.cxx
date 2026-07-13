@@ -566,8 +566,8 @@ RunStatus App::run(
 		auto report = validate();
 		if (!report) {
 			auto summary = report.summary();
-			eprintln("http app validation failed:");
-			eprintln(summary);
+			conflux::utils::eprintln("http app validation failed:");
+			conflux::utils::eprintln(summary);
 			return RunStatus::fatal_internal_exception;
 		}
 		cfg_.port = opts.port;
@@ -577,11 +577,11 @@ RunStatus App::run(
 		}
 		return srv.run();
 	} catch (std::exception const &ex) {
-		eprintln("http app run failed:");
-		eprintln(ex.what());
+		conflux::utils::eprintln("http app run failed:");
+		conflux::utils::eprintln(ex.what());
 		return RunStatus::fatal_internal_exception;
 	} catch (...) {
-		eprintln("http app run failed: unknown exception");
+		conflux::utils::eprintln("http app run failed: unknown exception");
 		return RunStatus::fatal_internal_exception;
 	}
 }

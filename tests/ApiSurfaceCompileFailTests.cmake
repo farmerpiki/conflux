@@ -24,6 +24,22 @@ if(TARGET conflux)
         EXPECT "conflux::http" "file")
 
     conflux_add_compile_fail_test(
+        TARGET conflux_api_surface_curated_compile_fail_json_file
+        SOURCE api_surface_curated_compile_fail_json_file.cxx
+        TEST api-surface/curated-hides-json-file
+        LINK conflux conflux_options
+        LABELS build api-surface compile-fail
+        EXPECT "JsonFileStage")
+
+    conflux_add_compile_fail_test(
+        TARGET conflux_api_surface_curated_compile_fail_utils
+        SOURCE api_surface_curated_compile_fail_utils.cxx
+        TEST api-surface/curated-hides-utils
+        LINK conflux conflux_options
+        LABELS build api-surface compile-fail
+        EXPECT "conflux::utils")
+
+    conflux_add_compile_fail_test(
         TARGET conflux_api_surface_extended_compile_fail_iouring
         SOURCE api_surface_extended_compile_fail_iouring.cxx
         TEST api-surface/extended-hides-iouring
@@ -32,12 +48,52 @@ if(TARGET conflux)
         EXPECT "conflux::uring")
 
     conflux_add_compile_fail_test(
+        TARGET conflux_api_surface_extended_compile_fail_crypto
+        SOURCE api_surface_extended_compile_fail_crypto.cxx
+        TEST api-surface/extended-hides-crypto
+        LINK conflux conflux_options
+        LABELS build api-surface compile-fail
+        EXPECT "conflux::crypto")
+
+    conflux_add_compile_fail_test(
+        TARGET conflux_api_surface_extended_compile_fail_file_io_sync
+        SOURCE api_surface_extended_compile_fail_file_io_sync.cxx
+        TEST api-surface/extended-hides-file-io-sync
+        LINK conflux conflux_options
+        LABELS build api-surface compile-fail
+        EXPECT "conflux::file_io_sync")
+
+    conflux_add_compile_fail_test(
         TARGET conflux_api_surface_complete_compile_fail_direct_slot_pool
         SOURCE api_surface_complete_compile_fail_direct_slot_pool.cxx
         TEST api-surface/complete-hides-direct-slot-pool
         LINK conflux conflux_options
         LABELS build api-surface compile-fail
         EXPECT "DirectSlotPool")
+
+    conflux_add_compile_fail_test(
+        TARGET conflux_api_surface_complete_compile_fail_cancel_detail
+        SOURCE api_surface_complete_compile_fail_cancel_detail.cxx
+        TEST api-surface/complete-hides-cancel-detail
+        LINK conflux conflux_options
+        LABELS build api-surface compile-fail
+        EXPECT "ActiveTaskCancelRelay")
+
+    conflux_add_compile_fail_test(
+        TARGET conflux_api_surface_complete_compile_fail_parse_helpers
+        SOURCE api_surface_complete_compile_fail_parse_helpers.cxx
+        TEST api-surface/complete-hides-parse-helpers
+        LINK conflux conflux_options
+        LABELS build api-surface compile-fail
+        EXPECT "ContentLengthParseError")
+
+    conflux_add_compile_fail_test(
+        TARGET conflux_api_surface_complete_compile_fail_socket_coro
+        SOURCE api_surface_complete_compile_fail_socket_coro.cxx
+        TEST api-surface/complete-hides-socket-coro
+        LINK conflux conflux_options
+        LABELS build api-surface compile-fail
+        EXPECT "TcpStream")
 
     conflux_add_compile_fail_test(
         TARGET conflux_crypto_compile_fail_detail

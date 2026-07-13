@@ -2,15 +2,48 @@ export module conflux.complete;
 
 export import conflux.extended;
 
-#if CONFLUX_SURFACE_HAS_URING
-export import conflux.uring;
-export import conflux.uring.completion;
-export import conflux.uring.flow;
-export import conflux.uring.handle;
+#if CONFLUX_SURFACE_HAS_JSON_FILE
+export import conflux.json.file;
 #endif
 
-#if CONFLUX_SURFACE_HAS_URING_TIMEOUT
-export import conflux.uring.timeout;
+#if CONFLUX_SURFACE_HAS_JSON_REFLECT && !CONFLUX_SURFACE_HAS_JSON_REFLECT_PROVIDER
+export import conflux.json.reflect;
+#endif
+
+#if CONFLUX_SURFACE_HAS_JSON_REFLECT_PROVIDER
+export import conflux.json.reflect_provider;
+#endif
+
+#if CONFLUX_SURFACE_HAS_FILE_IO_SYNC
+export import conflux.file_io_sync;
+#endif
+
+#if CONFLUX_SURFACE_HAS_FILE_MAP
+export import conflux.file_map;
+#endif
+
+#if CONFLUX_SURFACE_HAS_CRYPTO
+export import conflux.crypto;
+#endif
+
+#if CONFLUX_SURFACE_HAS_TEMPLATES
+export import conflux.templates;
+#endif
+
+#if CONFLUX_SURFACE_HAS_TEMPLATES_WATCH
+export import conflux.templates.watch;
+#endif
+
+#if CONFLUX_SURFACE_HAS_PROCESS
+export import conflux.process;
+#endif
+
+#if CONFLUX_SURFACE_HAS_DB
+export import conflux.pg;
+#endif
+
+#if CONFLUX_SURFACE_HAS_URING
+export import conflux.uring;
 #endif
 
 #if CONFLUX_SURFACE_HAS_WORK_URING_EXECUTOR
@@ -23,8 +56,6 @@ export import conflux.file_io;
 
 #if CONFLUX_SURFACE_HAS_SOCKET_IO
 export import conflux.socket_io;
-export import conflux.socket_io.blocking;
-export import conflux.socket_io.coro;
 #endif
 
 #if CONFLUX_SURFACE_HAS_DNS
@@ -33,32 +64,6 @@ export import conflux.net.dns;
 
 #if CONFLUX_SURFACE_HAS_DNS_BRIDGE
 export import conflux.dns_bridge;
-#endif
-
-#if CONFLUX_SURFACE_HAS_NET_IO_BUFFER
-export import conflux.net.io_buffer;
-#endif
-
-#if CONFLUX_SURFACE_HAS_NET_CANCEL
-export import conflux.net.cancel;
-#endif
-
-#if CONFLUX_SURFACE_HAS_HTTP_PROTOCOL
-export import conflux.net.http.protocol;
-#endif
-
-#if CONFLUX_SURFACE_HAS_HTTP_PARSE_HELPERS
-export import conflux.net.http.parse_helpers;
-#endif
-
-#if CONFLUX_SURFACE_HAS_HTTP_ROUTER
-export import conflux.net.router_dispatch;
-export import conflux.net.router_match;
-export import conflux.net.router_static;
-#endif
-
-#if CONFLUX_SURFACE_HAS_HTTP_STATIC
-export import conflux.net.http.static_async;
 #endif
 
 #if CONFLUX_SURFACE_HAS_FILE_WATCH

@@ -71,6 +71,8 @@ Profile aggregate exports are guarded by
 [`api-surface-manifest.json`](api-surface-manifest.json). The build
 `api-surface-map` check verifies that this manifest, the aggregate facade module
 sources, this document, and [`component-map.md`](component-map.md) stay in sync.
+The manifest also records exclusions whose absence is checked across the full
+transitive `export import` closure, not only the three facade source files.
 
 | Surface area | Curated | Extended | Complete |
 |---|---:|---:|---:|
@@ -79,11 +81,14 @@ sources, this document, and [`component-map.md`](component-map.md) stay in sync.
 | `conflux.types` | no, pending alias policy | no, pending alias policy | no, pending alias policy |
 | `conflux.http` façade | yes, when built | yes | yes |
 | `conflux.json` normal API | yes, when built | yes | yes |
-| JSON boundary/provider/reflect modules | no | yes, when built | yes |
+| JSON boundary/provider modules | no | yes, when built | yes |
+| JSON file and reflection modules | no | no | yes, when built |
 | `conflux.work` runtime/task primitives | no | yes, when built | yes |
-| sync file helpers and mapped-file helpers | no | yes, when built | yes |
+| sync file helpers and mapped-file helpers | no | no | yes, when built |
 | auth/policy/observability/OpenAPI handler/vhost customization | no | yes, when built | yes |
-| raw `io_uring`, generic io_uring executor, socket/file async I/O, protocol/parser/router internals | no | no | yes, when built |
+| crypto, templates, process, and PostgreSQL component roots | no | no | yes, when built |
+| raw `io_uring`, generic io_uring executor, socket/file async I/O, DNS, file-watch, and SMTP roots | no | no | yes, when built |
+| protocol/parser/router and component implementation leaves | no | no | no, explicit imports only |
 | private detail modules, partitions, tests, benches, generated glue | no | no | no |
 
 `complete` means complete documented public surface, not private internals.
@@ -92,9 +97,9 @@ Manifest-tracked exports:
 
 | Profile | Exported aggregate modules |
 |---|---|
-| `curated` | `conflux.features`, `conflux.http`, `conflux.json`, `conflux.json.file` |
-| `extended` | `conflux.curated`, `conflux.work`, `conflux.file_io_sync`, `conflux.file_map`, `conflux.json.boundary`, `conflux.json.native_provider`, `conflux.json.reflect`, `conflux.json.reflect_provider`, `conflux.http.extended`, `conflux.crypto`, `conflux.templates`, `conflux.templates.watch`, `conflux.process`, `conflux.pg` |
-| `complete` | `conflux.extended`, `conflux.uring`, `conflux.uring.completion`, `conflux.uring.flow`, `conflux.uring.handle`, `conflux.uring.timeout`, `conflux.work.uring_executor`, `conflux.file_io`, `conflux.socket_io`, `conflux.socket_io.blocking`, `conflux.socket_io.coro`, `conflux.net.dns`, `conflux.dns_bridge`, `conflux.net.io_buffer`, `conflux.net.cancel`, `conflux.net.http.protocol`, `conflux.net.http.parse_helpers`, `conflux.net.router_dispatch`, `conflux.net.router_match`, `conflux.net.router_static`, `conflux.net.http.static_async`, `conflux.file_watch`, `conflux.net.smtp` |
+| `curated` | `conflux.features`, `conflux.http`, `conflux.json` |
+| `extended` | `conflux.curated`, `conflux.work`, `conflux.json.boundary`, `conflux.json.native_provider`, `conflux.http.extended` |
+| `complete` | `conflux.extended`, `conflux.json.file`, `conflux.json.reflect`, `conflux.json.reflect_provider`, `conflux.file_io_sync`, `conflux.file_map`, `conflux.crypto`, `conflux.templates`, `conflux.templates.watch`, `conflux.process`, `conflux.pg`, `conflux.uring`, `conflux.work.uring_executor`, `conflux.file_io`, `conflux.socket_io`, `conflux.net.dns`, `conflux.dns_bridge`, `conflux.file_watch`, `conflux.net.smtp` |
 
 ## Migration notes
 
@@ -112,6 +117,10 @@ import conflux.uring;
 import conflux.work;
 import conflux.file_io;
 ```
+
+Code that relied on `complete` to expose a component implementation leaf should
+import that leaf explicitly. Examples include `conflux.uring.completion`,
+`conflux.socket_io.coro`, and `conflux.net.http.protocol`.
 
 Code using shorthand aliases from `conflux.types` should import `conflux.types`
 explicitly until the public alias policy is finalized.

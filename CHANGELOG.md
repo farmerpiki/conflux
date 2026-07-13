@@ -15,6 +15,13 @@ be called out explicitly. Security-relevant behavior changes always belong under
 
 ### Changed
 
+- The module aggregate profiles now expose only application facades from
+  `curated`, supported customization contracts from `extended`, and public
+  component roots from `complete`. Removed leaf modules remain available
+  through explicit imports.
+- The curated HTTP response surface no longer transitively exposes
+  `conflux.utils`; HTTP status names remain available from `conflux::http`.
+
 ### Fixed
 
 ### Security

@@ -11,16 +11,17 @@ import std;
 import conflux.types;
 import conflux.work.root;
 import conflux.file_map.types;
-export import conflux.utils;
+import conflux.utils;
 import conflux.net.http.types;
 import conflux.net.http.server_types;
 import conflux.net.http.realtime;
 
-export namespace conflux::http::detail {
+namespace {
 
-void append_html_escaped(
-	std::string &out,
+[[nodiscard]] std::string html_escaped(
 	std::string_view value) {
+	std::string out;
+	out.reserve(value.size());
 	for (char const c: value) {
 		switch (c) {
 		case '&' : out += "&amp;"; break;
@@ -31,17 +32,10 @@ void append_html_escaped(
 		default  : out += c; break;
 		}
 	}
-}
-
-[[nodiscard]] std::string html_escaped(
-	std::string_view value) {
-	std::string out;
-	out.reserve(value.size());
-	append_html_escaped(out, value);
 	return out;
 }
 
-} // namespace conflux::http::detail
+} // namespace
 
 namespace conflux::http {
 
@@ -51,7 +45,7 @@ namespace conflux::http {
 	std::string_view detail = {}) {
 	auto body = std::format("<html><body><h1>{} {}</h1>", status, status_text);
 	if (!detail.empty()) {
-		body += std::format("<p>{}</p>", conflux::http::detail::html_escaped(detail));
+		body += std::format("<p>{}</p>", html_escaped(detail));
 	}
 	body += "</body></html>";
 	return body;
@@ -61,7 +55,6 @@ namespace conflux::http {
 
 export namespace conflux::http {
 
-using conflux::utils::eprintln;
 using conflux::utils::kHttpBadGateway;
 using conflux::utils::kHttpBadRequest;
 using conflux::utils::kHttpCreated;
@@ -774,7 +767,7 @@ void DeferredResponse::complete(
 	}
 	std::uint64_t wake = 1;
 	if (::write(efd_, &wake, sizeof(wake)) < 0 && errno != EAGAIN) {
-		eprintln(std::format("DeferredResponse::complete: eventfd write: {}", strerror(errno)));
+		conflux::utils::eprintln(std::format("DeferredResponse::complete: eventfd write: {}", strerror(errno)));
 	}
 }
 bool DeferredResponse::is_ready() const {
@@ -847,7 +840,8 @@ bool DeferredResponse::expire_if_past_deadline(
 	auto _ = to_cancel.request_cancel(conflux::work::root::CancelReason::deadline);
 	std::uint64_t wake = 1;
 	if (::write(efd_, &wake, sizeof(wake)) < 0 && errno != EAGAIN) {
-		eprintln(std::format("DeferredResponse::expire_if_past_deadline: eventfd write: {}", strerror(errno)));
+		conflux::utils::eprintln(
+			std::format("DeferredResponse::expire_if_past_deadline: eventfd write: {}", strerror(errno)));
 	}
 	return true;
 }

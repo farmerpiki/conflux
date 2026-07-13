@@ -26,6 +26,7 @@ import conflux.net.router;
 import conflux.net.observability;
 import conflux.net.request_id;
 import conflux.net.tracing;
+import conflux.utils;
 #if !defined(CONFLUX_INTERFACE_HEADER)
 import conflux.uring;
 #endif
@@ -2537,8 +2538,8 @@ private:
 [[nodiscard]] int run_main(
 	std::expected<RunStatus, std::string> result) noexcept {
 	if (!result) {
-		eprintln("http app run failed:");
-		eprintln(result.error());
+		conflux::utils::eprintln("http app run failed:");
+		conflux::utils::eprintln(result.error());
 		return exit_code(RunStatus::fatal_internal_exception);
 	}
 	return exit_code(*result);

@@ -36,6 +36,11 @@ DOC_ROW_RE = re.compile(
 )
 IMPORT_RE = re.compile(r"\bconflux(?:\.[A-Za-z0-9_]+)+\b")
 EXPORT_IMPORT_RE = re.compile(r"^\s*export\s+import\s+(conflux(?:\.[A-Za-z0-9_]+)+)\s*;", re.MULTILINE)
+MODULE_DECL_RE = re.compile(r"^\s*export\s+module\s+(conflux(?:[.:][A-Za-z0-9_]+)+)\s*;", re.MULTILINE)
+MODULE_EXPORT_IMPORT_RE = re.compile(
+    r"^\s*export\s+import\s+(conflux(?:[.:][A-Za-z0-9_]+)+|:[A-Za-z0-9_]+)\s*;",
+    re.MULTILINE,
+)
 
 
 def documented_surfaces() -> dict[str, str]:
@@ -78,6 +83,50 @@ def manifest_exports() -> dict[str, set[str]]:
     return out
 
 
+def manifest_exclusions() -> dict[str, set[str]]:
+    data = json.loads(PROFILE_MANIFEST.read_text(encoding="utf-8"))
+    exclusions = data.get("exclusions")
+    if not isinstance(exclusions, dict):
+        raise ValueError("api-surface manifest must contain object key `exclusions`")
+    out: dict[str, set[str]] = {}
+    for profile in PROFILE_SOURCES:
+        modules = exclusions.get(profile)
+        if not isinstance(modules, list) or not all(isinstance(item, str) for item in modules):
+            raise ValueError(f"api-surface manifest exclusion `{profile}` must be a list of module names")
+        out[profile] = set(modules)
+    return out
+
+
+def module_export_graph() -> dict[str, set[str]]:
+    graph: dict[str, set[str]] = {}
+    for path in sorted(ROOT.joinpath("src").rglob("*.cxx")) + sorted(ROOT.joinpath("src").rglob("*.cppm")):
+        text = path.read_text(encoding="utf-8")
+        declaration = MODULE_DECL_RE.search(text)
+        if declaration is None:
+            continue
+        module = declaration.group(1)
+        exports: set[str] = set()
+        for imported in MODULE_EXPORT_IMPORT_RE.findall(text):
+            if imported.startswith(":"):
+                exports.add(module.split(":", 1)[0] + imported)
+            else:
+                exports.add(imported)
+        graph[module] = exports
+    return graph
+
+
+def export_closure(roots: set[str], graph: dict[str, set[str]]) -> set[str]:
+    pending = list(roots)
+    seen: set[str] = set()
+    while pending:
+        module = pending.pop()
+        if module in seen:
+            continue
+        seen.add(module)
+        pending.extend(graph.get(module, set()) - seen)
+    return seen
+
+
 def documented_profile_modules() -> set[str]:
     return set(IMPORT_RE.findall(PROFILE_DOC.read_text(encoding="utf-8")))
 
@@ -87,6 +136,8 @@ def main() -> int:
     surfaces = documented_surfaces()
     exports = profile_exports()
     manifest = manifest_exports()
+    exclusions = manifest_exclusions()
+    graph = module_export_graph()
     documented_profiles = documented_profile_modules()
 
     for profile, modules in exports.items():
@@ -116,6 +167,12 @@ def main() -> int:
                     f"{PROFILE_SOURCES[profile].relative_to(ROOT)} exports `{module}` "
                     f"from `{profile}`, but component-map classifies it as `{surface}`"
                 )
+
+        leaked = export_closure(modules, graph) & exclusions[profile]
+        for module in sorted(leaked):
+            failures.append(
+                f"{PROFILE_SOURCES[profile].relative_to(ROOT)} transitively exports excluded module `{module}`"
+            )
 
     for profile, modules in manifest.items():
         for module in sorted(modules - PROFILE_MODULES):

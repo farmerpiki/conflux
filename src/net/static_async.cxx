@@ -35,6 +35,21 @@ using conflux::uring::FileHandle;
 
 namespace {
 
+void append_html_escaped(
+	std::string &out,
+	std::string_view value) {
+	for (char const c: value) {
+		switch (c) {
+		case '&' : out += "&amp;"; break;
+		case '<' : out += "&lt;"; break;
+		case '>' : out += "&gt;"; break;
+		case '"' : out += "&quot;"; break;
+		case '\'': out += "&#39;"; break;
+		default  : out += c; break;
+		}
+	}
+}
+
 int contained_static_open(
 	int root_fd,
 	char const *relative,
@@ -618,9 +633,9 @@ void add_static_file_headers(
 	std::string html;
 	html.reserve(128 + file_param.size() * 2);
 	html += "<html><head><title>Index of ";
-	conflux::http::detail::append_html_escaped(html, file_param);
+	append_html_escaped(html, file_param);
 	html += "</title></head><body><h1>Index of ";
-	conflux::http::detail::append_html_escaped(html, file_param);
+	append_html_escaped(html, file_param);
 	html += "</h1><ul>";
 	if (!file_param.empty() && file_param != "/") {
 		html += "<li><a href=\"../\">..</a></li>";
@@ -641,7 +656,7 @@ void add_static_file_headers(
 		html += "<li><a href=\"";
 		conflux::http::append_url_percent_encoded(html, name);
 		html += "\">";
-		conflux::http::detail::append_html_escaped(html, name);
+		append_html_escaped(html, name);
 		html += "</a></li>";
 	}
 	html += "</ul></body></html>";

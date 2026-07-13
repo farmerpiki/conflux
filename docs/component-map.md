@@ -116,36 +116,36 @@ Recommended starting components: `json`, `json_file`, `http`, and `umbrella`.
 | `types` | `conflux::types` | `conflux.types` | explicit-only | `tests/caps_test.cxx`, `tests/smoke.cxx` |
 | `utils` | `conflux::utils` | `conflux.utils` | explicit-only | `tests/utils_test.cxx` |
 | `net_config` | `conflux::net_config` | `conflux.net.config` | extended | `docs/http-server-api.md`, `tests/config_test.cxx` |
-| `net_cancel` | `conflux::net_cancel` | `conflux.net.cancel` | complete | `docs/execution-model.md`, `tests/socket_task_ring_test.cxx` |
+| `net_cancel` | `conflux::net_cancel` | `conflux.net.cancel` | explicit-only | `docs/execution-model.md`, `tests/socket_task_ring_test.cxx` |
 | `net_tls` | `conflux::net_tls` | `conflux.net.tls` | complete | `tests/tls_external.cxx` |
-| `net_io_buffer` | `conflux::net_io_buffer` | `conflux.net.io_buffer` | complete | `tests/http_core_test.cxx` |
-| `crypto` | `conflux::crypto` | `conflux.crypto` | extended | `examples/advanced/crypto_sealing.cxx`, `tests/crypto_test.cxx` |
+| `net_io_buffer` | `conflux::net_io_buffer` | `conflux.net.io_buffer` | explicit-only | `tests/http_core_test.cxx` |
+| `crypto` | `conflux::crypto` | `conflux.crypto` | complete | `examples/advanced/crypto_sealing.cxx`, `tests/crypto_test.cxx` |
 | `json_boundary` | `conflux::json_boundary` | `conflux.json.boundary` | extended | `docs/json-boundary-guide.md` |
 | `json` | `conflux::json` | `conflux.json` | curated | `docs/json-api.md`, `docs/json-cookbook.md`, `examples/advanced/json.cxx` |
 | `json_native_provider` | `conflux::json_native_provider` | `conflux.json.native_provider` | extended | `docs/json-boundary-guide.md` |
-| `json_file` | `conflux::json_file` | `conflux.json.file` | curated | `docs/json-api.md`, `tests/json_file_test.cxx` |
-| `json_reflect` | `conflux::json_reflect` | `conflux.json.reflect` | extended | `docs/json-reflect.md` |
-| `json_reflect_provider` | `conflux::json_reflect_provider` | `conflux.json.reflect_provider` | extended | `docs/json-reflect.md` |
+| `json_file` | `conflux::json_file` | `conflux.json.file` | complete | `docs/json-api.md`, `tests/json_file_test.cxx` |
+| `json_reflect` | `conflux::json_reflect` | `conflux.json.reflect` | complete | `docs/json-reflect.md` |
+| `json_reflect_provider` | `conflux::json_reflect_provider` | `conflux.json.reflect_provider` | complete | `docs/json-reflect.md` |
 | `work` | `conflux::work` | `conflux.work`, `conflux.work.root`, `conflux.work.carrier.*` | extended | `docs/conflux-work-root-api.md`, `docs/conflux-work-carrier-api.md` |
 | `work_uring_executor` | `conflux::work_uring_executor` | `conflux.work.uring_executor` | complete | `docs/conflux-work-root-api.md` |
 | `uring` | `conflux::uring` | `conflux.uring`, `conflux.uring.flow`, `conflux.uring.completion`, `conflux.uring.fd`, `conflux.uring.sqe`, `conflux.uring.handle` | complete | `docs/io_uring_direct_file_flow_design.md` |
 | `uring_timeout` | `conflux::uring_timeout` | `conflux.uring.timeout` | complete | `tests/uring_flow_test.cxx` |
-| `file_io_sync` | `conflux::file_io_sync` | `conflux.file_io_sync` | extended | `examples/advanced/file_io.cxx`, `tests/file_io_sync_test.cxx` |
-| `file_map` | `conflux::file_map` | `conflux.file_map` | extended | `tests/file_io_sync_test.cxx` |
+| `file_io_sync` | `conflux::file_io_sync` | `conflux.file_io_sync` | complete | `examples/advanced/file_io.cxx`, `tests/file_io_sync_test.cxx` |
+| `file_map` | `conflux::file_map` | `conflux.file_map` | complete | `tests/file_io_sync_test.cxx` |
 | `file_io` | `conflux::file_io` | `conflux.file_io` umbrella plus `conflux.file_io.buffers`, `conflux.file_io.pipe_pool`, `conflux.file_io.reader`, `conflux.file_io.iopoll`, `conflux.file_io.driver` leaf modules | complete | `docs/file-io-api.md`, `examples/advanced/file_io.cxx`, `tests/file_io_test.cxx` |
 | `file_watch` | `conflux::file_watch` | `conflux.file_watch` | complete | `src/file_watch.cxx` |
-| `template` | `conflux::template` | `conflux.templates` | extended | `examples/advanced/template_pages.cxx`, `tests/template_test.cxx` |
-| `template_watch` | `conflux::template_watch` | `conflux.templates.watch` | extended | `examples/advanced/template_pages.cxx` |
+| `template` | `conflux::template` | `conflux.templates` | complete | `examples/advanced/template_pages.cxx`, `tests/template_test.cxx` |
+| `template_watch` | `conflux::template_watch` | `conflux.templates.watch` | complete | `examples/advanced/template_pages.cxx` |
 | `socket_io` | `conflux::socket_io` | `conflux.socket_io`, `conflux.socket_io.coro`, `conflux.socket_io.blocking` | complete | `tests/socket_task_ring_test.cxx`, `tests/tcp_listener_test.cxx` |
 | `dns` | `conflux::dns` | `conflux.net.dns` | complete | `docs/dns-api.md`, `tests/dns_codec_test.cxx`, `tests/dns_resolver_test.cxx` |
 | `dns_bridge` | `conflux::dns_bridge` | `conflux.dns_bridge` HTTP-client DNS bridge provider | complete | `examples/advanced/http_client_builder.cxx` |
-| `process` | `conflux::process` | `conflux.process` | extended | `examples/advanced/process_run.cxx`, `tests/process_test.cxx` |
-| `pg` | `conflux::pg` | `conflux.pg` PostgreSQL API | extended | `docs/db-api.md`, `examples/advanced/db_basic.cxx`, `examples/advanced/db_pool.cxx` |
+| `process` | `conflux::process` | `conflux.process` | complete | `examples/advanced/process_run.cxx`, `tests/process_test.cxx` |
+| `pg` | `conflux::pg` | `conflux.pg` PostgreSQL API | complete | `docs/db-api.md`, `examples/advanced/db_basic.cxx`, `examples/advanced/db_pool.cxx` |
 | `smtp` | `conflux::smtp` | `conflux.net.smtp` | complete | `tests/smtp_test.cxx` |
 | `umbrella` | `conflux::umbrella` | `conflux` | selected | `README.md` |
 
 
-Stage 1 profile rule of thumb: normal app/JSON facades are `curated`; stable extension/provider/customization modules are `extended`; raw runtime, protocol, parser, socket/file async I/O, and helper internals are `complete` or explicit-only. `scripts/check-api-surface-map.py` verifies the manifest, facade exports, and this map stay synchronized.
+Stage 1 profile rule of thumb: normal app/JSON facades are `curated`; stable extension/provider/customization modules are `extended`; public component roots and low-level user facilities are `complete`; protocol/parser/router decomposition and helper internals are explicit-only or internal. `scripts/check-api-surface-map.py` verifies the manifest, facade exports, and this map stay synchronized.
 
 `cmake/ConfluxComponentRegistry.cmake` also classifies each component as
 `STABLE`, `ADVANCED`, `EXPERIMENTAL`, or `INTERNAL_SUPPORT`. The registry is the
@@ -162,7 +162,7 @@ component list.
 
 | Component | CMake target | Primary imports | API surface | Contract docs / examples |
 |---|---|---|---|---|
-| `http_parse_helpers` | `conflux::http_parse_helpers` | `conflux.net.http.parse_helpers` | complete | `tests/http_server_helpers_test.cxx` |
+| `http_parse_helpers` | `conflux::http_parse_helpers` | `conflux.net.http.parse_helpers` | explicit-only | `tests/http_server_helpers_test.cxx` |
 | `http_core` | `conflux::http_core` | `conflux.net.http.types`, `conflux.net.http.request` (`ClientRequest`), `conflux.net.http.server_types` (`http::Request`/`http::OwnedRequest`/`http::RequestView`) | complete | `docs/conflux-http-client-api.md`, `docs/http-server-api.md` |
 | `http_response` | `conflux::http_response` | `conflux.net.http.response` | complete | `tests/http_response_test.cxx` |
 | `http_json` | `conflux::http_json` | `conflux.net.http.json` | extended | `docs/json-boundary-guide.md`, `tests/http_json_test.cxx` |
@@ -170,18 +170,18 @@ component list.
 | `http_app_json` | `conflux::http_app_json` | `conflux.net.http.app_json` | extended | `docs/json-boundary-guide.md`, `examples/advanced/manual_json_members.cxx`, `examples/advanced/explicit_offload.cxx` |
 | `http_native_json` | `conflux::http_native_json` | `conflux.net.http.native_json` | extended | `docs/json-boundary-guide.md`, `examples/advanced/manual_json_members.cxx`, `examples/advanced/http_client_json.cxx` |
 | `http_router` | `conflux::http_router` | `conflux.net.router` | complete | `docs/http-server-api.md`, `examples/public/hello.cxx` |
-| `router_match` | `conflux::router_match` | `conflux.net.router_match` | complete | `tests/http_core_test.cxx` |
-| `router_dispatch` | `conflux::router_dispatch` | `conflux.net.router_dispatch` | complete | `docs/naming-audit.md` |
-| `router_static` | `conflux::router_static` | `conflux.net.router_static` | complete | `tests/http_core_test.cxx` |
-| `http_server_helpers` | `conflux::http_server_helpers` | `conflux.net.http_server_helpers` | complete | `tests/http_server_helpers_test.cxx` |
+| `router_match` | `conflux::router_match` | `conflux.net.router_match` | explicit-only | `tests/http_core_test.cxx` |
+| `router_dispatch` | `conflux::router_dispatch` | `conflux.net.router_dispatch` | explicit-only | `docs/naming-audit.md` |
+| `router_static` | `conflux::router_static` | `conflux.net.router_static` | explicit-only | `tests/http_core_test.cxx` |
+| `http_server_helpers` | `conflux::http_server_helpers` | `conflux.net.http_server_helpers` | explicit-only | `tests/http_server_helpers_test.cxx` |
 | `http_server_config` | `conflux::http_server_config` | `conflux.net.http_server_config` | extended | `docs/http-server-api.md`, `tests/config_test.cxx` |
 | `http_server` | `conflux::http_server` | `conflux.net.http_server` | extended | `docs/http-server-api.md`, `examples/public/hello.cxx` |
 | `http_app` | `conflux::http_app` | `conflux.http.extended`, `conflux.net.app` | extended | `docs/http-server-api.md` |
 | `http_client` | `conflux::http_client` | first-contact `conflux.net.http.client`, lower-level `conflux.net.client`, and HTTP/1 wire helpers in `conflux.net.client_wire` | extended | `docs/conflux-http-client-api.md`, `examples/public/http_client.cxx`, `examples/advanced/http_client_json.cxx` |
 | `http` | `conflux::http` | `conflux.http` façade, `conflux.net.http` umbrella plus first-contact `conflux.net.http.server` and `conflux.net.http.client` | curated | `docs/http-server-api.md`, `docs/conflux-http-client-api.md` |
-| `http_static_core` | `conflux::http_static_core` | `conflux.net.http.static_core` | complete | `examples/public/static.cxx`, `tests/file_io_http_e2e.cxx` |
+| `http_static_core` | `conflux::http_static_core` | `conflux.net.http.static_core` | explicit-only | `examples/public/static.cxx`, `tests/file_io_http_e2e.cxx` |
 | `http_static` | `conflux::http_static` | `conflux.net.http.static_files` | complete | `examples/public/static.cxx` |
-| `http_static_async` | `conflux::http_static_async` | `conflux.net.http.static_async` | complete | `examples/public/static.cxx` |
+| `http_static_async` | `conflux::http_static_async` | `conflux.net.http.static_async` | explicit-only | `examples/public/static.cxx` |
 | `http_realtime` | `conflux::http_realtime` | `conflux.net.http.realtime` | complete | `examples/public/sse.cxx` |
 | `http_policy` | `conflux::http_policy` | `conflux.net.cache_control`, `conflux.net.cors`, `conflux.net.etag`, `conflux.net.forwarded`, `conflux.net.ip_filter`, `conflux.net.rate_limit`, `conflux.net.redirect`, `conflux.net.response_cache`, `conflux.net.security`, `conflux.net.trailing_slash` | extended | `docs/auth-rate-limit-hooks.md`, `docs/http-security-corpus.md` |
 | `http_auth` | `conflux::http_auth` | `conflux.net.auth`, `conflux.net.csrf`, `conflux.net.cookie_signing`, `conflux.net.password_hash`; `conflux.net.jwt` when TLS is built | extended | `docs/auth-password-hashing.md`, `docs/auth-session-token-audit.md` |

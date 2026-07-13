@@ -3,39 +3,73 @@
     "curated": [
       "conflux.features",
       "conflux.http",
-      "conflux.json",
-      "conflux.json.file"
+      "conflux.json"
     ],
     "extended": [
       "conflux.curated",
       "conflux.work",
-      "conflux.file_io_sync",
-      "conflux.file_map",
       "conflux.json.boundary",
       "conflux.json.native_provider",
+      "conflux.http.extended"
+    ],
+    "complete": [
+      "conflux.extended",
+      "conflux.json.file",
       "conflux.json.reflect",
       "conflux.json.reflect_provider",
-      "conflux.http.extended",
+      "conflux.file_io_sync",
+      "conflux.file_map",
       "conflux.crypto",
       "conflux.templates",
       "conflux.templates.watch",
       "conflux.process",
-      "conflux.pg"
-    ],
-    "complete": [
-      "conflux.extended",
+      "conflux.pg",
       "conflux.uring",
-      "conflux.uring.completion",
-      "conflux.uring.flow",
-      "conflux.uring.handle",
-      "conflux.uring.timeout",
       "conflux.work.uring_executor",
       "conflux.file_io",
       "conflux.socket_io",
-      "conflux.socket_io.blocking",
-      "conflux.socket_io.coro",
       "conflux.net.dns",
       "conflux.dns_bridge",
+      "conflux.file_watch",
+      "conflux.net.smtp"
+    ]
+  },
+  "exclusions": {
+    "curated": [
+      "conflux.utils",
+      "conflux.json.file",
+      "conflux.work",
+      "conflux.json.boundary",
+      "conflux.json.native_provider",
+      "conflux.http.extended"
+    ],
+    "extended": [
+      "conflux.utils",
+      "conflux.json.file",
+      "conflux.json.reflect",
+      "conflux.json.reflect_provider",
+      "conflux.file_io_sync",
+      "conflux.file_map",
+      "conflux.crypto",
+      "conflux.templates",
+      "conflux.templates.watch",
+      "conflux.process",
+      "conflux.pg",
+      "conflux.uring",
+      "conflux.work.uring_executor",
+      "conflux.file_io",
+      "conflux.socket_io",
+      "conflux.net.dns",
+      "conflux.dns_bridge",
+      "conflux.file_watch",
+      "conflux.net.smtp"
+    ],
+    "complete": [
+      "conflux.utils",
+      "conflux.uring.flow",
+      "conflux.uring.timeout",
+      "conflux.socket_io.blocking",
+      "conflux.socket_io.coro",
       "conflux.net.io_buffer",
       "conflux.net.cancel",
       "conflux.net.http.protocol",
@@ -43,9 +77,7 @@
       "conflux.net.router_dispatch",
       "conflux.net.router_match",
       "conflux.net.router_static",
-      "conflux.net.http.static_async",
-      "conflux.file_watch",
-      "conflux.net.smtp"
+      "conflux.net.http.static_async"
     ]
   }
 }
