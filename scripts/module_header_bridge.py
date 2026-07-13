@@ -41,6 +41,8 @@ LOCAL_INCLUDE_RE = re.compile(r'^(?P<indent>\s*)#\s*include\s+"(?P<path>[^"]+)"'
 ANGLE_INCLUDE_RE = re.compile(r"^\s*#\s*include\s*<(?P<header>[^>]+)>")
 CONFLUX_MACRO_RE = re.compile(r"\bCONFLUX_[A-Z0-9_]+\b")
 DIRECT_IF_MACRO_RE = re.compile(r"^\s*#\s*(?:if|elif)\s+(CONFLUX_[A-Z0-9_]+)\b")
+PP_IF_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef)\b")
+PP_ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
 PROBABLE_FUNCTION_LINE_RE = re.compile(r"^(?P<indent>\s*)(?P<export>export\s+)?(?P<prefix>(?:\[\[[^\]]+\]\]\s*)*)(?P<body>[^#/{;]*\b[A-Za-z_~][A-Za-z0-9_:~]*\s*\([^;]*)(?P<tail>.*)$")
 
 PROJECT_IMPORT_PREFIXES = ("conflux.",)
@@ -249,6 +251,7 @@ class ModuleUnit:
     module_name: str
     is_interface: bool
     is_partition: bool
+    declaration_start_index: int
     declaration_index: int
     imports: tuple[str, ...]
     export_imports: tuple[str, ...]
@@ -271,25 +274,40 @@ def discover_module_unit(path: Path, src_root: Path) -> ModuleUnit | None:
     lines = read_lines(path)
     if any(GENERATED_BANNER in line for line in lines):
         return None
-    declaration_index = -1
+    declarations: list[tuple[int, re.Match[str]]] = []
     module_name = ""
-    is_interface = False
     for index, line in enumerate(lines):
         match = MODULE_DECL_RE.match(line)
         if match is None:
             continue
-        declaration_index = index
-        module_name = match.group("name")
-        is_interface = bool(match.group("export"))
-        break
-    if declaration_index < 0:
+        declarations.append((index, match))
+    if not declarations:
         return None
+
+    declaration_index, first_declaration = declarations[0]
+    module_name = first_declaration.group("name")
+    is_interface = any(
+        match.group("name") == module_name and bool(match.group("export"))
+        for _, match in declarations
+    )
+
+    # A module declaration may be selected by preprocessing (for example, an
+    # interface partition in fuzz builds and an implementation partition in
+    # normal builds). Keep the controlling conditional with the declaration;
+    # otherwise source-overlay includes would be injected inside that branch.
+    conditional_stack: list[int] = []
+    for index, line in enumerate(lines[:declaration_index]):
+        if PP_IF_RE.match(line):
+            conditional_stack.append(index)
+        elif PP_ENDIF_RE.match(line) and conditional_stack:
+            conditional_stack.pop()
+    declaration_start_index = conditional_stack[0] if conditional_stack else declaration_index
 
     imports: list[str] = []
     export_imports: list[str] = []
     uses_std = False
     uses_std_compat = False
-    for line in lines[declaration_index + 1 :]:
+    for line in lines[declaration_start_index:]:
         match = IMPORT_RE.match(line)
         if match is None:
             continue
@@ -311,6 +329,7 @@ def discover_module_unit(path: Path, src_root: Path) -> ModuleUnit | None:
         module_name=module_name,
         is_interface=is_interface,
         is_partition=":" in module_name,
+        declaration_start_index=declaration_start_index,
         declaration_index=declaration_index,
         imports=tuple(imports),
         export_imports=tuple(export_imports),
@@ -1226,30 +1245,6 @@ def header_source_import_prelude(unit: ModuleUnit, lines: list[str]) -> tuple[li
     return out, lines[body_start:]
 
 
-def module_source_import_prelude(lines: list[str]) -> tuple[list[str], list[str]]:
-    out: list[str] = []
-    body_start = 0
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        match = IMPORT_RE.match(line)
-        if match is not None:
-            name = match.group("name")
-            if name not in {"std", "std.compat"}:
-                out.append(line)
-            body_start = index + 1
-            continue
-        if stripped.startswith("#") or stripped.startswith("//") or stripped == "":
-            out.append(line)
-            body_start = index + 1
-            continue
-        break
-    while out and out[-1].strip() == "":
-        out.pop()
-    if out:
-        out.append("\n")
-    return out, lines[body_start:]
-
-
 def source_standard_include_block(unit: ModuleUnit, text: str, include_own_header: bool) -> list[str]:
     out: list[str] = [f"#include <{CONFIG_HEADER_RELPATH.as_posix()}>\n"]
     headers = set(infer_standard_headers(text, uses_std_compat=unit.uses_std_compat))
@@ -1269,21 +1264,20 @@ def source_standard_include_block(unit: ModuleUnit, text: str, include_own_heade
 
 
 def transform_to_module_no_import_source(unit: ModuleUnit) -> str:
-    before_decl = list(unit.lines[: unit.declaration_index])
-    after_decl = list(unit.lines[unit.declaration_index + 1 :])
-    import_prelude, body = module_source_import_prelude(after_decl)
+    before_decl = list(unit.lines[: unit.declaration_start_index])
+    declaration_and_body = list(unit.lines[unit.declaration_start_index:])
     out: list[str] = ["module;\n", f"{GENERATED_BANNER}\n"]
     for line in before_decl:
         if line.strip() == "module;":
             continue
         out.append(rebase_local_include_line(line))
-    out.extend(source_standard_include_block(unit, "".join(after_decl), include_own_header=False))
+    out.extend(source_standard_include_block(unit, "".join(declaration_and_body), include_own_header=False))
     out.append("\n")
-    export_prefix = "export " if unit.is_interface else ""
-    out.append(f"{export_prefix}module {unit.module_name};\n")
-    out.extend(import_prelude)
-    out.append("\n")
-    out.extend(module_overlay_source_line(line) for line in body)
+    for line in declaration_and_body:
+        match = IMPORT_RE.match(line)
+        if match is not None and match.group("name") in {"std", "std.compat"}:
+            continue
+        out.append(module_overlay_source_line(line))
     return "".join(out)
 
 

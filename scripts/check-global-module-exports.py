@@ -23,7 +23,6 @@ EXPORTED_DETAIL_MAXIMUMS = {
     "src/net/http_json_string.cxx": 1,
     "src/net/http_server_config.cxx": 1,
     "src/net/path.cxx": 1,
-    "src/net/realtime.cxx": 1,
     "src/net/static_core.cxx": 1,
     "src/small_function.cxx": 1,
 }

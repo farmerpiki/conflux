@@ -908,118 +908,6 @@ struct BenchClient {
 	return row;
 }
 
-void run_handshake_case(
-	std::string_view config,
-	std::size_t iterations,
-	std::size_t warmup,
-	BenchArgs const &args,
-	bool json) {
-	static constexpr std::string_view kKey = "dGhlIHNhbXBsZSBub25jZQ==";
-	emit(
-		run_micro(
-			config,
-			"handshake_accept_key",
-			"sha1-base64-accept-key",
-			iterations,
-			1,
-			kKey.size(),
-			warmup,
-			args,
-			[] {
-				auto out = conflux::http::detail::ws_accept_key(kKey);
-				use_sink(out);
-				return out.size() == 28;
-			}),
-		json);
-	emit(
-		run_micro(
-			config,
-			"handshake_validate_key",
-			"client-key-base64-validation",
-			iterations,
-			1,
-			kKey.size(),
-			warmup,
-			args,
-			[] {
-				bool const ok = conflux::http::detail::is_valid_client_key(kKey);
-				use_sink(ok ? 1 : 0);
-				return ok;
-			}),
-		json);
-}
-
-void run_build_case(
-	std::string_view config,
-	std::size_t iterations,
-	std::size_t warmup,
-	BenchArgs const &args,
-	bool json) {
-	for (auto size:
-		 {std::size_t{0}, std::size_t{8}, std::size_t{125}, std::size_t{126}, std::size_t{4096}, std::size_t{65536}}) {
-		auto payload = make_payload(size, 'b');
-		auto variant = std::format("build_frame_{}", size);
-		emit(
-			run_micro(
-				config,
-				std::move(variant),
-				"server-frame-construction-allocation",
-				iterations,
-				1,
-				size,
-				warmup,
-				args,
-				[&] {
-					auto frame = conflux::http::detail::ws_build_frame(0x1U, as_bytes(payload));
-					use_sink(frame);
-					return frame.size() >= payload.size() + 2;
-				}),
-			json);
-	}
-}
-
-void run_header_case(
-	std::string_view config,
-	std::size_t iterations,
-	std::size_t warmup,
-	BenchArgs const &args,
-	bool json) {
-	struct HeaderCase {
-		std::string_view name;
-		std::string wire;
-		bool ok;
-	};
-	std::vector<HeaderCase> cases;
-	cases.push_back({"parse_header_8", make_masked_frame(0x1U, make_payload(8)), true});
-	cases.push_back({"parse_header_126", make_masked_frame(0x1U, make_payload(126)), true});
-	cases.push_back({"parse_header_65536", make_masked_frame(0x2U, make_payload(65536)), true});
-	cases.push_back({
-		"parse_header_protocol_error_unmasked",
-		std::string{"\x81\x05hello", 7},
-		false
-    });
-	for (auto const &c: cases) {
-		emit(
-			run_micro(
-				config,
-				std::string{c.name},
-				"frame-header-parse-and-validation",
-				iterations,
-				1,
-				c.wire.size(),
-				warmup,
-				args,
-				[&] {
-					conflux::http::detail::FrameHeader hdr{};
-					auto const st = conflux::http::detail::parse_frame_header(as_bytes(c.wire), hdr);
-					use_sink(hdr.payload_len + hdr.header_size + static_cast<unsigned>(hdr.opcode));
-					return c.ok ? st == conflux::http::detail::FrameParseStatus::Ok :
-								  st == conflux::http::detail::FrameParseStatus::ProtocolError;
-				}),
-			json);
-	}
-}
-
 void run_recv_case(
 	std::string_view config,
 	std::size_t iterations,
@@ -1131,12 +1019,6 @@ void run_recv_case(
 	if (c == "recv"sv) {
 		return 2000;
 	}
-	if (c == "build"sv) {
-		return 20000;
-	}
-	if (c == "header"sv || c == "handshake"sv) {
-		return 50000;
-	}
 	return 1000;
 }
 
@@ -1153,15 +1035,12 @@ void run_recv_case(
 
 void print_usage() {
 	std::println(
-		"Usage: conflux_websocket_bench [--case handshake|build|header|recv|live|live_concurrent|slow_receiver|all] "
+		"Usage: conflux_websocket_bench [--case recv|live|live_concurrent|slow_receiver|all] "
 		"[--iterations N] [--warmup N] [--json] [--list]");
 }
 
 [[nodiscard]] std::vector<std::string_view> all_cases() {
 	return {
-		"handshake"sv,
-		"build"sv,
-		"header"sv,
 		"recv"sv,
 		"live"sv,
 		"live_concurrent"sv,
@@ -1238,11 +1117,11 @@ int main(
 	bench_info_if_requested(
 		argc,
 		argv,
-		R"({"name":"websocket","parser":"standard","configs":[{"name":"ws_micro_handshake","extra":{"kind":"micro/user-space","evidence_role":"WebSocket handshake key hashing and validation"},"target_ms":500,"max_iterations":2000000,"calibration_iterations":16,"args":["--case","handshake","--config-name","ws_micro_handshake","--iterations","0","--warmup","0"]},{"name":"ws_micro_build_frame","extra":{"kind":"micro/user-space","evidence_role":"server frame construction allocation/copy cost"},"target_ms":500,"max_iterations":500000,"calibration_iterations":8,"args":["--case","build","--config-name","ws_micro_build_frame","--iterations","0","--warmup","0"]},{"name":"ws_micro_parse_header","extra":{"kind":"micro/user-space","evidence_role":"frame header parser and protocol rejection cost"},"target_ms":500,"max_iterations":2000000,"calibration_iterations":16,"args":["--case","header","--config-name","ws_micro_parse_header","--iterations","0","--warmup","0"]},{"name":"ws_micro_recv_path","extra":{"kind":"micro/user-space","evidence_role":"actual WsConn recv parse/unmask/consume/fragment/control cost"},"target_ms":500,"max_iterations":100000,"calibration_iterations":4,"args":["--case","recv","--config-name","ws_micro_recv_path","--iterations","0","--warmup","0"]},{"name":"ws_live_echo","extra":{"kind":"live-kernel-sanity","evidence_role":"plain WebSocket upgrade, echo, ping/pong, fragmentation loopback smoke"},"target_ms":1000,"max_iterations":200,"calibration_iterations":2,"args":["--case","live","--config-name","ws_live_echo","--iterations","0","--warmup","0"],"reps":1},{"name":"ws_live_concurrent","extra":{"kind":"live-kernel-sanity","evidence_role":"parallel WebSocket handoff and echo contention"},"args":["--case","live_concurrent","--config-name","ws_live_concurrent"],"reps":1},{"name":"ws_live_slow_receiver","extra":{"kind":"live-kernel-sanity","evidence_role":"blocking WebSocket send behavior with a slow receiver"},"args":["--case","slow_receiver","--config-name","ws_live_slow_receiver"],"reps":1}]})");
+		R"({"name":"websocket","parser":"standard","configs":[{"name":"ws_micro_recv_path","extra":{"kind":"micro/user-space","evidence_role":"actual WsConn recv parse/unmask/consume/fragment/control cost"},"target_ms":500,"max_iterations":100000,"calibration_iterations":4,"args":["--case","recv","--config-name","ws_micro_recv_path","--iterations","0","--warmup","0"]},{"name":"ws_live_echo","extra":{"kind":"live-kernel-sanity","evidence_role":"plain WebSocket upgrade, echo, ping/pong, fragmentation loopback smoke"},"target_ms":1000,"max_iterations":200,"calibration_iterations":2,"args":["--case","live","--config-name","ws_live_echo","--iterations","0","--warmup","0"],"reps":1},{"name":"ws_live_concurrent","extra":{"kind":"live-kernel-sanity","evidence_role":"parallel WebSocket handoff and echo contention"},"args":["--case","live_concurrent","--config-name","ws_live_concurrent"],"reps":1},{"name":"ws_live_slow_receiver","extra":{"kind":"live-kernel-sanity","evidence_role":"blocking WebSocket send behavior with a slow receiver"},"args":["--case","slow_receiver","--config-name","ws_live_slow_receiver"],"reps":1}]})");
 
 	auto const argv_span = std::span{argv, static_cast<std::size_t>(argc)};
 	auto const args = bench_parse_args(argv_span);
-	std::string selected = "handshake";
+	std::string selected = "recv";
 	bool run_all = false;
 	bool list = false;
 	for (int i = 1; i < argc; ++i) {
@@ -1270,13 +1149,7 @@ int main(
 		auto iterations = explicit_iters && args.iterations != 0 ? args.iterations : default_iterations(name);
 		auto const warmup = args.warmup;
 		auto const config = args.config_name.empty() ? std::string{name} : args.config_name;
-		if (name == "handshake"sv) {
-			run_handshake_case(config, iterations, warmup, args, args.json_out);
-		} else if (name == "build"sv) {
-			run_build_case(config, iterations, warmup, args, args.json_out);
-		} else if (name == "header"sv) {
-			run_header_case(config, iterations, warmup, args, args.json_out);
-		} else if (name == "recv"sv) {
+		if (name == "recv"sv) {
 			run_recv_case(config, iterations, warmup, args, args.json_out);
 		} else if (name == "live"sv) {
 			iterations = explicit_iters && args.iterations != 0 ? args.iterations : 20;

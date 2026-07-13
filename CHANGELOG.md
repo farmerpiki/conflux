@@ -21,6 +21,10 @@ be called out explicitly. Security-relevant behavior changes always belong under
   through explicit imports.
 - The curated HTTP response surface no longer transitively exposes
   `conflux.utils`; HTTP status names remain available from `conflux::http`.
+- The HTTP facade no longer exposes WebSocket handshake, frame-parser, UTF-8,
+  and socket/TLS send-loop machinery from `conflux::http::detail`; those
+  implementation facilities now live in a support partition with no exported
+  names in normal builds.
 
 ### Fixed
 

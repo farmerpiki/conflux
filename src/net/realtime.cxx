@@ -14,13 +14,16 @@ module;
 
 export module conflux.net.http.realtime;
 
-#define CONFLUX_FUZZ_EXPORT
-
 import std;
 import conflux.types;
 import conflux.net.http.types;
 export import conflux.net.http.server_types;
-import conflux.crypto;
+// GCC requires interface partitions imported by a primary interface to be reexported.
+#if CONFLUX_BUILD_FUZZ || (defined(__GNUC__) && !defined(__clang__))
+export import :support;
+#else
+import :support;
+#endif
 import conflux.utils;
 
 export namespace conflux::http {
@@ -297,254 +300,6 @@ private:
 
 } // namespace conflux::http
 
-// WebSocket support
-// ---------------------------------------------------------------------------
-
-export namespace conflux::http::detail {
-
-// Compute Sec-WebSocket-Accept from Sec-WebSocket-Key.
-std::string ws_accept_key(
-	std::string_view client_key) {
-	static constexpr std::string_view kMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-	std::string input{client_key};
-	input += kMagic;
-	auto digest = conflux::crypto::sha1(conflux::crypto::to_unsigned_span(input));
-	return conflux::crypto::base64_encode(std::span{digest.data(), digest.size()});
-}
-bool is_valid_client_key(
-	std::string_view key) {
-	if (key.size() != 24) {
-		return false;
-	}
-	auto decoded = conflux::crypto::base64_decode(key);
-	return decoded.size() == 16 && conflux::crypto::base64_encode(conflux::crypto::to_unsigned_span(decoded)) == key;
-}
-bool is_valid_handshake(
-	conflux::http::RequestView const &req) {
-	return conflux::http::header_token_contains(req.headers["upgrade"], "websocket")
-		&& conflux::http::header_token_contains(req.headers["connection"], "upgrade")
-		&& conflux::utils::trim(req.headers["sec-websocket-version"]) == "13"
-		&& is_valid_client_key(conflux::utils::trim(req.headers["sec-websocket-key"]));
-}
-// Build a complete WebSocket frame (server→client, unmasked) in one buffer so
-// the transport call below emits header+payload as a single TCP segment / TLS record.
-std::string ws_build_frame(
-	std::uint8_t opcode,
-	std::span<std::byte const> payload) {
-	std::array<std::uint8_t, 10> hdr{};
-	std::size_t hdr_len = 0;
-	hdr[hdr_len++] = 0x80U | opcode; // FIN + opcode
-	std::size_t const len = payload.size();
-	if (len < 126) {
-		hdr[hdr_len++] = static_cast<std::uint8_t>(len);
-	} else if (len <= 0xFFFF) {
-		hdr[hdr_len++] = 126;
-		hdr[hdr_len++] = static_cast<std::uint8_t>(len >> 8);
-		hdr[hdr_len++] = static_cast<std::uint8_t>(len & 0xFF);
-	} else {
-		hdr[hdr_len++] = 127;
-		for (int s = 56; s >= 0; s -= 8) {
-			hdr[hdr_len++] = static_cast<std::uint8_t>((len >> s) & 0xFF);
-		}
-	}
-	std::string frame;
-	frame.reserve(hdr_len + len);
-	frame.append(reinterpret_cast<char const *>(hdr.data()), hdr_len);
-	frame.append(reinterpret_cast<char const *>(payload.data()), len);
-	return frame;
-}
-bool ws_send_frame(
-	int fd,
-	std::uint8_t opcode,
-	std::span<std::byte const> payload) {
-	auto frame = ws_build_frame(opcode, payload);
-	std::size_t sent = 0;
-	while (sent < frame.size()) {
-		auto n = ::send(fd, frame.data() + sent, frame.size() - sent, MSG_NOSIGNAL);
-		if (n < 0 && errno == EINTR) {
-			continue;
-		}
-		if (n <= 0) {
-			return false;
-		}
-		sent += static_cast<std::size_t>(n);
-	}
-	return true;
-}
-#if CONFLUX_HAS_TLS
-bool ws_tls_send_frame(
-	SSL *ssl,
-	std::uint8_t opcode,
-	std::span<std::byte const> payload) {
-	auto frame = ws_build_frame(opcode, payload);
-	std::size_t sent = 0;
-	while (sent < frame.size()) {
-		auto const chunk =
-			std::min<std::size_t>(frame.size() - sent, static_cast<std::size_t>(std::numeric_limits<int>::max()));
-		int const n = SSL_write(ssl, frame.data() + sent, static_cast<int>(chunk));
-		if (n > 0) {
-			sent += static_cast<std::size_t>(n);
-			continue;
-		}
-		int const err = SSL_get_error(ssl, n);
-		if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-			continue;
-		}
-		return false;
-	}
-	return true;
-}
-#endif // CONFLUX_HAS_TLS
-[[nodiscard]] bool is_valid_close_code(
-	std::uint16_t code) {
-	if (code < 1000U) {
-		return false;
-	}
-	if (code <= 1003U) {
-		return true;
-	}
-	if (code <= 1006U) {
-		return false;
-	}
-	if (code <= 1014U) {
-		return true;
-	}
-	if (code <= 4999U) {
-		return code >= 3000U;
-	}
-	return false;
-}
-CONFLUX_FUZZ_EXPORT bool utf8_is_valid(
-	std::string_view s) {
-	std::size_t i = 0;
-	while (i < s.size()) {
-		auto const b = static_cast<std::uint8_t>(s[i]);
-		std::size_t extra{};
-		std::uint32_t min_cp{};
-		std::uint32_t cp{};
-		if (b < 0x80U) {
-			++i;
-			continue;
-		}
-		if ((b & 0xE0U) == 0xC0U) {
-			extra = 1;
-			min_cp = 0x80U;
-			cp = b & 0x1FU;
-		} else if ((b & 0xF0U) == 0xE0U) {
-			extra = 2;
-			min_cp = 0x800U;
-			cp = b & 0x0FU;
-		} else if ((b & 0xF8U) == 0xF0U) {
-			extra = 3;
-			min_cp = 0x10000U;
-			cp = b & 0x07U;
-		} else {
-			return false;
-		}
-		if (i + extra >= s.size()) {
-			return false;
-		}
-		for (std::size_t k = 1; k <= extra; ++k) {
-			auto const c = static_cast<std::uint8_t>(s[i + k]);
-			if ((c & 0xC0U) != 0x80U) {
-				return false;
-			}
-			cp = (cp << 6U) | (c & 0x3FU);
-		}
-		if (cp < min_cp) {
-			return false;
-		}
-		if (cp >= 0xD800U && cp <= 0xDFFFU) {
-			return false;
-		}
-		if (cp > 0x10FFFFU) {
-			return false;
-		}
-		i += extra + 1;
-	}
-	return true;
-}
-CONFLUX_FUZZ_EXPORT struct FrameHeader {
-	std::uint8_t opcode{};
-	bool fin{};
-	bool masked{};
-	std::uint64_t payload_len{};
-	std::array<std::uint8_t, 4> mask{};
-	std::size_t header_size{};
-};
-
-CONFLUX_FUZZ_EXPORT enum class FrameParseStatus : std::uint8_t {
-	Ok,
-	Incomplete,
-	ProtocolError,
-	ControlTooLarge,
-};
-CONFLUX_FUZZ_EXPORT FrameParseStatus parse_frame_header(
-	std::span<std::byte const> buf,
-	FrameHeader &out) {
-	if (buf.size() < 2) {
-		return FrameParseStatus::Incomplete;
-	}
-	auto const b0 = to_integer<std::uint8_t>(buf[0]);
-	auto const b1 = to_integer<std::uint8_t>(buf[1]);
-	out.fin = (b0 & 0x80U) != 0;
-	out.opcode = b0 & 0x0FU;
-	out.masked = (b1 & 0x80U) != 0;
-	std::uint64_t plen = b1 & 0x7FU;
-	bool const is_control = (out.opcode & 0x08U) != 0;
-
-	if ((b0 & 0x70U) != 0) {
-		return FrameParseStatus::ProtocolError;
-	}
-	if ((out.opcode >= 0x3U && out.opcode <= 0x7U) || out.opcode >= 0xBU) {
-		return FrameParseStatus::ProtocolError;
-	}
-	if (is_control && (!out.fin || plen > 125)) {
-		return FrameParseStatus::ControlTooLarge;
-	}
-	if (!out.masked) {
-		return FrameParseStatus::ProtocolError;
-	}
-
-	std::size_t off = 2;
-	if (plen == 126) {
-		if (buf.size() < off + 2) {
-			return FrameParseStatus::Incomplete;
-		}
-		plen = (static_cast<std::uint64_t>(to_integer<std::uint8_t>(buf[off])) << 8U)
-			 | static_cast<std::uint64_t>(to_integer<std::uint8_t>(buf[off + 1]));
-		if (plen < 126) {
-			return FrameParseStatus::ProtocolError;
-		}
-		off += 2;
-	} else if (plen == 127) {
-		if (buf.size() < off + 8) {
-			return FrameParseStatus::Incomplete;
-		}
-		plen = 0;
-		for (std::size_t i = 0; i < 8; ++i) {
-			plen = (plen << 8U) | to_integer<std::uint8_t>(buf[off + i]);
-		}
-		if (plen <= 0xFFFF) {
-			return FrameParseStatus::ProtocolError;
-		}
-		off += 8;
-	}
-	if (buf.size() < off + 4) {
-		return FrameParseStatus::Incomplete;
-	}
-	out.mask = {
-		to_integer<std::uint8_t>(buf[off]),
-		to_integer<std::uint8_t>(buf[off + 1]),
-		to_integer<std::uint8_t>(buf[off + 2]),
-		to_integer<std::uint8_t>(buf[off + 3])};
-	off += 4;
-	out.payload_len = plen;
-	out.header_size = off;
-	return FrameParseStatus::Ok;
-}
-
-} // namespace conflux::http::detail
 // WebSocket connection object passed to the WsHandler callback.
 // Thread-safe for concurrent send; recv is single-consumer.
 export namespace conflux::http {
@@ -601,7 +356,7 @@ public:
 	}
 	std::optional<Frame> recv() {
 		while (true) {
-			detail::FrameHeader hdr{};
+			realtime_support::FrameHeader hdr{};
 			if (!read_ws_frame_header(hdr)) {
 				return std::nullopt;
 			}
@@ -672,14 +427,14 @@ public:
 	void close(
 		std::uint16_t code = 1000,
 		std::string_view reason = {}) {
-		if (!detail::is_valid_close_code(code)) {
+		if (!realtime_support::is_valid_close_code(code)) {
 			throw std::invalid_argument{"WsConn::close: invalid close code"};
 		}
 		if (reason.size() > 123) {
 			throw std::invalid_argument{
 				"WsConn::close: reason exceeds 123-std::byte limit (control frame payload std::max 125)"};
 		}
-		if (!detail::utf8_is_valid(reason)) {
+		if (!realtime_support::utf8_is_valid(reason)) {
 			throw std::invalid_argument{"WsConn::close: reason must be valid UTF-8"};
 		}
 		if (closed_.test_and_set()) {
@@ -848,16 +603,16 @@ private:
 		}
 	}
 	[[nodiscard]] bool read_ws_frame_header(
-		detail::FrameHeader &hdr) {
+		realtime_support::FrameHeader &hdr) {
 		if (!fill(2)) {
 			return false;
 		}
-		auto const pre = detail::parse_frame_header(std::as_bytes(std::span{buffered_data(), 2}), hdr);
-		if (pre == detail::FrameParseStatus::ProtocolError) {
+		auto const pre = realtime_support::parse_frame_header(std::as_bytes(std::span{buffered_data(), 2}), hdr);
+		if (pre == realtime_support::FrameParseStatus::ProtocolError) {
 			emit_ws_protocol_close();
 			return false;
 		}
-		if (pre == detail::FrameParseStatus::ControlTooLarge) {
+		if (pre == realtime_support::FrameParseStatus::ControlTooLarge) {
 			close(1002, "invalid control frame");
 			return false;
 		}
@@ -867,11 +622,12 @@ private:
 		if (!fill(header_needed)) {
 			return false;
 		}
-		auto const status = detail::parse_frame_header(std::as_bytes(std::span{buffered_data(), header_needed}), hdr);
-		if (status != detail::FrameParseStatus::Ok) {
-			if (status == detail::FrameParseStatus::ProtocolError) {
+		auto const status =
+			realtime_support::parse_frame_header(std::as_bytes(std::span{buffered_data(), header_needed}), hdr);
+		if (status != realtime_support::FrameParseStatus::Ok) {
+			if (status == realtime_support::FrameParseStatus::ProtocolError) {
 				close(1002, "invalid frame header");
-			} else if (status == detail::FrameParseStatus::ControlTooLarge) {
+			} else if (status == realtime_support::FrameParseStatus::ControlTooLarge) {
 				close(1002, "invalid control frame");
 			}
 			return false;
@@ -880,7 +636,7 @@ private:
 		return true;
 	}
 	[[nodiscard]] std::optional<std::string> read_ws_payload(
-		detail::FrameHeader const &hdr) {
+		realtime_support::FrameHeader const &hdr) {
 		auto const plen = hdr.payload_len;
 		if (plen > kMaxMessageSize) {
 			close(1009, "message too big");
@@ -927,7 +683,7 @@ private:
 		}
 	}
 	[[nodiscard]] bool handle_ws_control_frame(
-		detail::FrameHeader const &hdr,
+		realtime_support::FrameHeader const &hdr,
 		std::string const &payload) {
 		if (hdr.opcode == 0x9U) {
 			bool ok = false;
@@ -956,11 +712,11 @@ private:
 			echo_code = static_cast<std::uint16_t>(
 				(static_cast<unsigned>(static_cast<std::uint8_t>(payload[0])) << 8U)
 				| static_cast<unsigned>(static_cast<std::uint8_t>(payload[1])));
-			if (!detail::is_valid_close_code(echo_code)) {
+			if (!realtime_support::is_valid_close_code(echo_code)) {
 				close(1002, "invalid close code");
 				return false;
 			}
-			if (payload.size() > 2 && !detail::utf8_is_valid(std::string_view{payload}.substr(2))) {
+			if (payload.size() > 2 && !realtime_support::utf8_is_valid(std::string_view{payload}.substr(2))) {
 				close(1007, "invalid utf-8");
 				return false;
 			}
@@ -983,7 +739,7 @@ private:
 		std::string final_payload = std::move(frag_payload_);
 		frag_opcode_.reset();
 		frag_payload_.clear();
-		if (final_op == Opcode::Text && !detail::utf8_is_valid(final_payload)) {
+		if (final_op == Opcode::Text && !realtime_support::utf8_is_valid(final_payload)) {
 			close(1007, "invalid utf-8");
 			return std::nullopt;
 		}
@@ -1007,7 +763,7 @@ private:
 			frag_payload_ = std::move(payload);
 			return std::nullopt;
 		}
-		if (opcode == Opcode::Text && !detail::utf8_is_valid(payload)) {
+		if (opcode == Opcode::Text && !realtime_support::utf8_is_valid(payload)) {
 			close(1007, "invalid utf-8");
 			return std::nullopt;
 		}
@@ -1020,11 +776,11 @@ private:
 		bool ok = false;
 #if CONFLUX_HAS_TLS
 		if (ssl_) {
-			ok = detail::ws_tls_send_frame(ssl_, opcode, payload);
+			ok = realtime_support::ws_tls_send_frame(ssl_, opcode, payload);
 		} else
 #endif
 		{
-			ok = detail::ws_send_frame(fd_, opcode, payload);
+			ok = realtime_support::ws_send_frame(fd_, opcode, payload);
 		}
 		if (!ok) {
 			note_pressure_close_noexcept();

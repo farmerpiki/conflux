@@ -12,6 +12,38 @@ import conflux.net.router_match;
 import conflux.net.router_static;
 import conflux.work;
 import conflux.net.config;
+import conflux.crypto;
+import conflux.utils;
+
+namespace {
+
+std::string ws_accept_key(
+	std::string_view client_key) {
+	static constexpr std::string_view kMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+	std::string input{client_key};
+	input += kMagic;
+	auto digest = conflux::crypto::sha1(conflux::crypto::to_unsigned_span(input));
+	return conflux::crypto::base64_encode(std::span{digest.data(), digest.size()});
+}
+
+bool is_valid_client_key(
+	std::string_view key) {
+	if (key.size() != 24) {
+		return false;
+	}
+	auto decoded = conflux::crypto::base64_decode(key);
+	return decoded.size() == 16 && conflux::crypto::base64_encode(conflux::crypto::to_unsigned_span(decoded)) == key;
+}
+
+bool is_valid_handshake(
+	conflux::http::RequestView const &req) {
+	return conflux::http::header_token_contains(req.headers["upgrade"], "websocket")
+		&& conflux::http::header_token_contains(req.headers["connection"], "upgrade")
+		&& conflux::utils::trim(req.headers["sec-websocket-version"]) == "13"
+		&& is_valid_client_key(conflux::utils::trim(req.headers["sec-websocket-key"]));
+}
+
+} // namespace
 
 namespace conflux::http {
 
@@ -724,12 +756,12 @@ Router &Router::ws_prepared(
 		conflux::http::HttpMethod::get,
 		path,
 		Handler{[h = std::move(handler)](conflux::http::RequestView const &req) mutable -> Response {
-			if (!conflux::http::detail::is_valid_handshake(req)) {
+			if (!is_valid_handshake(req)) {
 				return Response::bad_request();
 			}
 			auto key = conflux::utils::trim(req.headers["sec-websocket-key"]);
 			auto up = std::make_shared<conflux::http::WsUpgrade>();
-			up->accept_key = conflux::http::detail::ws_accept_key(key);
+			up->accept_key = ws_accept_key(key);
 			up->handler = h;
 			Response r{.status = 101, .status_text = "Switching Protocols"};
 			r.set_ws_upgrade(std::move(up));

@@ -25,6 +25,9 @@ if(CONFLUX_BUILD_TESTS)
     conflux_add_python_check(build/global-module-exports
         scripts/check-global-module-exports.py
         "build;public-api;lint")
+    conflux_add_python_check(build/module-header-bridge
+        scripts/check-module-header-bridge.py
+        "build;modules;lint")
 
     add_test(NAME build/package-config
         COMMAND "${PROJECT_SOURCE_DIR}/scripts/check-package-config.sh"

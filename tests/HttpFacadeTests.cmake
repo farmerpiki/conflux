@@ -348,7 +348,7 @@ if(TARGET conflux_net_http)
         TEST http-facade/compile-fail-global-ws-detail
         LINK conflux_net_http conflux_options
         LABELS http compile-fail
-        EXPECT "ws_detail")
+        EXPECT "conflux::http::detail")
 
     conflux_add_compile_fail_test(
         TARGET conflux_json_compile_fail_global_customization

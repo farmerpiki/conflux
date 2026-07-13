@@ -3,14 +3,15 @@ add_library(conflux_http_realtime STATIC)
 target_sources(conflux_http_realtime
     PUBLIC FILE_SET CXX_MODULES
         BASE_DIRS "${CONFLUX_SRC_ROOT}"
-        FILES ${CONFLUX_SRC_ROOT}/net/realtime.cxx
+        FILES
+            ${CONFLUX_SRC_ROOT}/net/realtime_support.cxx
+            ${CONFLUX_SRC_ROOT}/net/realtime.cxx
 )
 target_link_libraries(conflux_http_realtime
     PRIVATE conflux_options
     PRIVATE conflux_cpu_features
     PUBLIC  conflux_types
     PUBLIC  conflux_http_core
-    PUBLIC  conflux_crypto
     PUBLIC  conflux_utils
 )
 if(TARGET conflux_net_tls)
@@ -25,6 +26,7 @@ if(NOT _conflux_simd_backend STREQUAL "OFF")
 endif()
 if(CONFLUX_BUILD_FUZZ)
     target_compile_definitions(conflux_http_realtime PUBLIC CONFLUX_BUILD_FUZZ=1)
+    target_link_libraries(conflux_http_realtime PRIVATE conflux_crypto)
 endif()
 endif() # CONFLUX_HTTP_REALTIME_TARGET_REQUESTED
 
@@ -186,6 +188,7 @@ target_link_libraries(conflux_http_router_static
 )
 target_link_libraries(conflux_http_router
     PRIVATE conflux_options
+    PRIVATE conflux_crypto
     PRIVATE conflux_http_router_dispatch
     PRIVATE conflux_http_router_match
     PRIVATE conflux_http_router_static
