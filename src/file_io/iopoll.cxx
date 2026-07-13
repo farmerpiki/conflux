@@ -80,7 +80,7 @@ public:
 	IopollFileReader &operator =(IopollFileReader const &) = delete;
 	IopollFileReader(IopollFileReader &&) = delete;
 	IopollFileReader &operator =(IopollFileReader &&) = delete;
-	~IopollFileReader() {} // NOLINT(modernize-use-equals-default) — GCC module bug
+	~IopollFileReader() = default;
 
 	[[nodiscard]] io_uring *ring() const noexcept { return ring_; }
 	[[nodiscard]] CompletionTable *completions() const noexcept { return completions_; }

@@ -40,7 +40,7 @@ export class PipePair {
 	friend class PipePool;
 
 public:
-	PipePair() noexcept {} // NOLINT(modernize-use-equals-default) — GCC module bug
+	PipePair() noexcept = default;
 	PipePair(PipePair const &) = delete;
 	PipePair &operator =(PipePair const &) = delete;
 	PipePair(

@@ -76,7 +76,7 @@ export class FixedBuffer {
 	friend class FixedBufferPool;
 
 public:
-	FixedBuffer() noexcept {} // NOLINT(modernize-use-equals-default) — GCC module bug
+	FixedBuffer() noexcept = default;
 	FixedBuffer(FixedBuffer const &) = delete;
 	FixedBuffer &operator =(FixedBuffer const &) = delete;
 	FixedBuffer(

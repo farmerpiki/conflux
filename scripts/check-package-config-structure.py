@@ -1460,7 +1460,8 @@ def check_cmake_extraction_contracts() -> None:
         "cmake/ConfluxCompilerWorkarounds.cmake": {
             'set_source_files_properties("${source}" PROPERTIES COMPILE_OPTIONS "-O0")': "template compiler workaround must stay source-file scoped",
             "GCC 15 currently ICEs": "compiler workaround must keep its GCC ICE motivation",
-            "GNU release builds have needed this fallback for the HTTP send": "HTTP server compiler workaround must keep its GNU release-build motivation",
+            "GCC 15 release builds have needed this fallback for the HTTP send": "HTTP server compiler workaround must keep its GCC 15 release-build motivation",
+            "CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16": "GCC 15 workarounds must not penalize GCC 16 and newer",
         },
         "cmake/components/CryptoTargets.cmake": {
             'conflux_apply_aesni_source_options("${CONFLUX_SRC_ROOT}/crypto_aesni.cxx")': "crypto AES-NI source options must stay source-file scoped through the SIMD helper",

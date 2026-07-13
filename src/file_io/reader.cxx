@@ -160,7 +160,7 @@ public:
 	FileReader &operator =(FileReader const &) = delete;
 	FileReader(FileReader &&) = delete;
 	FileReader &operator =(FileReader &&) = delete;
-	~FileReader() {} // NOLINT(modernize-use-equals-default) — GCC module bug
+	~FileReader() = default;
 	[[nodiscard]] io_uring *ring() const noexcept { return ring_; }
 	[[nodiscard]] CompletionTable *completions() const noexcept { return completions_; }
 	[[nodiscard]] std::uint64_t encode_ud(

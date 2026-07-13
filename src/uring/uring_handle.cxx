@@ -44,7 +44,7 @@ class IoHandle {
 	}
 
 public:
-	IoHandle() noexcept {} // NOLINT(modernize-use-equals-default) — GCC module bug
+	IoHandle() noexcept = default;
 	IoHandle(IoHandle const &) = delete;
 	IoHandle &operator =(IoHandle const &) = delete;
 	IoHandle(

@@ -44,7 +44,7 @@ public:
 	CompletionTable &operator =(CompletionTable const &) = delete;
 	CompletionTable(CompletionTable &&) = delete;
 	CompletionTable &operator =(CompletionTable &&) = delete;
-	~CompletionTable() {} // NOLINT(modernize-use-equals-default) — GCC module bug
+	~CompletionTable() {} // GCC 15 duplicates an explicitly defaulted destructor while loading this CMI.
 	[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> reserve(
 		CompletionFn fn) {
 		std::uint32_t slot = 0;
