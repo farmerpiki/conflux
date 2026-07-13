@@ -139,7 +139,7 @@ Recommended starting components: `json`, `json_file`, `http`, and `umbrella`.
 | `socket_io` | `conflux::socket_io` | `conflux.socket_io`, `conflux.socket_io.coro`, `conflux.socket_io.blocking` | complete | `tests/socket_task_ring_test.cxx`, `tests/tcp_listener_test.cxx` |
 | `dns` | `conflux::dns` | `conflux.net.dns` | complete | `docs/dns-api.md`, `tests/dns_codec_test.cxx`, `tests/dns_resolver_test.cxx` |
 | `dns_bridge` | `conflux::dns_bridge` | `conflux.dns_bridge` HTTP-client DNS bridge provider | complete | `examples/advanced/http_client_builder.cxx` |
-| `process` | `conflux::process` | `conflux.process` | complete | `examples/advanced/process_run.cxx`, `tests/process_test.cxx` |
+| `process` | `conflux::process` | `conflux.process` | complete | `docs/process-api.md`, `examples/advanced/process_run.cxx`, `tests/process_test.cxx` |
 | `pg` | `conflux::pg` | `conflux.pg` PostgreSQL API | complete | `docs/db-api.md`, `examples/advanced/db_basic.cxx`, `examples/advanced/db_pool.cxx` |
 | `smtp` | `conflux::smtp` | `conflux.net.smtp` | complete | `tests/smtp_test.cxx` |
 | `umbrella` | `conflux::umbrella` | `conflux` | selected | `README.md` |

@@ -37,7 +37,11 @@ int main() {
 			"printf 'env=%s\\n' \"$CONFLUX_PROCESS_EXAMPLE\"; "
 			"printf 'diagnostic on stderr\\n' >&2",
 		},
-		opts);
+		opts,
+		conflux::process::RunLimits{
+			.timeout = std::chrono::seconds{2},
+			.max_combined_output_bytes = 64UZ * 1024UZ,
+		});
 	print_result("successful child", ok);
 
 	// Non-zero exit is part of RunResult, not a spawn error.

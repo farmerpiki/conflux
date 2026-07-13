@@ -12,6 +12,9 @@ be called out explicitly. Security-relevant behavior changes always belong under
 
 - Preview release governance now has root `SECURITY.md`, `SUPPORT.md`,
   `CHANGELOG.md`, and `RELEASE_POLICY.md` entrypoints.
+- Process `run` and `async_run_in` now accept explicit execution-time and
+  combined captured-output limits and report one mutually exclusive stop
+  reason.
 
 ### Changed
 

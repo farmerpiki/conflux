@@ -1,0 +1,56 @@
+# Process API
+
+Import `conflux.process` and link `conflux::process` for Linux process spawning,
+captured execution, and work-pool integration. This component is part of the
+`complete` profile rather than the smaller application profiles.
+
+## Captured execution
+
+`run(executable, arguments, spawn_options, limits)` starts a process, captures
+standard output and standard error concurrently, waits for the process, and
+returns `std::expected<RunResult, std::error_code>`. `async_run_in` has the same
+contract and performs the blocking work on the supplied work target.
+
+`RunLimits` has two independent optional bounds:
+
+- `timeout` bounds the execution and capture phase after the executable has
+  started successfully;
+- `max_combined_output_bytes` bounds the total bytes retained across standard
+  output and standard error.
+
+An unset bound is unlimited. A zero output bound retains no output and stops if
+the child emits any byte. The retained output is always at most the requested
+combined limit.
+
+`RunResult::stop_reason` is exactly one of:
+
+- `ProcessExited` when the process completed without intervention by `run`;
+- `TimedOut` when the deadline expired;
+- `OutputLimitExceeded` when retaining another byte would cross the combined
+  output limit.
+
+A bounded run creates a new child session even if `SpawnOptions::new_session`
+was false. When a bound is reached, `run` sends `SIGKILL` to that process group,
+closes its capture pipes, and waits for the child. This includes descendants
+started through a shell, so they cannot keep the capture operation alive after
+the limit is reached. Captured output in the result is the partial output
+retained before termination.
+
+Spawn, exec, pipe, polling, and termination failures are returned as
+`std::unexpected(std::error_code)`. A child process's non-zero or signal exit is
+represented by `RunResult::exit_code`; normal exits are non-negative and signal
+exits are the negative signal number.
+
+`run` always manages standard output and standard error as captured pipes.
+Other `SpawnOptions`, including the working directory, environment, standard
+input, descriptor mappings, and the pre-exec hook, still apply.
+
+## Manual lifecycle
+
+Use `spawn` when the caller needs to own standard streams, signals, waiting, or
+another lifecycle policy. It returns a move-only `Process`. The caller must
+eventually call `wait`, arrange equivalent reaping, or explicitly call `detach`
+and take responsibility for reaping the child.
+
+`async_spawn_in` and `async_wait_in` move those blocking operations onto a work
+target without changing ownership or lifecycle semantics.

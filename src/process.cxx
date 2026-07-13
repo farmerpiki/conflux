@@ -133,6 +133,9 @@ public:
 			r = ::waitpid(pid_, &status, 0);
 		} while (r < 0 && errno == EINTR);
 		pid_ = -1;
+		if (r < 0) {
+			return -1;
+		}
 		if (WIFEXITED(status)) {
 			return WEXITSTATUS(status);
 		}
@@ -184,10 +187,21 @@ public:
 	int take_stdout_fd() noexcept { return std::exchange(stdout_fd_, -1); }
 	int take_stderr_fd() noexcept { return std::exchange(stderr_fd_, -1); }
 };
+export struct RunLimits {
+	std::optional<std::chrono::milliseconds> timeout{};
+	std::optional<std::size_t> max_combined_output_bytes{};
+};
 export struct RunResult {
+	enum class StopReason : std::uint8_t {
+		ProcessExited,
+		TimedOut,
+		OutputLimitExceeded,
+	};
+
 	int exit_code{};
 	std::string stdout_out{};
 	std::string stderr_out{};
+	StopReason stop_reason{StopReason::ProcessExited};
 };
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -445,7 +459,9 @@ std::expected<Process, std::error_code> finish_parent_spawn(
 	int child_err,
 	PipeFds const &exec_err_pipe) {
 	if (opts.new_session) {
-		::setsid();
+		if (::setsid() < 0) {
+			child_exit_with_errno(exec_err_pipe[1], errno);
+		}
 	}
 
 	if (!opts.working_dir.empty()) {
@@ -576,89 +592,219 @@ export template<typename Target>
 // run — spawn + drain stdout/stderr + wait
 // ---------------------------------------------------------------------------
 
+namespace {
+
+class OwnedFd {
+	int fd_{-1};
+
+public:
+	explicit OwnedFd(
+		int fd) noexcept
+		: fd_{fd} {}
+	OwnedFd(OwnedFd const &) = delete;
+	OwnedFd &operator =(OwnedFd const &) = delete;
+	~OwnedFd() { reset(); }
+
+	[[nodiscard]] int get() const noexcept { return fd_; }
+	[[nodiscard]] explicit operator bool() const noexcept { return fd_ >= 0; }
+	void reset() noexcept {
+		if (fd_ >= 0) {
+			auto const ignored = ::close(fd_);
+			(void)ignored;
+			fd_ = -1;
+		}
+	}
+};
+
+[[nodiscard]] std::error_code set_nonblocking(
+	OwnedFd const &fd) noexcept {
+	int const flags = ::fcntl(fd.get(), F_GETFL);
+	if (flags < 0) {
+		return {errno, std::system_category()};
+	}
+	if (::fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) < 0) {
+		return {errno, std::system_category()};
+	}
+	return {};
+}
+
+[[nodiscard]] std::error_code kill_spawned_process(
+	pid_t pid,
+	bool process_group) noexcept {
+	if (::kill(process_group ? -pid : pid, SIGKILL) == 0 || errno == ESRCH) {
+		return {};
+	}
+	auto const group_error = std::error_code{errno, std::system_category()};
+	if (process_group && (::kill(pid, SIGKILL) == 0 || errno == ESRCH)) {
+		return group_error;
+	}
+	return {errno, std::system_category()};
+}
+
+} // namespace
+
 export std::expected<RunResult, std::error_code> run(
 	std::filesystem::path const &exe,
 	std::vector<std::string_view> const &args,
-	SpawnOptions opts = {}) {
+	SpawnOptions opts = {},
+	RunLimits limits = {}) {
+	if (limits.timeout && *limits.timeout < std::chrono::milliseconds::zero()) {
+		return std::unexpected{std::make_error_code(std::errc::invalid_argument)};
+	}
+	bool const bounded = limits.timeout.has_value() || limits.max_combined_output_bytes.has_value();
+	if (bounded) {
+		opts.new_session = true;
+	}
 	opts.stdout_ = Stdio::piped();
 	opts.stderr_ = Stdio::piped();
 
-	auto proc = spawn(exe, args, opts);
-	if (!proc) {
-		return std::unexpected{proc.error()};
+	auto process = spawn(exe, args, opts);
+	if (!process) {
+		return std::unexpected{process.error()};
 	}
 
-	int const out_fd = proc->take_stdout_fd();
-	int const err_fd = proc->take_stderr_fd();
-
+	OwnedFd stdout_fd{process->take_stdout_fd()};
+	OwnedFd stderr_fd{process->take_stderr_fd()};
+	pid_t const spawned_pid = process->pid();
 	RunResult result;
-
-	// Poll loop: drain stdout and stderr concurrently to prevent deadlock.
-	std::array<pollfd, 2> pfds{};
-	pfds[0] = {.fd = out_fd, .events = POLLIN, .revents = 0};
-	pfds[1] = {.fd = err_fd, .events = POLLIN, .revents = 0};
-
-	while (pfds[0].fd >= 0 || pfds[1].fd >= 0) {
-		// Build active pollfd A (skip closed fds).
-		std::array<pollfd, 2> active{};
-		std::size_t n_active = 0;
-		auto active_it = active.begin();
-		for (auto const &pfd: pfds) {
-			if (pfd.fd >= 0) {
-				*active_it++ = pfd;
-				++n_active;
-			}
+	auto abort = [&](std::error_code error) -> std::expected<RunResult, std::error_code> {
+		auto const kill_error = kill_spawned_process(spawned_pid, opts.new_session);
+		stdout_fd.reset();
+		stderr_fd.reset();
+		if (kill_error) {
+			return std::unexpected{kill_error};
 		}
+		process->wait();
+		return std::unexpected{error};
+	};
+	if (auto const error = set_nonblocking(stdout_fd)) {
+		return abort(error);
+	}
+	if (auto const error = set_nonblocking(stderr_fd)) {
+		return abort(error);
+	}
 
-		int const r = ::poll(active.data(), static_cast<nfds_t>(n_active), -1);
-		if (r < 0 && errno == EINTR) {
-			continue;
-		}
-		if (r < 0) {
-			int const poll_err = errno;
-			if (pfds[0].fd >= 0) {
-				::close(pfds[0].fd);
-				pfds[0].fd = -1;
+	std::optional<std::chrono::steady_clock::time_point> deadline;
+	if (limits.timeout) {
+		auto const now = std::chrono::steady_clock::now();
+		auto const latest_timeout =
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now);
+		deadline = now + std::min(*limits.timeout, latest_timeout);
+	}
+	std::size_t captured_bytes = 0;
+	std::optional<int> process_exit_code;
+	auto drain = [&](OwnedFd &fd, std::string &output) -> std::error_code {
+		std::array<char, 16 * 1024> bytes{};
+		for (std::size_t reads = 0; fd && reads < 64; ++reads) {
+			if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+				result.stop_reason = RunResult::StopReason::TimedOut;
+				return {};
 			}
-			if (pfds[1].fd >= 0) {
-				::close(pfds[1].fd);
-				pfds[1].fd = -1;
-			}
-			return std::unexpected{
-				std::error_code{poll_err, std::system_category()}
-            };
-		}
-
-		for (auto const &a: std::span{active}.first(n_active)) {
-			if (a.revents == 0) {
+			auto const count = ::read(fd.get(), bytes.data(), bytes.size());
+			if (count > 0) {
+				auto const size = static_cast<std::size_t>(count);
+				if (!limits.max_combined_output_bytes) {
+					output.append(bytes.data(), size);
+					captured_bytes += size;
+					continue;
+				}
+				auto const remaining = *limits.max_combined_output_bytes - captured_bytes;
+				auto const accepted = std::min(size, remaining);
+				output.append(bytes.data(), accepted);
+				captured_bytes += accepted;
+				if (accepted < size) {
+					result.stop_reason = RunResult::StopReason::OutputLimitExceeded;
+					return {};
+				}
 				continue;
 			}
-			std::string &buf = (a.fd == out_fd) ? result.stdout_out : result.stderr_out;
-			if ((a.revents & POLLIN) != 0) {
-				constexpr std::size_t kReadBufferSize = 4096;
-				std::array<char, kReadBufferSize> tmp{};
-				ssize_t nr = 0;
-				do {
-					nr = ::read(a.fd, tmp.data(), tmp.size());
-				} while (nr < 0 && errno == EINTR);
-				if (nr > 0) {
-					buf.append(tmp.data(), static_cast<std::size_t>(nr));
-				}
+			if (count == 0) {
+				fd.reset();
+				return {};
 			}
-			if ((a.revents & (POLLHUP | POLLERR)) != 0) {
-				// Close this fd in the pfds tracking A.
-				if (a.fd == pfds[0].fd) {
-					::close(pfds[0].fd);
-					pfds[0].fd = -1;
-				} else {
-					::close(pfds[1].fd);
-					pfds[1].fd = -1;
-				}
+			if (errno == EINTR) {
+				continue;
 			}
+			if (errno == EAGAIN) {
+				return {};
+			}
+			return {errno, std::system_category()};
+		}
+		return {};
+	};
+
+	while (stdout_fd || stderr_fd || !process_exit_code) {
+		if (!stdout_fd && !stderr_fd && !process_exit_code) {
+			process_exit_code = process->try_wait();
+		}
+		if (!stdout_fd && !stderr_fd && process_exit_code) {
+			break;
+		}
+		int poll_timeout = -1;
+		if (deadline) {
+			auto const remaining =
+				std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
+			if (remaining <= std::chrono::milliseconds::zero()) {
+				result.stop_reason = RunResult::StopReason::TimedOut;
+				break;
+			}
+			poll_timeout = static_cast<int>(std::min<std::int64_t>(remaining.count(), std::numeric_limits<int>::max()));
+		}
+
+		std::array<pollfd, 2> descriptors{};
+		std::size_t descriptor_count = 0;
+		if (stdout_fd) {
+			descriptors[descriptor_count++] = {.fd = stdout_fd.get(), .events = POLLIN, .revents = 0};
+		}
+		if (stderr_fd) {
+			descriptors[descriptor_count++] = {.fd = stderr_fd.get(), .events = POLLIN, .revents = 0};
+		}
+		if (descriptor_count == 0) {
+			poll_timeout = poll_timeout < 0 ? 10 : std::min(poll_timeout, 10);
+		}
+		int const poll_result = ::poll(descriptors.data(), static_cast<nfds_t>(descriptor_count), poll_timeout);
+		if (poll_result < 0 && errno == EINTR) {
+			continue;
+		}
+		if (poll_result < 0) {
+			return abort({errno, std::system_category()});
+		}
+		if (poll_result == 0) {
+			if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+				result.stop_reason = RunResult::StopReason::TimedOut;
+				break;
+			}
+			continue;
+		}
+		for (auto const &descriptor: std::span{descriptors}.first(descriptor_count)) {
+			if (descriptor.revents == 0) {
+				continue;
+			}
+			auto &fd = descriptor.fd == stdout_fd.get() ? stdout_fd : stderr_fd;
+			auto &output = descriptor.fd == stdout_fd.get() ? result.stdout_out : result.stderr_out;
+			if (auto const error = drain(fd, output)) {
+				return abort(error);
+			}
+			if (result.stop_reason != RunResult::StopReason::ProcessExited) {
+				break;
+			}
+		}
+		if (result.stop_reason != RunResult::StopReason::ProcessExited) {
+			break;
 		}
 	}
 
-	result.exit_code = proc->wait();
+	if (result.stop_reason != RunResult::StopReason::ProcessExited) {
+		auto const kill_error = kill_spawned_process(spawned_pid, true);
+		stdout_fd.reset();
+		stderr_fd.reset();
+		result.exit_code = process_exit_code ? *process_exit_code : process->wait();
+		if (kill_error) {
+			return std::unexpected{kill_error};
+		}
+		return result;
+	}
+	result.exit_code = process_exit_code ? *process_exit_code : process->wait();
 	return result;
 }
 export template<typename Target>
@@ -666,15 +812,18 @@ export template<typename Target>
 	Target &target,
 	std::filesystem::path exe,
 	std::vector<std::string> args,
-	SpawnOptions opts = {}) -> conflux::work::root::Task<std::expected<RunResult, std::error_code>> {
-	return async_run_on(target, [exe = std::move(exe), args = std::move(args), opts = std::move(opts)]() mutable {
-		std::vector<std::string_view> views;
-		views.reserve(args.size());
-		std::ranges::transform(args, std::back_inserter(views), [](std::string const &a) {
-			return std::string_view{a};
+	SpawnOptions opts = {},
+	RunLimits limits = {}) -> conflux::work::root::Task<std::expected<RunResult, std::error_code>> {
+	return async_run_on(
+		target,
+		[exe = std::move(exe), args = std::move(args), opts = std::move(opts), limits = std::move(limits)]() mutable {
+			std::vector<std::string_view> views;
+			views.reserve(args.size());
+			std::ranges::transform(args, std::back_inserter(views), [](std::string const &a) {
+				return std::string_view{a};
+			});
+			return run(exe, views, std::move(opts), std::move(limits));
 		});
-		return run(exe, views, std::move(opts));
-	});
 }
 
 export template<typename Target>

@@ -39,6 +39,7 @@ TEST_CASE(
 	CHECK(result->exit_code == 0);
 	CHECK(result->stdout_out == "hello\n");
 	CHECK(result->stderr_out.empty());
+	CHECK(result->stop_reason == conflux::process::RunResult::StopReason::ProcessExited);
 }
 TEST_CASE(
 	"process: run exit code",
@@ -64,7 +65,69 @@ TEST_CASE(
 		conflux::process::run("/bin/sh", {"-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'x'"});
 	REQUIRE(result.has_value());
 	CHECK(result->exit_code == 0);
-	CHECK(result->stdout_out.size() >= 65536UZ);
+	CHECK(result->stdout_out.size() == 128UZ * 1024UZ);
+}
+TEST_CASE(
+	"process: run enforces explicit limits",
+	"[process]") {
+	SECTION("timeout terminates the process group") {
+		auto const started = std::chrono::steady_clock::now();
+		auto result = conflux::process::run(
+			"/bin/sh",
+			{"-c", "sleep 5 &"},
+			conflux::process::SpawnOptions{},
+			conflux::process::RunLimits{.timeout = std::chrono::milliseconds{100}});
+		REQUIRE(result.has_value());
+		CHECK(result->stop_reason == conflux::process::RunResult::StopReason::TimedOut);
+		CHECK(result->exit_code == 0);
+		CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{2});
+	}
+	SECTION("timeout still applies after captured streams close") {
+		auto const started = std::chrono::steady_clock::now();
+		auto result = conflux::process::run(
+			"/bin/sh",
+			{"-c", "exec >/dev/null 2>&1; sleep 5"},
+			conflux::process::SpawnOptions{},
+			conflux::process::RunLimits{.timeout = std::chrono::milliseconds{100}});
+		REQUIRE(result.has_value());
+		CHECK(result->stop_reason == conflux::process::RunResult::StopReason::TimedOut);
+		CHECK(result->exit_code == -SIGKILL);
+		CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{2});
+	}
+	SECTION("combined output cap") {
+		auto result = conflux::process::run(
+			"/bin/sh",
+			{"-c", "while :; do printf stdout; printf stderr >&2; done"},
+			conflux::process::SpawnOptions{},
+			conflux::process::RunLimits{
+				.timeout = std::chrono::seconds{5},
+				.max_combined_output_bytes = 4096UZ,
+			});
+		REQUIRE(result.has_value());
+		CHECK(result->stop_reason == conflux::process::RunResult::StopReason::OutputLimitExceeded);
+		CHECK(result->exit_code == -SIGKILL);
+		CHECK(result->stdout_out.size() + result->stderr_out.size() == 4096UZ);
+	}
+	SECTION("zero output cap retains no output") {
+		auto result = conflux::process::run(
+			"/bin/printf",
+			{"emitted"},
+			conflux::process::SpawnOptions{},
+			conflux::process::RunLimits{.max_combined_output_bytes = 0UZ});
+		REQUIRE(result.has_value());
+		CHECK(result->stop_reason == conflux::process::RunResult::StopReason::OutputLimitExceeded);
+		CHECK(result->stdout_out.empty());
+		CHECK(result->stderr_out.empty());
+	}
+	SECTION("negative timeout is rejected") {
+		auto result = conflux::process::run(
+			"/bin/true",
+			{},
+			conflux::process::SpawnOptions{},
+			conflux::process::RunLimits{.timeout = std::chrono::milliseconds{-1}});
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error() == std::make_error_code(std::errc::invalid_argument));
+	}
 }
 TEST_CASE(
 	"process: spawn and wait",
@@ -224,11 +287,21 @@ TEST_CASE(
 	"process: async_run_in uses work pool",
 	"[process]") {
 	WorkPool pool;
-	auto result = sync_wait(conflux::process::async_run_in(pool, "/bin/echo", {"hello from pool"}));
+	auto result = sync_wait(
+		conflux::process::async_run_in(
+			pool,
+			"/bin/echo",
+			{"hello from pool"},
+			conflux::process::SpawnOptions{},
+			conflux::process::RunLimits{
+				.timeout = std::chrono::seconds{1},
+				.max_combined_output_bytes = 1024UZ,
+			}));
 	REQUIRE(result.has_value());
 	CHECK(result->exit_code == 0);
 	CHECK(result->stdout_out == "hello from pool\n");
 	CHECK(result->stderr_out.empty());
+	CHECK(result->stop_reason == conflux::process::RunResult::StopReason::ProcessExited);
 }
 TEST_CASE(
 	"process: async_spawn_in and async_wait_in use work pool",
