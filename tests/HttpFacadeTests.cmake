@@ -359,6 +359,22 @@ if(TARGET conflux_net_http)
         EXPECT "conflux::http::detail")
 
     conflux_add_compile_fail_test(
+        TARGET conflux_http_app_defer_compile_fail_detail
+        SOURCE http_app_defer_compile_fail_detail.cxx
+        TEST http-app-defer/compile-fail-detail
+        LINK conflux_http_app conflux_options
+        LABELS http compile-fail
+        EXPECT "make_deferred_response")
+
+    conflux_add_compile_fail_test(
+        TARGET conflux_http_app_types_compile_fail_detail
+        SOURCE http_app_types_compile_fail_detail.cxx
+        TEST http-app-types/compile-fail-detail
+        LINK conflux_http_app conflux_options
+        LABELS http compile-fail
+        EXPECT "ResponseBuilderOps")
+
+    conflux_add_compile_fail_test(
         TARGET conflux_json_compile_fail_global_customization
         SOURCE json_compile_fail_global_customization.cxx
         TEST json/compile-fail-global-customization

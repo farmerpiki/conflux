@@ -9,21 +9,25 @@ import conflux.net.http.response;
 import conflux.net.app.response;
 import conflux.work;
 
-export namespace conflux::http {
-
 #if (!defined(CONFLUX_INTERFACE_HEADER) || CONFLUX_API_SURFACE_LEVEL >= CONFLUX_API_SURFACE_EXTENDED) \
 	&& !defined(CONFLUX_NET_APP_DEFER_DECLARED)
 	#define CONFLUX_NET_APP_DEFER_DECLARED
+export namespace conflux::http {
+
 using conflux::work::WorkPool;
 
-namespace detail {
+} // namespace conflux::http
+
+namespace conflux::http::detail {
 
 [[nodiscard]] inline std::shared_ptr<DeferredResponse> make_deferred_response(
 	std::chrono::milliseconds timeout) {
 	return std::shared_ptr<DeferredResponse>{new DeferredResponse(timeout)};
 }
 
-} // namespace detail
+} // namespace conflux::http::detail
+
+export namespace conflux::http {
 
 template<typename Fn>
 	requires(std::invocable<Fn &> && IntoResponse<std::invoke_result_t<Fn &>>)
@@ -67,6 +71,6 @@ template<typename Fn>
 	}
 	return Response::deferred(std::move(deferred));
 }
-#endif
 
 } // namespace conflux::http
+#endif

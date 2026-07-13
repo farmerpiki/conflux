@@ -27,6 +27,10 @@ be called out explicitly. Security-relevant behavior changes always belong under
   names in normal builds.
 - App allocation, task/tuple traits, and route-verb mixin machinery are no
   longer exported from `conflux::http::detail`.
+- The direct App defer module no longer exports its deferred-response allocation
+  helper.
+- App response-builder concepts and mixin types are no longer exported from the
+  direct App types module; the public builder methods remain available.
 
 ### Fixed
 

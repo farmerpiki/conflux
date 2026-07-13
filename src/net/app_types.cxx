@@ -151,7 +151,9 @@ struct Problem {
 	}
 };
 
-namespace detail {
+} // namespace conflux::http
+
+namespace conflux::http::detail {
 
 template<class T>
 concept response_builder_like = requires(T &self) {
@@ -355,7 +357,9 @@ struct ResponseBuilderOps {
 	}
 };
 
-} // namespace detail
+} // namespace conflux::http::detail
+
+export namespace conflux::http {
 
 struct Created : detail::ResponseBuilderOps {
 	Response response;
