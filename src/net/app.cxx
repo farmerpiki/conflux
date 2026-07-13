@@ -43,7 +43,9 @@ conflux::http::Router &router(App &app) noexcept;
 conflux::http::Router const &router(App const &app) noexcept;
 std::vector<conflux::http::RouteInfo> route_infos(App const &app);
 
-namespace detail {
+} // namespace conflux::http
+
+namespace conflux::http::detail {
 
 template<class T, class... Args>
 [[nodiscard]] std::shared_ptr<T> shared_new(
@@ -180,7 +182,9 @@ struct AppRouteVerbAccessors {
 	}
 };
 
-} // namespace detail
+} // namespace conflux::http::detail
+
+export namespace conflux::http {
 
 class App : public detail::AppRouteVerbAccessors {
 	using StateMap = std::unordered_map<std::type_index, std::shared_ptr<void>>;

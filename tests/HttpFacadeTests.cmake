@@ -351,6 +351,14 @@ if(TARGET conflux_net_http)
         EXPECT "conflux::http::detail")
 
     conflux_add_compile_fail_test(
+        TARGET conflux_http_facade_compile_fail_app_detail
+        SOURCE http_facade_compile_fail_app_detail.cxx
+        TEST http-facade/compile-fail-app-detail
+        LINK conflux_net_http conflux_options
+        LABELS http compile-fail
+        EXPECT "conflux::http::detail")
+
+    conflux_add_compile_fail_test(
         TARGET conflux_json_compile_fail_global_customization
         SOURCE json_compile_fail_global_customization.cxx
         TEST json/compile-fail-global-customization

@@ -25,6 +25,8 @@ be called out explicitly. Security-relevant behavior changes always belong under
   and socket/TLS send-loop machinery from `conflux::http::detail`; those
   implementation facilities now live in a support partition with no exported
   names in normal builds.
+- App allocation, task/tuple traits, and route-verb mixin machinery are no
+  longer exported from `conflux::http::detail`.
 
 ### Fixed
 
