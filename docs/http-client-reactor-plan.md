@@ -2,7 +2,8 @@
 
 Status: deferred design; no `HttpClientReactor` is implemented.
 
-The one-shot `async_blocking_send(...)` helper and the low-level
+The pooled blocking `HttpClient`, one-shot `async_blocking_send(...)` helper,
+and the low-level
 `async_send(..., SocketTaskRing&, ...)` transport already cover temporary and
 caller-owned ring integration. This record contains only the remaining decision
 about a persistent daemon-style client reactor.
@@ -10,8 +11,8 @@ about a persistent daemon-style client reactor.
 ## Gate
 
 Do not begin implementation until the state machine and ring-owner contract
-below receive a separate review. Connection pooling/reuse is a different HTTP
-transport decision and is not implied by this reactor.
+below receive a separate review. The existing blocking connection pool is
+separate from this reactor's ring-owned transport.
 
 ## Proposed Surface
 
@@ -104,5 +105,5 @@ cannot make destruction hang.
 - Changing HTTP server internals or `ClientResult`.
 - Adding PostgreSQL reactor behavior.
 - Introducing another HTTP parser/client implementation.
-- Adding connection pooling, keep-alive reuse, retries, or request streaming as
-  incidental reactor work.
+- Changing blocking connection-pool semantics, or adding retries or request
+  streaming as incidental reactor work.

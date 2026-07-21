@@ -186,7 +186,8 @@ struct EffectiveRequestHeader {
 [[nodiscard]] std::size_t estimate_request_wire_size(
 	ClientRequest const &req,
 	std::span<EffectiveRequestHeader const> effective_headers,
-	std::string_view caller_host) noexcept {
+	std::string_view caller_host,
+	bool keep_alive) noexcept {
 	auto const &url = req.url();
 	std::size_t n = req.method().size()
 				  + 1
@@ -200,7 +201,7 @@ struct EffectiveRequestHeader {
 			n += header.name.size() + 2 + header.value.size() + 2;
 		}
 	}
-	n += sizeof("Connection: close\r\n") - 1;
+	n += keep_alive ? sizeof("Connection: keep-alive\r\n") - 1 : sizeof("Connection: close\r\n") - 1;
 	if (!req.body().empty()) {
 		n += sizeof("Content-Length: \r\n") - 1 + decimal_size(req.body().size());
 	}
@@ -220,6 +221,9 @@ struct ParsedResponseHead {
 	std::size_t content_length{0};
 	bool has_content_length{false};
 	bool chunked{false};
+	bool http_1_1{false};
+	bool connection_close{false};
+	bool connection_keep_alive{false};
 };
 
 [[nodiscard]] bool is_redirect_status(
@@ -398,6 +402,11 @@ void accumulate_telemetry(
 	if (sp1 == std::string_view::npos) {
 		return std::unexpected(HttpError{.kind = HttpErrorKind::protocol, .message = "malformed status line"});
 	}
+	auto const version = status_line.substr(0, sp1);
+	if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+		return std::unexpected(HttpError{.kind = HttpErrorKind::protocol, .message = "unsupported HTTP version"});
+	}
+	parsed.http_1_1 = version == "HTTP/1.1";
 	auto const rest = status_line.substr(sp1 + 1);
 	auto const sp2 = rest.find(' ');
 	auto const code_sv = (sp2 != std::string_view::npos) ? rest.substr(0, sp2) : rest;
@@ -435,6 +444,9 @@ void accumulate_telemetry(
 				parsed.has_content_length = true;
 			} else if (ascii_iequals(k, "transfer-encoding") && header_token_contains(v, "chunked")) {
 				parsed.chunked = true;
+			} else if (ascii_iequals(k, "connection")) {
+				parsed.connection_close = header_token_contains(v, "close");
+				parsed.connection_keep_alive = header_token_contains(v, "keep-alive");
 			} else if (ascii_iequals(k, "set-cookie")) {
 				parsed.set_cookies.push_back(std::string{v});
 			} else if (!conflux::http::is_hop_by_hop_header(k)) {
@@ -454,7 +466,8 @@ void accumulate_telemetry(
 
 [[nodiscard]] std::expected<std::string, HttpError> build_http1_request_wire(
 	ClientRequest const &req,
-	conflux::http::HttpFields const &default_headers) {
+	conflux::http::HttpFields const &default_headers,
+	bool keep_alive = false) {
 	using namespace client_wire_detail;
 	auto const &url = req.url();
 	auto const caller_host = req.headers()["host"];
@@ -463,7 +476,7 @@ void accumulate_telemetry(
 		return std::unexpected(std::move(*invalid));
 	}
 	std::string wire;
-	wire.reserve(estimate_request_wire_size(req, effective_headers, caller_host));
+	wire.reserve(estimate_request_wire_size(req, effective_headers, caller_host, keep_alive));
 	wire += req.method();
 	wire += ' ';
 	url.append_origin_form_target(wire);
@@ -476,7 +489,7 @@ void accumulate_telemetry(
 			append_header_line(wire, header.name, header.value);
 		}
 	}
-	wire += "Connection: close\r\n";
+	wire += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
 	if (!req.body().empty()) {
 		wire += "Content-Length: ";
 		conflux::http::detail::append_decimal(wire, req.body().size());

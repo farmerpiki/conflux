@@ -65,6 +65,18 @@ lookup, range handling, and metadata construction can still do work unless the
 entry is already cached. TLS may disable kernel zero-copy paths even when the
 plain HTTP path could have used them.
 
+## HTTP client ownership
+
+`http::HttpClient` owns its options and shares a synchronized bounded idle
+HTTP/1.1 connection pool across copies. Each checked-out socket or TLS stream is
+exclusive to one blocking request; eligible connections return to the pool only
+after the complete response boundary is consumed. The request and response
+remain independently owned values. Constructing the client allocates the pool,
+fresh connections allocate transport/TLS state, and pooling retains those
+resources until reuse, idle eviction, or destruction of the last client copy.
+`blocking_send` and `blocking_send_streaming` still block their caller even when
+they reuse a connection. Caller-owned async rings do not share this pool.
+
 ## JSON ownership and allocation
 
 | API | input ownership | string ownership | arena/PMR behavior | copies? | allocates? | error path allocations? | UTF-8 validation? | duplicate key behavior? |

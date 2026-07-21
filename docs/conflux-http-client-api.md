@@ -324,6 +324,9 @@ struct HttpClientOptions {
     std::size_t  max_header_bytes   {64 * 1024};
     std::size_t  max_body_bytes     {16 * 1024 * 1024};
     std::size_t  max_buffered_bytes {4 * 1024 * 1024}; // caps transient dechunk buffering
+    bool         reuse_connections  {true};
+    std::size_t  max_idle_connections {8};
+    std::chrono::milliseconds idle_connection_timeout {30000};
     HttpFields   default_headers;                // merged into every request, request wins
     void*        resolver{nullptr};              // conflux::net::dns::Resolver*, optional
 };
@@ -348,15 +351,30 @@ response body is still materialized subject to `max_body_bytes`.
 Sequence:
 1. **DNS** — uses `opts.resolver` (`conflux::net::dns::Resolver*`) when provided; otherwise uses `getaddrinfo(AF_UNSPEC, SOCK_STREAM)`. Tries every address until one connects.
 2. **Connect** — non-blocking + `poll(POLLOUT)` honoring `timeouts.connect`. Records `peer_addr` in telemetry.
-3. **TLS handshake** (https only) — `SSL_connect` honoring `timeouts.tls`. SNI from `.server_name()` else URL host. Hostname verification on when `verify_peer && opts.verify_peer`. Builds a fresh `TlsContext` per request — no session cache.
-4. **Send** — request line + merged headers (`opts.default_headers` first, then request, request wins). Skips any caller-supplied hop-by-hop headers and any `Host` (regenerated from URL unless caller explicitly set one — that's what `proxy.cxx` uses for `preserve_host`). Always emits `Connection: close`, plus `Content-Length` if `body` is non-empty. No `Transfer-Encoding: chunked` is ever sent — chunked request bodies are out of scope for Phase 1.
+3. **TLS handshake** (https only) — `SSL_connect` honoring `timeouts.tls`. SNI from `.server_name()` else URL host. Hostname verification on when `verify_peer && opts.verify_peer`. Builds a fresh `TlsContext` per new connection — no session cache.
+4. **Send** — request line + merged headers (`opts.default_headers` first, then request, request wins). Skips any caller-supplied hop-by-hop headers and any `Host` (regenerated from URL unless caller explicitly set one — that's what `proxy.cxx` uses for `preserve_host`). Emits `Connection: keep-alive` when the blocking pool is enabled and `Connection: close` otherwise, plus `Content-Length` if `body` is non-empty. No `Transfer-Encoding: chunked` is sent.
 5. **Receive headers** — read until `\r\n\r\n`, capped at `opts.max_header_bytes + 4096`. Records `ttfb`.
 6. **Parse status + headers** — drops hop-by-hop, separates `Set-Cookie`, captures `Content-Length` / `Transfer-Encoding`.
 7. **Receive body** — chunked → de-chunk; `Content-Length` → read exact; otherwise → read to EOF. Capped at `opts.max_body_bytes` regardless of mode; async receive also enforces `timeouts.between_bytes` as one body deadline after headers.
-8. **Close** the connection — Phase 1 never reuses sockets.
+8. **Settle the connection** — return an eligible self-delimited HTTP/1.1 connection to the bounded idle pool; otherwise close it.
 
 Method-specific:
 - `HEAD` skips body recv; final `body` is empty.
+
+The blocking pool is shared by copies of one `HttpClient` and synchronized for
+concurrent callers. Its key contains scheme, host, port, effective TLS server
+name, and peer-verification policy. Reuse requires HTTP/1.1 without
+`Connection: close` (or explicit HTTP/1.0 keep-alive) and a complete
+`Content-Length`, chunked, `HEAD`, `204`, or `304` response boundary.
+EOF-delimited, upgraded, malformed, interrupted, and over-read responses are
+closed instead of pooled. Idle sockets are probed before checkout and removed
+after `idle_connection_timeout`; the oldest idle entry is closed when
+`max_idle_connections` is reached. Set `reuse_connections = false`, set the
+idle count to zero, or use a non-positive idle timeout to disable pooling.
+
+`HttpTelemetry::reused_connection` identifies a checkout from the pool and
+`pool_wait` records time spent checking the synchronized idle pool. DNS,
+connect, and TLS timing remain zero for a reused request.
 
 Use `blocking_send(...)` for caller-thread socket/poll/TLS I/O.
 
@@ -414,10 +432,11 @@ Import that module and call `conflux::http::decode_chunked(...)` or `conflux::ht
 
 ## What this client does NOT do (yet)
 
-Anything that depends on Phase 2:
-- **No connection pool** — each call opens & closes a socket. `pool_wait` / `reused_connection` are wired but never set.
-- **No keep-alive** — request always emits `Connection: close`.
-  Future pooling belongs in the client transport, keyed by scheme, host, port, TLS configuration, and proxy configuration. It must define keep-alive eligibility, maximum idle connections, deadline/cancellation behavior, HTTP/1.1 reuse safety, and an HTTP/2 multiplexing path before proxy code can benefit from it.
+Anything that depends on a later client phase:
+- **No async connection pool** — caller-owned `SocketTaskRing` and
+  `UringExecutor` requests remain one-shot because a pooled socket cannot move
+  between unrelated ring owners. Blocking and async clients therefore have
+  intentionally different reuse behavior.
 - **No HTTP/2 or HTTP/3** — server-side modules exist but the client speaks HTTP/1.1 only. `negotiated_protocol` is hard-coded to `"https/1.1"` for TLS responses.
 - **No content-coding decode** — `gzip`/`br`/`zstd` bodies arrive un-inflated. Caller must decode (the `conflux.net.compress` module is server-side).
 - **No request streaming / chunked send** — body is buffered in full; no `Transfer-Encoding` on the wire.
@@ -427,10 +446,11 @@ Anything that depends on Phase 2:
 
 ## Threading
 
-`HttpClient` is cheap, copyable, and stateless (apart from `HttpClientOptions`).
-`blocking_send` and `blocking_send_streaming` are reentrant — call from any
-thread. There is no shared state between concurrent calls. The blocking
-transport waits on the caller thread for `poll`/socket/TLS I/O.
+`HttpClient` is cheap and copyable. Copies share a synchronized bounded idle
+connection pool; an active connection belongs exclusively to the caller that
+checked it out. `blocking_send` and `blocking_send_streaming` are reentrant and
+may be called from multiple threads. The blocking transport waits on the caller
+thread for `poll`/socket/TLS I/O.
 
 ## TLS contract
 
@@ -445,6 +465,8 @@ transport waits on the caller thread for `poll`/socket/TLS I/O.
 |---|---|---|
 | `max_header_bytes` | 64 KiB | option-controlled |
 | `max_body_bytes` | 16 MiB | option-controlled |
+| `max_idle_connections` | 8 | option-controlled |
+| `idle_connection_timeout` | 30 s | option-controlled |
 | URL length | — | 8192 bytes (`Url::parse`) |
 | receive buffer per `recv` | 4096 | hard-coded |
 | connect/tls/resolve timeout | 5 s | option-controlled |
@@ -515,7 +537,7 @@ rewrite that result.
 | HTTP/1.1 | Yes | Yes |
 | HTTPS / TLS | Yes | Yes (via `TcpTlsStream`) |
 | Happy Eyeballs | No (sequential) | Yes (RFC 8305 stagger) |
-| Connection pool | No | No |
+| Connection pool | Yes, bounded HTTP/1.1 idle pool | No |
 | Redirect following | Yes | Yes |
 | Content-encoding decode | No | No |
 | Write timeout | Yes | Yes (linked SQE) |

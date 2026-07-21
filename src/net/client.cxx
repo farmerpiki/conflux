@@ -62,6 +62,9 @@ struct HttpClientOptions {
 	std::size_t max_header_bytes{64 * 1024};
 	std::size_t max_body_bytes{16 * 1024 * 1024};
 	std::size_t max_buffered_bytes{4 * 1024 * 1024};
+	bool reuse_connections{true};
+	std::size_t max_idle_connections{8};
+	std::chrono::milliseconds idle_connection_timeout{30000};
 	conflux::http::HttpFields default_headers = conflux::http::HttpFields(true);
 	void *resolver{nullptr}; // conflux::net::dns::Resolver*; void* avoids exporting dns types
 };
@@ -77,6 +80,11 @@ constexpr std::size_t kClientMaxChunkCount = 100000;
 struct Connection {
 	int fd{-1};
 	bool use_tls{false};
+	std::string negotiated_protocol{};
+	std::string tls_cipher{};
+	std::string tls_version{};
+	bool tls_verified{false};
+	std::string peer_addr{};
 #if CONFLUX_HAS_TLS
 	std::optional<conflux::net_tls::TlsContext> tls_ctx;
 	std::optional<conflux::net_tls::TlsStream> tls_stream;
@@ -104,6 +112,124 @@ void close_conn(
 		::close(conn.fd);
 		conn.fd = -1;
 	}
+}
+void discard_conn(
+	Connection &conn) noexcept {
+#if CONFLUX_HAS_TLS
+	conn.tls_stream.reset();
+	conn.tls_ctx.reset();
+#endif
+	if (conn.fd >= 0) {
+		::close(conn.fd);
+		conn.fd = -1;
+	}
+}
+struct ConnectionKey {
+	std::string scheme;
+	std::string host;
+	std::string server_name;
+	std::uint16_t port{};
+	bool verify_peer{};
+	[[nodiscard]] bool operator ==(ConnectionKey const &) const noexcept = default;
+};
+struct IdleConnection {
+	ConnectionKey key;
+	Connection connection;
+	std::chrono::steady_clock::time_point idle_since;
+};
+[[nodiscard]] bool connection_is_idle(
+	Connection const &connection) noexcept {
+	pollfd pfd{
+		.fd = connection.fd,
+		.events = static_cast<short>(POLLIN | POLLERR | POLLHUP),
+		.revents = 0,
+	};
+	int const rc = ::poll(&pfd, 1, 0);
+	return rc == 0;
+}
+class BlockingConnectionPool {
+	std::mutex mutex_;
+	std::vector<IdleConnection> idle_;
+	std::size_t max_idle_;
+	std::chrono::milliseconds idle_timeout_;
+
+	void remove_expired_locked(
+		std::chrono::steady_clock::time_point now) noexcept {
+		std::erase_if(idle_, [&](IdleConnection &entry) {
+			bool const expired = now - entry.idle_since >= idle_timeout_;
+			if (expired) {
+				discard_conn(entry.connection);
+			}
+			return expired;
+		});
+	}
+
+public:
+	BlockingConnectionPool(
+		std::size_t max_idle,
+		std::chrono::milliseconds idle_timeout)
+		: max_idle_{max_idle}
+		, idle_timeout_{idle_timeout} {
+		idle_.reserve(max_idle_);
+	}
+	~BlockingConnectionPool() noexcept {
+		for (auto &entry: idle_) {
+			discard_conn(entry.connection);
+		}
+	}
+	[[nodiscard]] bool enabled() const noexcept { return max_idle_ != 0 && idle_timeout_.count() > 0; }
+	[[nodiscard]] std::optional<Connection> take(
+		ConnectionKey const &key) noexcept {
+		std::scoped_lock lock{mutex_};
+		remove_expired_locked(std::chrono::steady_clock::now());
+		for (;;) {
+			auto found = std::ranges::find(idle_, key, &IdleConnection::key);
+			if (found == idle_.end()) {
+				return std::nullopt;
+			}
+			if (!connection_is_idle(found->connection)) {
+				discard_conn(found->connection);
+				idle_.erase(found);
+				continue;
+			}
+			auto connection = std::move(found->connection);
+			idle_.erase(found);
+			return connection;
+		}
+	}
+	void put(
+		ConnectionKey key,
+		Connection connection) noexcept {
+		if (!enabled()) {
+			close_conn(connection);
+			return;
+		}
+		std::scoped_lock lock{mutex_};
+		remove_expired_locked(std::chrono::steady_clock::now());
+		if (idle_.size() == max_idle_) {
+			auto oldest = std::ranges::min_element(idle_, {}, &IdleConnection::idle_since);
+			discard_conn(oldest->connection);
+			idle_.erase(oldest);
+		}
+		idle_.push_back(
+			IdleConnection{
+				.key = std::move(key),
+				.connection = std::move(connection),
+				.idle_since = std::chrono::steady_clock::now(),
+			});
+	}
+};
+[[nodiscard]] ConnectionKey connection_key(
+	ClientRequest const &request,
+	HttpClientOptions const &options) {
+	auto const &url = request.url();
+	return ConnectionKey{
+		.scheme = url.scheme,
+		.host = url.host,
+		.server_name = request.server_name().empty() ? url.host : std::string{request.server_name()},
+		.port = url.port,
+		.verify_peer = request.verify_peer() && options.verify_peer,
+	};
 }
 bool connect_with_timeout(
 	int fd,
@@ -692,8 +818,9 @@ bool recv_chunked(
 	ClientRequest const &req,
 	HttpClientOptions const &opts,
 	int write_timeout_sec,
-	HttpTelemetry &tel) {
-	auto wire_result = conflux::http::client_wire::build_http1_request_wire(req, opts.default_headers);
+	HttpTelemetry &tel,
+	bool keep_alive) {
+	auto wire_result = conflux::http::client_wire::build_http1_request_wire(req, opts.default_headers, keep_alive);
 	if (!wire_result) {
 		return std::move(wire_result).error();
 	}
@@ -921,6 +1048,11 @@ struct BlockingTlsSetup {
 
 	Connection conn;
 	conn.fd = fd;
+	conn.negotiated_protocol = tel.negotiated_protocol;
+	conn.tls_cipher = tel.tls_cipher;
+	conn.tls_version = tel.tls_version;
+	conn.tls_verified = tel.tls_verified;
+	conn.peer_addr = tel.peer_addr;
 #if CONFLUX_HAS_TLS
 	conn.use_tls = use_tls;
 	conn.tls_ctx = std::move(tls_ctx);
@@ -934,6 +1066,74 @@ struct BlockingResponseHeadRead {
 	std::size_t header_end{};
 	client_wire::ParsedResponseHead parsed;
 };
+
+struct BlockingConnectionLease {
+	ConnectionKey key;
+	Connection connection;
+};
+
+[[nodiscard]] std::expected<BlockingConnectionLease, HttpError> acquire_blocking_connection(
+	ClientRequest const &request,
+	HttpClientOptions const &options,
+	HttpTimeouts const &timeouts,
+	HttpTelemetry &telemetry,
+	BlockingConnectionPool *pool) {
+	auto key = connection_key(request, options);
+	if (pool != nullptr && pool->enabled()) {
+		auto const started = std::chrono::steady_clock::now();
+		auto reused = pool->take(key);
+		telemetry.pool_wait = std::chrono::steady_clock::now() - started;
+		if (reused) {
+			telemetry.reused_connection = true;
+			telemetry.negotiated_protocol = reused->negotiated_protocol;
+			telemetry.tls_cipher = reused->tls_cipher;
+			telemetry.tls_version = reused->tls_version;
+			telemetry.tls_verified = reused->tls_verified;
+			telemetry.peer_addr = reused->peer_addr;
+			return BlockingConnectionLease{
+				.key = std::move(key),
+				.connection = std::move(*reused),
+			};
+		}
+	}
+	auto opened = open_blocking_connection(request, options, timeouts, telemetry);
+	if (!opened) {
+		return std::unexpected(std::move(opened).error());
+	}
+	return BlockingConnectionLease{
+		.key = std::move(key),
+		.connection = std::move(*opened),
+	};
+}
+
+[[nodiscard]] bool response_has_no_body(
+	ClientRequest const &request,
+	client_wire::ParsedResponseHead const &response) noexcept {
+	return request.method() == "HEAD"
+		|| (response.status >= 100 && response.status < 200)
+		|| response.status == 204
+		|| response.status == 304;
+}
+
+[[nodiscard]] bool response_allows_reuse(
+	ClientRequest const &request,
+	client_wire::ParsedResponseHead const &response) noexcept {
+	bool const persistent = response.http_1_1 ? !response.connection_close : response.connection_keep_alive;
+	bool const delimited = response_has_no_body(request, response) || response.chunked || response.has_content_length;
+	bool const final_response = response.status < 100 || response.status >= 200;
+	return persistent && delimited && final_response;
+}
+
+void settle_blocking_connection(
+	BlockingConnectionLease &lease,
+	BlockingConnectionPool *pool,
+	bool reusable) noexcept {
+	if (pool != nullptr && reusable) {
+		pool->put(std::move(lease.key), std::move(lease.connection));
+		return;
+	}
+	close_conn(lease.connection);
+}
 
 [[nodiscard]] std::expected<BlockingResponseHeadRead, HttpError> receive_blocking_http1_response_head(
 	Connection &conn,
@@ -984,19 +1184,22 @@ struct BlockingResponseHeadRead {
 // Core blocking transport — returns ClientResult.
 ClientResult do_blocking_request(
 	conflux::http::ClientRequest const &req,
-	HttpClientOptions const &opts) {
+	HttpClientOptions const &opts,
+	BlockingConnectionPool *pool) {
 	auto const timeouts = detail::effective_http_timeouts(req.timeouts(), opts.default_timeouts);
 	HttpTelemetry tel{};
 
-	auto opened_conn = open_blocking_connection(req, opts, timeouts, tel);
-	if (!opened_conn) {
-		return std::unexpected(std::move(opened_conn).error());
+	auto acquired = acquire_blocking_connection(req, opts, timeouts, tel, pool);
+	if (!acquired) {
+		return std::unexpected(std::move(acquired).error());
 	}
-	auto conn = std::move(*opened_conn);
+	auto lease = std::move(*acquired);
+	auto &conn = lease.connection;
+	bool const keep_alive = pool != nullptr && pool->enabled();
 
 	int const write_sec = to_sec(timeouts.write);
-	if (auto write_error = send_blocking_http1_request(conn, req, opts, write_sec, tel)) {
-		close_conn(conn);
+	if (auto write_error = send_blocking_http1_request(conn, req, opts, write_sec, tel, keep_alive)) {
+		settle_blocking_connection(lease, pool, false);
 		return std::unexpected(std::move(*write_error));
 	}
 
@@ -1009,7 +1212,7 @@ ClientResult do_blocking_request(
 
 	auto received_head = receive_blocking_http1_response_head(conn, first_byte_sec, max_hdr, max_body, tel);
 	if (!received_head) {
-		close_conn(conn);
+		settle_blocking_connection(lease, pool, false);
 		return std::unexpected(std::move(received_head).error());
 	}
 	auto raw = std::move(received_head->raw);
@@ -1018,6 +1221,8 @@ ClientResult do_blocking_request(
 	auto const content_length = parsed_head.content_length;
 	auto const has_content_length = parsed_head.has_content_length;
 	auto const chunked = parsed_head.chunked;
+	bool const no_body = response_has_no_body(req, parsed_head);
+	bool reusable = response_allows_reuse(req, parsed_head);
 	ClientResponse response;
 	response.head.status = parsed_head.status;
 	response.head.status_text = std::move(parsed_head.status_text);
@@ -1030,6 +1235,9 @@ ClientResult do_blocking_request(
 	tel.bytes_received += raw.size();
 	raw.erase(0, body_offset);
 	response.body = std::move(raw);
+	if ((no_body && initial_body_bytes != 0) || (has_content_length && initial_body_bytes > content_length)) {
+		reusable = false;
+	}
 	if (has_content_length && response.body.size() > content_length) {
 		response.body.resize(content_length);
 	}
@@ -1037,13 +1245,13 @@ ClientResult do_blocking_request(
 		has_content_length ? std::min(initial_body_bytes, content_length) : initial_body_bytes;
 
 	auto t_body = std::chrono::steady_clock::now();
-	if (req.method() == "HEAD") {
+	if (no_body) {
 		response.body.clear();
 	} else if (chunked) {
 		std::string decoded;
 		bool too_large = false;
 		if (!recv_chunked(conn, response.body, decoded, between_sec, max_body, max_buf, too_large)) {
-			close_conn(conn);
+			settle_blocking_connection(lease, pool, false);
 			if (too_large) {
 				return std::unexpected(
 					HttpError{
@@ -1061,7 +1269,7 @@ ClientResult do_blocking_request(
 		response.body = std::move(decoded);
 	} else if (has_content_length && content_length > response.body.size()) {
 		if (!recv_exact(conn, response.body, between_sec, content_length, max_body)) {
-			close_conn(conn);
+			settle_blocking_connection(lease, pool, false);
 			if (response.body.size() >= max_body) {
 				return std::unexpected(
 					HttpError{
@@ -1080,7 +1288,7 @@ ClientResult do_blocking_request(
 		bool too_large = false;
 		recv_to_eof(conn, response.body, between_sec, max_body, too_large);
 		if (too_large) {
-			close_conn(conn);
+			settle_blocking_connection(lease, pool, false);
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::body_too_large,
@@ -1090,26 +1298,29 @@ ClientResult do_blocking_request(
 	}
 	tel.body = std::chrono::steady_clock::now() - t_body;
 
-	close_conn(conn);
+	settle_blocking_connection(lease, pool, reusable);
 	response.telemetry = tel;
 	return response;
 }
 ClientStreamResult do_blocking_request_streaming(
 	conflux::http::ClientRequest const &req,
 	HttpClientOptions const &opts,
-	ClientBodyChunkSink const &sink) {
+	ClientBodyChunkSink const &sink,
+	BlockingConnectionPool *pool) {
 	auto const timeouts = detail::effective_http_timeouts(req.timeouts(), opts.default_timeouts);
 	HttpTelemetry tel{};
 
-	auto opened_conn = open_blocking_connection(req, opts, timeouts, tel);
-	if (!opened_conn) {
-		return std::unexpected(std::move(opened_conn).error());
+	auto acquired = acquire_blocking_connection(req, opts, timeouts, tel, pool);
+	if (!acquired) {
+		return std::unexpected(std::move(acquired).error());
 	}
-	auto conn = std::move(*opened_conn);
+	auto lease = std::move(*acquired);
+	auto &conn = lease.connection;
+	bool const keep_alive = pool != nullptr && pool->enabled();
 
 	int const write_sec = to_sec(timeouts.write);
-	if (auto write_error = send_blocking_http1_request(conn, req, opts, write_sec, tel)) {
-		close_conn(conn);
+	if (auto write_error = send_blocking_http1_request(conn, req, opts, write_sec, tel, keep_alive)) {
+		settle_blocking_connection(lease, pool, false);
 		return std::unexpected(std::move(*write_error));
 	}
 
@@ -1121,7 +1332,7 @@ ClientStreamResult do_blocking_request_streaming(
 
 	auto received_head = receive_blocking_http1_response_head(conn, first_byte_sec, max_hdr, max_body, tel);
 	if (!received_head) {
-		close_conn(conn);
+		settle_blocking_connection(lease, pool, false);
 		return std::unexpected(std::move(received_head).error());
 	}
 	auto raw = std::move(received_head->raw);
@@ -1136,20 +1347,25 @@ ClientStreamResult do_blocking_request_streaming(
 	auto const content_length = parsed_head.content_length;
 	auto const has_content_length = parsed_head.has_content_length;
 	auto const chunked = parsed_head.chunked;
+	bool const no_body = response_has_no_body(req, parsed_head);
+	bool reusable = response_allows_reuse(req, parsed_head);
 	std::size_t const body_offset = header_end + 4;
 	tel.bytes_received += raw.size();
 	raw.erase(0, body_offset);
+	if ((no_body && !raw.empty()) || (has_content_length && raw.size() > content_length)) {
+		reusable = false;
+	}
 	if (has_content_length && raw.size() > content_length) {
 		raw.resize(content_length);
 	}
 
 	auto t_body = std::chrono::steady_clock::now();
-	if (req.method() != "HEAD") {
+	if (!no_body) {
 		if (chunked) {
 			if (auto streamed =
 					stream_chunked_body(conn, raw, sink, between_sec, max_body, max_buf, tel.bytes_received);
 				!streamed) {
-				close_conn(conn);
+				settle_blocking_connection(lease, pool, false);
 				return std::unexpected(std::move(streamed).error());
 			}
 		} else if (has_content_length) {
@@ -1162,19 +1378,19 @@ ClientStreamResult do_blocking_request_streaming(
 					max_body,
 					tel.bytes_received);
 				!streamed) {
-				close_conn(conn);
+				settle_blocking_connection(lease, pool, false);
 				return std::unexpected(std::move(streamed).error());
 			}
 		} else {
 			if (auto streamed = stream_eof_body(conn, raw, sink, between_sec, max_body, tel.bytes_received);
 				!streamed) {
-				close_conn(conn);
+				settle_blocking_connection(lease, pool, false);
 				return std::unexpected(std::move(streamed).error());
 			}
 		}
 	}
 	tel.body = std::chrono::steady_clock::now() - t_body;
-	close_conn(conn);
+	settle_blocking_connection(lease, pool, reusable);
 	response.telemetry = tel;
 	return response;
 }
@@ -1186,11 +1402,17 @@ export namespace conflux::http {
 
 class HttpClient {
 	HttpClientOptions opts_;
+	std::shared_ptr<client_detail::BlockingConnectionPool> blocking_pool_;
 
 public:
 	explicit HttpClient(
 		HttpClientOptions opts = {})
-		: opts_{std::move(opts)} {}
+		: opts_{std::move(opts)}
+		, blocking_pool_{
+			  opts_.reuse_connections ? std::make_shared<client_detail::BlockingConnectionPool>(
+											opts_.max_idle_connections,
+											opts_.idle_connection_timeout) :
+										nullptr} {}
 	[[nodiscard]] HttpClientOptions const &options() const noexcept { return opts_; }
 	[[nodiscard]] ClientResult blocking_send(
 		ClientRequest const &req) const {
@@ -1198,7 +1420,7 @@ public:
 		ClientRequest current = req;
 		HttpTelemetry total_tel{};
 		for (;;) {
-			auto result = client_detail::do_blocking_request(current, effective_opts);
+			auto result = client_detail::do_blocking_request(current, effective_opts, blocking_pool_.get());
 			if (!result) {
 				return result;
 			}
@@ -1221,7 +1443,7 @@ public:
 	[[nodiscard]] ClientStreamResult blocking_send_streaming(
 		ClientRequest const &req,
 		ClientBodyChunkSink sink) const {
-		return client_detail::do_blocking_request_streaming(req, opts_, sink);
+		return client_detail::do_blocking_request_streaming(req, opts_, sink, blocking_pool_.get());
 	}
 };
 

@@ -7,6 +7,7 @@
 
 import std;
 import conflux.net.config;
+import conflux.net.client_wire;
 import conflux.net.http.client;
 import conflux.net.router;
 import conflux.tests.support;
@@ -151,6 +152,45 @@ TEST_CASE(
 	CHECK(response->head.status == 200);
 	CHECK(std::string{response->head.headers["content-type"]} == "application/json");
 	CHECK(response->body == R"({"status":"ok"})");
+}
+
+TEST_CASE(
+	"http client: blocking client reuses an eligible HTTP/1.1 connection") {
+	ensure_client_server();
+	HttpClient client{};
+	auto const url = std::format("http://127.0.0.1:{}/api/ping", g_client_port);
+	auto first = client.blocking_send(chttp::ClientRequest::get(url));
+	REQUIRE(first);
+	CHECK_FALSE(first->telemetry.reused_connection);
+	auto copied_client = client;
+	auto second = copied_client.blocking_send(chttp::ClientRequest::get(url));
+	REQUIRE(second);
+	CHECK(second->telemetry.reused_connection);
+	CHECK(second->body == R"({"status":"ok"})");
+}
+
+TEST_CASE(
+	"http client: response parser preserves connection close semantics") {
+	auto parsed = chttp::client_wire::parse_http1_response_head(
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close",
+		1024);
+	REQUIRE(parsed);
+	CHECK(parsed->http_1_1);
+	CHECK(parsed->connection_close);
+	CHECK_FALSE(parsed->connection_keep_alive);
+}
+
+TEST_CASE(
+	"http client: connection reuse can be disabled") {
+	ensure_client_server();
+	HttpClientOptions options{};
+	options.reuse_connections = false;
+	HttpClient client{options};
+	auto const url = std::format("http://127.0.0.1:{}/api/ping", g_client_port);
+	REQUIRE(client.blocking_send(chttp::ClientRequest::get(url)));
+	auto second = client.blocking_send(chttp::ClientRequest::get(url));
+	REQUIRE(second);
+	CHECK_FALSE(second->telemetry.reused_connection);
 }
 
 TEST_CASE(

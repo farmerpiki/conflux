@@ -12,10 +12,6 @@ Resolved claims were removed instead of kept as a historical checklist.
 
 ## HTTP Client Questions
 
-- Later explicit phase: add client connection pooling/reuse only after the
-  current client contract settles. Server-side proxy/auth/cookie/tracing modules
-  exist; this item is about the client transport still opening one connection
-  per request.
 - Future client surfaces still absent today: retry/backoff policy hooks,
   client-side SSE parsing, request body streaming/chunked send, client HTTP/2
   or HTTP/3, content-coding decode, client-side proxy support, cookie jar, and
