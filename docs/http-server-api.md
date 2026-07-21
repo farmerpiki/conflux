@@ -457,9 +457,31 @@ HTTP ring thread. Conflux does not silently offload blocking work: disk I/O,
 DNS, DB calls, client HTTP, sleeps, and heavy CPU work must move through an
 explicit async API or an explicit worker/offload path.
 
-Request bodies are bounded and buffered in memory today. Raise `max_body_size`
-deliberately for known workloads; arbitrary large uploads need the deferred
-streaming upload API rather than hidden spill-to-disk behavior.
+Request bodies are bounded and buffered unless an async app handler explicitly
+accepts `http::UploadBody`. The streaming extractor starts the handler after
+headers, leaves `RequestView::body`, form fields, and uploaded-file views empty,
+and exposes bounded chunks through `read()` or `discard()`. HTTP/1, HTTP/2, and
+HTTP/3 all feed DATA bytes incrementally and enforce global and route-local body
+limits. Concurrent `read()` calls are rejected.
+
+```cpp
+app.post("/upload", [](http::UploadBody body) -> conflux::work::Task<http::Response> {
+    std::uint64_t bytes = 0;
+    while (true) {
+        auto next = co_await body.read();
+        if (!next) co_return http::upload_error_response(next.error());
+        if (!*next) break;
+        bytes += (*next)->bytes().size();
+    }
+    co_return http::text(std::format("{}", bytes));
+});
+```
+
+`UploadBody::save_to()` additionally requires an active async file reader. The
+HTTP/1 and HTTP/2 server-ring paths provide one; HTTP/3 handlers should consume
+chunks with `read()` or `discard()` until its separate QUIC owner gains async
+file integration. Large multipart forms still require a future streaming
+multipart event extractor rather than a larger unbounded body limit.
 
 ```cpp
 // First-contact handler: runs inline on the HTTP ring thread and borrows the request.

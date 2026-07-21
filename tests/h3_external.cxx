@@ -5,9 +5,12 @@
 
 import std;
 import conflux.types;
+import conflux.http.extended;
+import conflux.net.app;
 import conflux.net.config;
 import conflux.net.router;
 import conflux.tests.external_support;
+import conflux.work;
 namespace {
 
 conflux::http::Router make_router() {
@@ -57,6 +60,69 @@ TEST_CASE(
 			fx.port()));
 	REQUIRE(code == 0);
 	REQUIRE(out == "4096");
+}
+TEST_CASE(
+	"h3: UploadBody handler starts before the request body completes") {
+	auto handler_started = std::make_shared<std::atomic_bool>(false);
+	auto app = conflux::http::app();
+	app.put(
+		"/stream-upload",
+		[handler_started](conflux::http::UploadBody body) -> conflux::work::Task<conflux::http::Response> {
+			handler_started->store(true, std::memory_order_release);
+			std::string payload;
+			while (true) {
+				auto read = co_await body.read();
+				if (!read) {
+					co_return conflux::http::upload_error_response(read.error());
+				}
+				if (!*read) {
+					break;
+				}
+				payload += (*read)->text_view();
+			}
+			co_return conflux::http::text(std::move(payload));
+		});
+	conflux::tests::Http3ServerFixture const fx{std::move(conflux::http::router(app))};
+	auto request = std::async(std::launch::async, [&fx] {
+		return conflux::tests::run_cmd(
+			std::format(
+				"(printf abc; sleep 2; printf def) | "
+				"curl -sk --http3-only --max-time 5 --resolve localhost:{}:127.0.0.1 "
+				"-T - https://localhost:{}/stream-upload",
+				fx.port(),
+				fx.port()));
+	});
+	auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{1200};
+	while (!handler_started->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{10});
+	}
+	REQUIRE(handler_started->load(std::memory_order_acquire));
+	auto [code, out] = request.get();
+	REQUIRE(code == 0);
+	REQUIRE(out == "abcdef");
+}
+TEST_CASE(
+	"h3: UploadBody route-local limit returns 413") {
+	auto app = conflux::http::app();
+	app.post(
+		   "/stream-upload",
+		   [](conflux::http::UploadBody body) -> conflux::work::Task<conflux::http::Response> {
+			   auto discarded = co_await body.discard();
+			   if (!discarded) {
+				   co_return conflux::http::upload_error_response(discarded.error());
+			   }
+			   co_return conflux::http::text("unexpected");
+		   })
+		.max_body_size(4);
+	conflux::tests::Http3ServerFixture const fx{std::move(conflux::http::router(app))};
+	auto [code, out] = conflux::tests::run_cmd(
+		std::format(
+			"curl -sk --http3-only --max-time 5 --resolve localhost:{}:127.0.0.1 "
+			"-d abcdef -o /dev/null -w '%{{http_code}}' https://localhost:{}/stream-upload",
+			fx.port(),
+			fx.port()));
+	REQUIRE(code == 0);
+	REQUIRE(out == "413");
 }
 TEST_CASE(
 	"h3: DATA over max body is rejected") {

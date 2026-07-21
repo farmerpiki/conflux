@@ -86,8 +86,12 @@ struct Http3Stream {
 	std::string scheme;
 	std::vector<std::pair<std::string, std::string>> headers;
 	std::string body;
+	std::shared_ptr<conflux::http::detail::UploadBodyState> upload_body{};
+	std::shared_ptr<conflux::http::DeferredResponse> deferred_response{};
 	std::size_t expected_body_size{};
+	std::size_t body_received{};
 	bool request_complete{false};
+	bool request_body_cancelled{false};
 	bool response_submitted{false};
 	bool seen_content_length{false};
 	bool rejected{false};
@@ -151,6 +155,7 @@ struct Http3Conn {
 	bool handshake_done{false};
 	std::array<std::uint8_t, 16> ip_key{};
 	std::size_t max_body_size{0};
+	std::size_t upload_stream_queue_capacity{16};
 };
 void register_cid_on_listener(Http3Conn *c, std::array<std::uint8_t, kCidLen> const &key);
 void unregister_cid_on_listener(Http3Conn *c, std::array<std::uint8_t, kCidLen> const &key);
@@ -245,6 +250,22 @@ int stream_stop_sending_cb(
 	return 0;
 }
 void dispatch_stream(Http3Conn *c, Http3Stream &s);
+void h3_submit_response(Http3Conn *c, Http3Stream &s, conflux::http::Response response);
+void h3_process_deferred_response(Http3Conn *c, Http3Stream &s);
+bool h3_try_start_upload_request(Http3Conn *c, Http3Stream &s);
+void h3_cancel_request_read(
+	Http3Conn *c,
+	Http3Stream &s,
+	std::uint64_t error_code) {
+	if (s.request_body_cancelled) {
+		return;
+	}
+	s.request_body_cancelled = true;
+	auto _ = ngtcp2_conn_shutdown_stream_read(c->conn.get(), 0, s.stream_id, error_code);
+	if (c->h3conn.get() != nullptr) {
+		_ = nghttp3_conn_shutdown_stream_read(c->h3conn.get(), s.stream_id);
+	}
+}
 void h3_reject_stream(
 	Http3Conn *c,
 	Http3Stream &s,
@@ -266,19 +287,45 @@ int h3_recv_data_cb(
 		return 0;
 	}
 	auto &s = *it->second;
-	if (s.rejected) {
+	if (s.rejected || s.request_body_cancelled) {
 		return 0;
 	}
-	if (c->max_body_size != 0 && (datalen > c->max_body_size || s.body.size() > c->max_body_size - datalen)) {
-		h3_reject_stream(c, s, stream_id, NGHTTP3_H3_REQUEST_REJECTED);
+	if (c->max_body_size != 0 && (datalen > c->max_body_size || s.body_received > c->max_body_size - datalen)) {
+		if (s.upload_body) {
+			s.upload_body->fail(
+				conflux::http::UploadError{
+					.kind = conflux::http::UploadErrorKind::body_too_large,
+					.detail = "HTTP/3 upload exceeds body limit"});
+			h3_cancel_request_read(c, s, NGHTTP3_H3_REQUEST_CANCELLED);
+			h3_process_deferred_response(c, s);
+		} else {
+			h3_reject_stream(c, s, stream_id, NGHTTP3_H3_REQUEST_REJECTED);
+		}
 		return 0;
 	}
 	if (s.seen_content_length
-		&& (s.body.size() > s.expected_body_size || datalen > s.expected_body_size - s.body.size())) {
+		&& (s.body_received > s.expected_body_size || datalen > s.expected_body_size - s.body_received)) {
+		if (s.upload_body) {
+			s.upload_body->fail(
+				conflux::http::UploadError{
+					.kind = conflux::http::UploadErrorKind::io_error,
+					.detail = "HTTP/3 upload exceeds Content-Length"});
+		}
 		h3_reject_stream(c, s, stream_id, NGHTTP3_H3_MESSAGE_ERROR);
 		return 0;
 	}
-	s.body.append(reinterpret_cast<char const *>(data), datalen);
+	s.body_received += datalen;
+	if (s.upload_body) {
+		auto pushed = s.upload_body->push(std::string{reinterpret_cast<char const *>(data), datalen});
+		if (!pushed) {
+			auto error = std::move(pushed).error();
+			s.upload_body->fail(error);
+			h3_cancel_request_read(c, s, NGHTTP3_H3_REQUEST_CANCELLED);
+		}
+		h3_process_deferred_response(c, s);
+	} else {
+		s.body.append(reinterpret_cast<char const *>(data), datalen);
+	}
 	return 0;
 }
 int h3_recv_header_cb(
@@ -346,10 +393,14 @@ int h3_begin_headers_cb(
 }
 int h3_end_headers_cb(
 	nghttp3_conn * /*conn*/,
-	std::int64_t /*stream_id*/,
+	std::int64_t stream_id,
 	int /*fin*/,
-	void * /*conn_user_data*/,
+	void *conn_user_data,
 	void * /*stream_user_data*/) {
+	auto *c = static_cast<Http3Conn *>(conn_user_data);
+	if (auto it = c->streams.find(stream_id); it != c->streams.end() && !it->second->rejected) {
+		auto _ = h3_try_start_upload_request(c, *it->second);
+	}
 	return 0;
 }
 int h3_end_stream_cb(
@@ -365,12 +416,23 @@ int h3_end_stream_cb(
 	if (it->second->rejected) {
 		return 0;
 	}
-	if (it->second->seen_content_length && it->second->body.size() != it->second->expected_body_size) {
+	if (it->second->seen_content_length && it->second->body_received != it->second->expected_body_size) {
+		if (it->second->upload_body) {
+			it->second->upload_body->fail(
+				conflux::http::UploadError{
+					.kind = conflux::http::UploadErrorKind::io_error,
+					.detail = "HTTP/3 upload ended before Content-Length"});
+		}
 		h3_reject_stream(c, *it->second, stream_id, NGHTTP3_H3_MESSAGE_ERROR);
 		return 0;
 	}
 	it->second->request_complete = true;
-	dispatch_stream(c, *it->second);
+	if (it->second->upload_body) {
+		it->second->upload_body->finish();
+		h3_process_deferred_response(c, *it->second);
+	} else if (!it->second->response_submitted) {
+		dispatch_stream(c, *it->second);
+	}
 	return 0;
 }
 int h3_stream_close_cb(
@@ -380,6 +442,17 @@ int h3_stream_close_cb(
 	void *conn_user_data,
 	void * /*stream_user_data*/) {
 	auto *c = static_cast<Http3Conn *>(conn_user_data);
+	if (auto it = c->streams.find(stream_id); it != c->streams.end()) {
+		if (it->second->upload_body && !it->second->request_complete) {
+			it->second->upload_body->fail(
+				conflux::http::UploadError{
+					.kind = conflux::http::UploadErrorKind::cancelled,
+					.detail = "HTTP/3 upload stream closed"});
+		}
+		if (it->second->deferred_response) {
+			it->second->deferred_response->cancel_disconnect();
+		}
+	}
 	c->streams.erase(stream_id);
 	return 0;
 }
@@ -566,7 +639,6 @@ void dispatch_stream(
 	if (s.rejected || s.response_submitted) {
 		return;
 	}
-	s.response_submitted = true;
 	conflux::http::HttpFieldsView hdrs_view;
 	for (auto const &[k, v]: s.headers) {
 		hdrs_view.emplace_back(k, v);
@@ -574,15 +646,82 @@ void dispatch_stream(
 	std::string const remote = addr_to_string(reinterpret_cast<sockaddr const *>(&c->remote_addr));
 	conflux::http::RequestView const
 		req{s.method, s.path, "HTTP/3", remote, true, {}, std::move(hdrs_view), {}, {}, {}, {}, s.body};
+	conflux::http::Response response;
 	if (c->router == nullptr) {
-		s.response = conflux::http::Response::internal_error("no router");
+		response = conflux::http::Response::internal_error("no router");
 	} else {
 		try {
-			s.response = c->router->dispatch(req);
+			response = c->router->dispatch(req);
 		} catch (std::exception const &ex) {
-			s.response = conflux::http::Response::internal_error(ex.what());
-		} catch (...) { s.response = conflux::http::Response::internal_error(); }
+			response = conflux::http::Response::internal_error(ex.what());
+		} catch (...) { response = conflux::http::Response::internal_error(); }
 	}
+	h3_submit_response(c, s, std::move(response));
+}
+bool h3_try_start_upload_request(
+	Http3Conn *c,
+	Http3Stream &s) {
+	if (s.rejected
+		|| s.response_submitted
+		|| s.upload_body
+		|| c->router == nullptr
+		|| !c->router->has_context_routes()) {
+		return false;
+	}
+	conflux::http::HttpFieldsView hdrs_view;
+	for (auto const &[k, v]: s.headers) {
+		hdrs_view.emplace_back(k, v);
+	}
+	std::string const remote = addr_to_string(reinterpret_cast<sockaddr const *>(&c->remote_addr));
+	conflux::http::RequestView const
+		req{s.method, s.path, "HTTP/3", remote, true, {}, std::move(hdrs_view), {}, {}, {}, {}, {}};
+	auto upload_body = std::make_shared<conflux::http::detail::UploadBodyState>(
+		s.seen_content_length ? std::optional<std::uint64_t>{s.expected_body_size} : std::nullopt,
+		c->upload_stream_queue_capacity);
+	std::optional<conflux::http::Response> dispatched;
+	try {
+		dispatched = c->router->dispatch_context(req, conflux::http::RequestContext{.upload_body = upload_body});
+	} catch (std::exception const &ex) {
+		dispatched = conflux::http::Response::internal_error(ex.what());
+	} catch (...) { dispatched = conflux::http::Response::internal_error(); }
+	if (!dispatched) {
+		return false;
+	}
+	s.upload_body = std::move(upload_body);
+	if (dispatched->is_deferred()) {
+		s.deferred_response = dispatched->take_deferred_response();
+		h3_process_deferred_response(c, s);
+	} else {
+		h3_submit_response(c, s, std::move(*dispatched));
+	}
+	return true;
+}
+void h3_process_deferred_response(
+	Http3Conn *c,
+	Http3Stream &s) {
+	if (!s.deferred_response || s.response_submitted) {
+		return;
+	}
+	auto ready = s.deferred_response->take_ready();
+	if (!ready) {
+		return;
+	}
+	s.deferred_response.reset();
+	if (!s.request_complete) {
+		h3_cancel_request_read(c, s, NGHTTP3_H3_REQUEST_CANCELLED);
+	}
+	s.upload_body.reset();
+	h3_submit_response(c, s, std::move(*ready));
+}
+void h3_submit_response(
+	Http3Conn *c,
+	Http3Stream &s,
+	conflux::http::Response response) {
+	if (s.rejected || s.response_submitted) {
+		return;
+	}
+	s.response_submitted = true;
+	s.response = std::move(response);
 	if (s.response.is_text()) {
 		s.response_body_buf = s.response.take_text_body();
 	} else if (s.response.is_mapped_file()) {
@@ -671,10 +810,12 @@ public:
 	Http3Listener(
 		conflux::http::Router const *router,
 		conflux::http::Http3Config const &cfg,
+		std::size_t upload_stream_queue_capacity,
 		std::uint16_t port,
 		SSL_CTX *ssl_ctx)
 		: router_(router)
 		, cfg_(cfg)
+		, upload_stream_queue_capacity_{upload_stream_queue_capacity == 0 ? 1 : upload_stream_queue_capacity}
 		, port_(port)
 		, ssl_ctx_(ssl_ctx) {}
 	~Http3Listener() { stop(); }
@@ -753,13 +894,21 @@ public:
 
 private:
 	void run_loop() {
-		pollfd pfds[3]{};
+		std::vector<pollfd> pfds;
 		while (!stopping_.test(std::memory_order_acquire)) {
-			pfds[0] = {udp_fd_, POLLIN, 0};
-			pfds[1] = {shutdown_efd_, POLLIN, 0};
-			pfds[2] = {timer_fd_, POLLIN, 0};
+			pfds.clear();
+			pfds.push_back({udp_fd_, POLLIN, 0});
+			pfds.push_back({shutdown_efd_, POLLIN, 0});
+			pfds.push_back({timer_fd_, POLLIN, 0});
+			for (auto const &conn: conns_ | std::views::values) {
+				for (auto const &stream: conn->streams | std::views::values) {
+					if (stream->deferred_response && !stream->response_submitted) {
+						pfds.push_back({stream->deferred_response->eventfd_fd(), POLLIN, 0});
+					}
+				}
+			}
 			int const timeout_ms = compute_poll_timeout_ms();
-			int const rv = ::poll(pfds, 3, timeout_ms);
+			int const rv = ::poll(pfds.data(), pfds.size(), timeout_ms);
 			if (rv < 0) {
 				if (errno == EINTR) {
 					continue;
@@ -777,6 +926,7 @@ private:
 				drain_udp();
 			}
 			process_expirations();
+			process_deferred_responses();
 			flush_all();
 			arm_earliest_timer();
 			gc_closed_conns();
@@ -802,6 +952,15 @@ private:
 			std::uint64_t const exp = ngtcp2_conn_get_expiry(c->conn.get());
 			if (exp < earliest) {
 				earliest = exp;
+			}
+			for (auto const &stream: c->streams | std::views::values) {
+				if (!stream->deferred_response || stream->response_submitted) {
+					continue;
+				}
+				auto const deadline = stream->deferred_response->deadline().time_since_epoch();
+				auto const deadline_ns =
+					static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline).count());
+				earliest = std::min(earliest, deadline_ns);
 			}
 		}
 		if (earliest == UINT64_MAX) {
@@ -844,6 +1003,22 @@ private:
 					c->closing = true;
 				} else {
 					dirty_conns_.insert(c->scid_key);
+				}
+			}
+		}
+	}
+	void process_deferred_responses() {
+		auto const now = std::chrono::steady_clock::now();
+		for (auto &conn: conns_ | std::views::values) {
+			for (auto &stream: conn->streams | std::views::values) {
+				if (!stream->deferred_response || stream->response_submitted) {
+					continue;
+				}
+				auto _ = stream->deferred_response->expire_if_past_deadline(now);
+				bool const was_submitted = stream->response_submitted;
+				h3_process_deferred_response(conn.get(), *stream);
+				if (!was_submitted && stream->response_submitted) {
+					dirty_conns_.insert(conn->scid_key);
 				}
 			}
 		}
@@ -1016,6 +1191,7 @@ private:
 		c->listener = this;
 		c->ip_key = ipkey;
 		c->max_body_size = cfg_.max_body_size;
+		c->upload_stream_queue_capacity = upload_stream_queue_capacity_;
 		memcpy(&c->remote_addr, &remote, remote_len);
 		c->remote_addrlen = remote_len;
 		c->local_addrlen = sizeof(c->local_addr);
@@ -1196,6 +1372,18 @@ private:
 	}
 	static void free_quic_state(
 		Http3Conn *c) noexcept {
+		for (auto &stream: c->streams | std::views::values) {
+			if (stream->upload_body && !stream->request_complete) {
+				stream->upload_body->fail(
+					conflux::http::UploadError{
+						.kind = conflux::http::UploadErrorKind::cancelled,
+						.detail = "HTTP/3 connection closed"});
+			}
+			if (stream->deferred_response) {
+				stream->deferred_response->cancel_shutdown();
+			}
+		}
+		c->streams.clear();
 		c->h3conn.reset();
 		c->ossl_ctx.reset();
 		c->ssl.reset();
@@ -1244,6 +1432,7 @@ public:
 private:
 	conflux::http::Router const *router_;
 	conflux::http::Http3Config cfg_;
+	std::size_t upload_stream_queue_capacity_;
 	std::uint16_t port_;
 	SSL_CTX *ssl_ctx_;
 	int udp_fd_{-1};

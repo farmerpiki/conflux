@@ -410,6 +410,7 @@ void start_http3_listener(
 	auto listener = std::make_unique<conflux::http::detail::Http3Listener>(
 		impl.use_vhost ? nullptr : &impl.router,
 		impl.cfg.http3,
+		impl.cfg.upload_stream_queue_capacity,
 		h3_port,
 		impl.http3_tls_ctx->native_handle());
 	listener->start();
