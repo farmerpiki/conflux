@@ -229,6 +229,7 @@ void Ring::install_http1_deferred_response(
 		return;
 	}
 	if (conn.http1_upload_body) {
+		bool const multipart_parse_error = conn.http1_upload_body->take_multipart_parse_error();
 		conn.http1_upload_body->abandon_consumer();
 		conn.http1_upload_body.reset();
 		conn.http1_upload_request_storage.reset();
@@ -238,6 +239,9 @@ void Ring::install_http1_deferred_response(
 		conn.close_after_send = true;
 		std::scoped_lock lk{metrics_mu_};
 		++upload_counters_.canceled_by_handler;
+		if (multipart_parse_error) {
+			++upload_counters_.multipart_parse_errors;
+		}
 	}
 	if (conn.deferred_efd >= 0) {
 		deferred_waits.erase(conn.deferred_efd);

@@ -943,6 +943,10 @@ void finish_http1_upload(
 		ring.upload_counters_.bytes_consumed += conn.http1_upload_body->bytes_read();
 	}
 	conn.http1_upload_body->finish();
+	if (conn.http1_upload_body->take_multipart_parse_error()) {
+		std::scoped_lock lk{ring.metrics_mu_};
+		++ring.upload_counters_.multipart_parse_errors;
+	}
 	conn.http1_upload_body.reset();
 	conn.http1_upload_request_storage.reset();
 	conn.http1_upload_content_length.reset();
@@ -1145,9 +1149,13 @@ void feed_http1_upload(
 		return;
 	}
 	if (conn.http1_upload_body->consumer_abandoned()) {
+		bool const multipart_parse_error = conn.http1_upload_body->take_multipart_parse_error();
 		{
 			std::scoped_lock lk{ring.metrics_mu_};
 			++ring.upload_counters_.canceled_by_handler;
+			if (multipart_parse_error) {
+				++ring.upload_counters_.multipart_parse_errors;
+			}
 		}
 		conn.close_after_send = true;
 		conn.partial.clear();

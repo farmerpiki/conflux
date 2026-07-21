@@ -125,6 +125,43 @@ TEST_CASE(
 	REQUIRE(out == "413");
 }
 TEST_CASE(
+	"h3: MultipartUpload streams curl form data") {
+	auto app = conflux::http::app();
+	app.post(
+		"/multipart-upload",
+		[](conflux::http::MultipartUpload upload) -> conflux::work::Task<conflux::http::Response> {
+			std::string result;
+			while (true) {
+				auto next = co_await upload.read();
+				if (!next) {
+					co_return conflux::http::upload_error_response(next.error());
+				}
+				if (!*next) {
+					break;
+				}
+				if (auto const *begin = std::get_if<conflux::http::MultipartPartBegin>(&**next)) {
+					result += std::format("[{}:{}]", begin->name, begin->filename);
+				} else if (auto const *data = std::get_if<conflux::http::MultipartPartData>(&**next)) {
+					result += data->text_view();
+				} else {
+					result += "[/]";
+				}
+			}
+			co_return conflux::http::text(result);
+		});
+	conflux::tests::Http3ServerFixture const fx{std::move(conflux::http::router(app))};
+	auto [code, out] = conflux::tests::run_cmd(
+		std::format(
+			"printf h3-file | curl -sk --http3-only --max-time 5 "
+			"--resolve localhost:{}:127.0.0.1 "
+			"-F 'upload=@-;filename=h3.txt;type=text/plain' "
+			"https://localhost:{}/multipart-upload",
+			fx.port(),
+			fx.port()));
+	REQUIRE(code == 0);
+	REQUIRE(out == "[upload:h3.txt]h3-file[/]");
+}
+TEST_CASE(
 	"h3: DATA over max body is rejected") {
 	conflux::http::Config cfg{};
 	cfg.max_body_size = 8;

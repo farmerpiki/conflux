@@ -323,16 +323,20 @@ void App::validate_route_extractors_and_body_policy(
 					.source_line = route.source_line});
 		}
 		auto const has_upload_body = std::ranges::contains(route.extractors, "UploadBody");
-		if (has_upload_body && route.handler_kind != "app") {
+		auto const has_multipart_upload = std::ranges::contains(route.extractors, "MultipartUpload");
+		auto const has_streaming_upload = has_upload_body || has_multipart_upload;
+		if (has_streaming_upload && route.handler_kind != "app") {
 			report.issues.push_back(
 				ValidationIssue{
-					.message = "UploadBody extractor requires an app async handler",
+					.message = std::format(
+						"{} extractor requires an app async handler",
+						has_multipart_upload ? "MultipartUpload" : "UploadBody"),
 					.method = route.method,
 					.path = route.path,
 					.source_file = route.source_file,
 					.source_line = route.source_line});
 		}
-		if (has_upload_body) {
+		if (has_streaming_upload) {
 			static constexpr std::array<std::string_view, 8> buffered_body_extractors{
 				"BodyText",
 				"BodyBytes",
@@ -346,13 +350,24 @@ void App::validate_route_extractors_and_body_policy(
 				if (std::ranges::contains(buffered_body_extractors, std::string_view{extractor})) {
 					report.issues.push_back(
 						ValidationIssue{
-							.message =
-								std::format("UploadBody cannot be combined with buffered body extractor {}", extractor),
+							.message = std::format(
+								"{} cannot be combined with buffered body extractor {}",
+								has_multipart_upload ? "MultipartUpload" : "UploadBody",
+								extractor),
 							.method = route.method,
 							.path = route.path,
 							.source_file = route.source_file,
 							.source_line = route.source_line});
 				}
+			}
+			if (has_upload_body && has_multipart_upload) {
+				report.issues.push_back(
+					ValidationIssue{
+						.message = "UploadBody cannot be combined with MultipartUpload",
+						.method = route.method,
+						.path = route.path,
+						.source_file = route.source_file,
+						.source_line = route.source_line});
 			}
 		}
 		if (route.uses_body && !route_has_body_limit(route)) {

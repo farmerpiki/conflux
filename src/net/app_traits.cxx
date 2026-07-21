@@ -216,6 +216,9 @@ concept OwnedBodyBytesArg = std::same_as<std::remove_cvref_t<Arg>, OwnedBodyByte
 template<class Arg>
 concept UploadBodyArg = std::same_as<std::remove_cvref_t<Arg>, UploadBody>;
 
+template<class Arg>
+concept MultipartUploadArg = std::same_as<std::remove_cvref_t<Arg>, MultipartUpload>;
+
 #if CONFLUX_HAS_JSON
 template<class Arg>
 concept JsonDocumentArg = std::same_as<std::remove_cvref_t<Arg>, JsonDocument>;
@@ -320,6 +323,7 @@ consteval bool has_state_arg_impl(
 			|| BodyBytesArg<std::tuple_element_t<Is, Args>>
 			|| OwnedBodyBytesArg<std::tuple_element_t<Is, Args>>
 			|| UploadBodyArg<std::tuple_element_t<Is, Args>>
+			|| MultipartUploadArg<std::tuple_element_t<Is, Args>>
 #if CONFLUX_HAS_JSON
 			|| JsonDocumentArg<std::tuple_element_t<Is, Args>>
 			|| JsonPatchArg<std::tuple_element_t<Is, Args>>
@@ -345,7 +349,10 @@ consteval bool has_state_arg() {
 template<class Args, std::size_t... Is>
 consteval bool has_upload_body_arg_impl(
 	std::index_sequence<Is...>) {
-	return (false || ... || UploadBodyArg<std::tuple_element_t<Is, Args>>);
+	return (
+		false
+		|| ...
+		|| (UploadBodyArg<std::tuple_element_t<Is, Args>> || MultipartUploadArg<std::tuple_element_t<Is, Args>>));
 }
 
 template<class Args>

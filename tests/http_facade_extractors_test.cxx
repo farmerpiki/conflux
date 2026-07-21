@@ -1239,6 +1239,101 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"http facade: multipart upload streams split boundaries and part metadata",
+	"[http.facade]") {
+	auto app = http::app();
+	app.post("/multipart-stream", [](http::MultipartUpload upload) -> conflux::work::Task<http::Response> {
+		std::string result;
+		while (true) {
+			auto next = co_await upload.read();
+			if (!next) {
+				co_return http::upload_error_response(next.error());
+			}
+			if (!*next) {
+				break;
+			}
+			if (auto const *begin = std::get_if<http::MultipartPartBegin>(&**next)) {
+				result += std::format(
+					"begin({},{},{},{});",
+					begin->name,
+					begin->filename,
+					begin->content_type,
+					begin->headers["x-part"]);
+			} else if (auto const *data = std::get_if<http::MultipartPartData>(&**next)) {
+				result += data->text_view();
+			} else {
+				result += ";end;";
+			}
+		}
+		co_return http::text(result);
+	});
+
+	auto const body = std::string{
+		"--split-boundary\r\n"
+		"Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+		"Report\r\n"
+		"--split-boundary\r\n"
+		"Content-Disposition: form-data; name=\"upload\"; filename=\"report.txt\"\r\n"
+		"Content-Type: text/plain\r\n"
+		"X-Part: yes\r\n\r\n"
+		"file-body\r\n--split-boundaryXstill-data\r\n"
+		"--split-boundary--\r\n"};
+	auto upload = std::make_shared<http::detail::UploadBodyState>(body.size(), 128);
+	for (std::size_t pos = 0; pos < body.size();) {
+		auto const count = std::min<std::size_t>(3, body.size() - pos);
+		REQUIRE(upload->push(body.substr(pos, count)));
+		pos += count;
+	}
+	upload->finish();
+
+	http::OwnedRequest req;
+	req.method = "POST";
+	req.path = "/multipart-stream";
+	req.headers.set("content-type", "multipart/form-data; boundary=split-boundary");
+	auto dispatched = http::router(app).dispatch_context(req, http::RequestContext{.upload_body = std::move(upload)});
+	REQUIRE(dispatched.has_value());
+	REQUIRE(dispatched->is_deferred());
+	auto ready = dispatched->deferred_response_ptr()->take_ready();
+	REQUIRE(ready.has_value());
+	CHECK(ready->status == http::kHttpOk);
+	CHECK(
+		ready->text_body()
+		== "begin(title,,text/plain,);Report;end;begin(upload,report.txt,text/plain,yes);"
+		   "file-body\r\n--split-boundaryXstill-data;end;");
+
+	auto routes = app.routes();
+	REQUIRE(routes.size() == 1);
+	CHECK(routes[0].extractors == std::vector<std::string>{"MultipartUpload"});
+	CHECK(routes[0].body_mode == http::BodyMode::streaming_multipart);
+	CHECK(routes[0].consumes == std::vector<std::string>{"multipart/form-data"});
+}
+
+TEST_CASE(
+	"http facade: multipart upload reports a missing closing boundary",
+	"[http.facade]") {
+	auto app = http::app();
+	app.post("/multipart-stream", [](http::MultipartUpload upload) -> conflux::work::Task<http::Response> {
+		auto discarded = co_await upload.discard();
+		if (!discarded) {
+			co_return http::upload_error_response(discarded.error());
+		}
+		co_return http::text("unexpected");
+	});
+	auto upload = std::make_shared<http::detail::UploadBodyState>();
+	REQUIRE(upload->push("--broken\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue"));
+	upload->finish();
+	http::OwnedRequest req;
+	req.method = "POST";
+	req.path = "/multipart-stream";
+	req.headers.set("content-type", "multipart/form-data; boundary=broken");
+	auto dispatched = http::router(app).dispatch_context(req, http::RequestContext{.upload_body = std::move(upload)});
+	REQUIRE(dispatched.has_value());
+	auto ready = dispatched->deferred_response_ptr()->take_ready();
+	REQUIRE(ready.has_value());
+	CHECK(ready->status == http::kHttpBadRequest);
+}
+
+TEST_CASE(
 	"http facade: upload body rejects buffered body extractors",
 	"[http.facade]") {
 	auto app = http::app();

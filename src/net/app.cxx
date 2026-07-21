@@ -1438,6 +1438,9 @@ public:
 		if (contains_extractor("UploadBody")) {
 			meta.body_mode = BodyMode::streaming_raw;
 			meta.consumes = {"application/octet-stream"};
+		} else if (contains_extractor("MultipartUpload")) {
+			meta.body_mode = BodyMode::streaming_multipart;
+			meta.consumes = {"multipart/form-data"};
 		} else if (contains_extractor("Multipart")) {
 			meta.body_mode = BodyMode::buffered_multipart;
 		} else if (meta.uses_body || handler_kind == "json_body") {
@@ -1446,6 +1449,8 @@ public:
 		if constexpr (detail::has_body_extractor<Args>()) {
 			if (contains_extractor("UploadBody")) {
 				meta.consumes = {"application/octet-stream"};
+			} else if (contains_extractor("MultipartUpload")) {
+				meta.consumes = {"multipart/form-data"};
 			} else if (contains_extractor("JsonDocument")) {
 				meta.consumes = {"application/json", "application/problem+json"};
 			} else if (contains_extractor("JsonPatch")) {
@@ -1845,6 +1850,11 @@ public:
 				throw ExtractorFailure{Response::bad_request("upload body is not available")};
 			}
 			return UploadBody{ctx->upload_body};
+		} else if constexpr (detail::MultipartUploadArg<Clean>) {
+			if (ctx == nullptr || !ctx->upload_body) {
+				throw ExtractorFailure{Response::bad_request("multipart upload body is not available")};
+			}
+			return MultipartUpload{ctx->upload_body, req.header("content-type")};
 		} else if constexpr (
 			detail::MultipartArg<Clean>
 			|| detail::RequestIdArg<Clean>
@@ -1866,6 +1876,7 @@ public:
 				"http::PathAt<...>, http::Query<...>, http::Header<...>, http::Cookie<...>, http::Form<...>, "
 				"http::QueryParams<...>, http::FormParams<...>, http::BodyText, http::Json<T>, http::JsonDocument, "
 				"http::JsonPatch, http::MergePatch, http::BodyBytes, http::OwnedBodyBytes, http::Multipart, "
+				"http::UploadBody, http::MultipartUpload, "
 				"http::RequestId, http::ConnectionInfo, http::TraceContext, http::BearerToken, "
 				"http::RequiredBearerToken, http::OptionalBearerToken, http::BasicAuth, http::RequiredBasicAuth, "
 				"http::OptionalBasicAuth, "
@@ -2147,7 +2158,8 @@ public:
 		} else {
 			static_assert(
 				!detail::has_upload_body_arg<Args>(),
-				"http::UploadBody requires an async handler returning conflux::work::Task<http::Response>");
+				"http::UploadBody and http::MultipartUpload require an async handler returning "
+				"conflux::work::Task<http::Response>");
 			auto make_inner = [states = states_, policy, fn = Fn(std::forward<F>(handler))]() mutable {
 				return conflux::http::Router::Handler{
 					[states, policy, &fn](conflux::http::RequestView const &inner_req) mutable {
@@ -2332,7 +2344,8 @@ public:
 		} else {
 			static_assert(
 				!detail::has_upload_body_arg<Args>(),
-				"http::UploadBody requires an async handler returning conflux::work::Task<http::Response>");
+				"http::UploadBody and http::MultipartUpload require an async handler returning "
+				"conflux::work::Task<http::Response>");
 			auto make_inner = [states = states_, policy, fn = Fn(std::forward<F>(handler))]() mutable {
 				return conflux::http::Router::Handler{
 					[states, policy, &fn](conflux::http::RequestView const &inner_req) mutable {

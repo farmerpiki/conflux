@@ -69,6 +69,8 @@ template<class Arg>
 		return "OwnedBodyBytes";
 	} else if constexpr (UploadBodyArg<Clean>) {
 		return "UploadBody";
+	} else if constexpr (MultipartUploadArg<Clean>) {
+		return "MultipartUpload";
 #if CONFLUX_HAS_JSON
 	} else if constexpr (JsonDocumentArg<Clean>) {
 		return "JsonDocument";
@@ -178,6 +180,7 @@ template<class Args, std::size_t... Is>
 			|| BodyBytesArg<std::tuple_element_t<Is, Args>>
 			|| OwnedBodyBytesArg<std::tuple_element_t<Is, Args>>
 			|| UploadBodyArg<std::tuple_element_t<Is, Args>>
+			|| MultipartUploadArg<std::tuple_element_t<Is, Args>>
 #if CONFLUX_HAS_JSON
 			|| FormParamsArg<std::tuple_element_t<Is, Args>>
 			|| JsonDocumentArg<std::tuple_element_t<Is, Args>>

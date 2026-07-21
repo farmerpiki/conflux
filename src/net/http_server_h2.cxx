@@ -618,6 +618,10 @@ void Ring::h2_submit_response(
 		return;
 	}
 	auto &stream = it->second;
+	if (stream.upload_body != nullptr && stream.upload_body->take_multipart_parse_error()) {
+		std::scoped_lock lk{conn.h2_ctx->ring->metrics_mu_};
+		++conn.h2_ctx->ring->upload_counters_.multipart_parse_errors;
+	}
 	bool const prelude_rejected_upload = stream.upload_body != nullptr && stream.upload_body->prelude_rejected();
 	bool const cancel_upload = stream.upload_body != nullptr && !stream.end_stream_seen;
 	if (cancel_upload) {

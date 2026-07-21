@@ -13,7 +13,6 @@ deleted; durable behavior belongs in API and design documentation.
 | Database | `todo/db_remaining.md` | Consumer or shared streaming primitive |
 | io_uring/socket | `todo/io_uring_remaining.md` | Capability, benchmark, or profiling evidence |
 | JSON | `todo/json_remaining.md` | Benchmark, toolchain, or user demand |
-| HTTP server | `todo/server_gaps.md` | Concrete streaming caller or HTTP/3 conformance work |
 | HTTP client | `docs/http-client-reactor-plan.md` | Persistent-reactor state-machine review |
 | Direct-file flow | `docs/io_uring_direct_file_flow_design.md` | Selected use case for an extension |
 | Public naming | `docs/naming-audit.md` | Component-local rename or split |

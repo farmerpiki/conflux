@@ -458,11 +458,11 @@ DNS, DB calls, client HTTP, sleeps, and heavy CPU work must move through an
 explicit async API or an explicit worker/offload path.
 
 Request bodies are bounded and buffered unless an async app handler explicitly
-accepts `http::UploadBody`. The streaming extractor starts the handler after
-headers, leaves `RequestView::body`, form fields, and uploaded-file views empty,
-and exposes bounded chunks through `read()` or `discard()`. HTTP/1, HTTP/2, and
-HTTP/3 all feed DATA bytes incrementally and enforce global and route-local body
-limits. Concurrent `read()` calls are rejected.
+accepts `http::UploadBody` or `http::MultipartUpload`. A streaming extractor
+starts the handler after headers, leaves `RequestView::body`, form fields, and
+uploaded-file views empty, and consumes the same bounded raw upload stream.
+HTTP/1, HTTP/2, and HTTP/3 all feed payload bytes incrementally and enforce
+global and route-local body limits. Concurrent raw-body reads are rejected.
 
 ```cpp
 app.post("/upload", [](http::UploadBody body) -> conflux::work::Task<http::Response> {
@@ -480,8 +480,42 @@ app.post("/upload", [](http::UploadBody body) -> conflux::work::Task<http::Respo
 `UploadBody::save_to()` additionally requires an active async file reader. The
 HTTP/1 and HTTP/2 server-ring paths provide one; HTTP/3 handlers should consume
 chunks with `read()` or `discard()` until its separate QUIC owner gains async
-file integration. Large multipart forms still require a future streaming
-multipart event extractor rather than a larger unbounded body limit.
+file integration.
+
+`MultipartUpload` is the streaming counterpart to buffered `Multipart`. Its
+`read()` returns `PartBegin`, `Data`, and `PartEnd` alternatives, followed by
+`std::nullopt` at EOF. The parser handles boundaries split across transport
+chunks, drains any epilogue before EOF, preserves boundary-like bytes that are
+not valid delimiter lines, and reports malformed/truncated input through
+`UploadErrorKind::malformed_body`.
+
+```cpp
+app.post("/multipart", [](http::MultipartUpload upload)
+    -> conflux::work::Task<http::Response> {
+    while (true) {
+        auto next = co_await upload.read();
+        if (!next) co_return http::upload_error_response(next.error());
+        if (!*next) break;
+        if (auto* begin = std::get_if<http::MultipartPartBegin>(&**next)) {
+            // begin->headers, name, filename, and content_type
+        } else if (auto* data = std::get_if<http::MultipartPartData>(&**next)) {
+            auto bytes = data->bytes();
+            // consume or copy bytes before the next read
+        }
+    }
+    co_return http::no_content();
+});
+```
+
+`MultipartPartBegin` header and metadata views and `MultipartPartData` bytes are
+valid until the next `MultipartUpload::read()` call. Copy anything that must be
+retained. Defaults cap each part at 16 KiB of headers, 100 headers, and the
+request at 1000 parts; data events are at most 64 KiB. The total request remains
+subject to the server and route body limits. `MultipartUpload` is move-only,
+single-consumer, async-only, and cannot be combined with buffered body
+extractors or raw `UploadBody`. `discard()` validates and drains the complete
+multipart stream so a successfully consumed request can remain reusable.
+Parser failures increment `metrics.uploads.multipart_parse_errors`.
 
 ```cpp
 // First-contact handler: runs inline on the HTTP ring thread and borrows the request.

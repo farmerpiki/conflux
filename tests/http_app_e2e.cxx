@@ -330,6 +330,110 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"multipart upload streams HTTP/1 parts before the request body completes") {
+	auto handler_started = std::make_shared<std::atomic_bool>(false);
+	auto app = chttp::App::default_server();
+	app.config().rings = 1;
+	app.config().ring_entries = 64;
+	app.config().startup_banner = false;
+	app.post(
+		"/multipart-upload",
+		[handler_started](chttp::MultipartUpload upload) -> conflux::work::Task<chttp::Response> {
+			handler_started->store(true, std::memory_order_release);
+			std::string result;
+			while (true) {
+				auto next = co_await upload.read();
+				if (!next) {
+					co_return chttp::upload_error_response(next.error());
+				}
+				if (!*next) {
+					break;
+				}
+				if (auto const *begin = std::get_if<chttp::MultipartPartBegin>(&**next)) {
+					result += std::format("[{}:{}]", begin->name, begin->filename);
+				} else if (auto const *data = std::get_if<chttp::MultipartPartData>(&**next)) {
+					result += data->text_view();
+				} else {
+					result += "[/]";
+				}
+			}
+			co_return chttp::text(result);
+		});
+	REQUIRE(app.validate().ok());
+	auto server = std::move(app).try_server({.port = 0});
+	REQUIRE(server.has_value());
+	std::thread thread{[srv = server->get()] { auto _ = srv->run(); }};
+	conflux::tests::wait_for_server((*server)->port());
+	conflux::tests::LocalTcpClient client{(*server)->port()};
+	auto const body = std::string{
+		"--live-boundary\r\n"
+		"Content-Disposition: form-data; name=\"upload\"; filename=\"live.txt\"\r\n"
+		"Content-Type: text/plain\r\n\r\n"
+		"streamed-file\r\n"
+		"--live-boundary--\r\n"};
+	auto const prefix_size = std::size_t{7};
+	auto const request_head = std::format(
+		"POST /multipart-upload HTTP/1.1\r\n"
+		"Host: localhost\r\n"
+		"Content-Type: multipart/form-data; boundary=live-boundary\r\n"
+		"Content-Length: {}\r\n"
+		"Connection: close\r\n\r\n",
+		body.size());
+	REQUIRE(client.send(request_head + body.substr(0, prefix_size)) > 0);
+	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+	while (!handler_started->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{5});
+	}
+	REQUIRE(handler_started->load(std::memory_order_acquire));
+	REQUIRE(client.send(body.substr(prefix_size)) > 0);
+	auto resp = client.read_one_response();
+	auto report = (*server)->drain();
+	if (thread.joinable()) {
+		thread.join();
+	}
+	auto _ = report;
+	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
+	CHECK(extract_body(resp) == "[upload:live.txt]streamed-file[/]");
+}
+
+TEST_CASE(
+	"multipart upload reports malformed HTTP/1 bodies in upload metrics") {
+	auto app = chttp::App::default_server();
+	app.config().rings = 1;
+	app.config().ring_entries = 64;
+	app.config().startup_banner = false;
+	app.post("/multipart-upload", [](chttp::MultipartUpload upload) -> conflux::work::Task<chttp::Response> {
+		auto discarded = co_await upload.discard();
+		if (!discarded) {
+			co_return chttp::upload_error_response(discarded.error());
+		}
+		co_return chttp::text("unexpected");
+	});
+	REQUIRE(app.validate().ok());
+	auto server = std::move(app).try_server({.port = 0});
+	REQUIRE(server.has_value());
+	std::thread thread{[srv = server->get()] { auto _ = srv->run(); }};
+	conflux::tests::wait_for_server((*server)->port());
+	auto const body = std::string{
+		"--broken\r\n"
+		"Content-Disposition: form-data; name=\"field\"\r\n\r\n"
+		"value"};
+	auto resp = conflux::tests::http_post_on(
+		(*server)->port(),
+		"/multipart-upload",
+		"multipart/form-data; boundary=broken",
+		body);
+	auto report = (*server)->drain();
+	if (thread.joinable()) {
+		thread.join();
+	}
+	auto const metrics = (*server)->metrics();
+	(void)report;
+	REQUIRE(resp.starts_with("HTTP/1.1 400 Bad Request"));
+	CHECK(metrics.uploads.multipart_parse_errors == 1);
+}
+
+TEST_CASE(
 	"upload body handler streams HTTP/1 chunked request body") {
 	auto app = chttp::App::default_server();
 	app.config().rings = 1;

@@ -498,6 +498,52 @@ TEST_CASE(
 	REQUIRE(resp.body == "true:0:0:a=b");
 }
 TEST_CASE(
+	"h2: multipart upload parses boundaries split across DATA frames") {
+	conflux::http::Router router;
+	router.add_upload_context_with_timeout(
+		"POST",
+		"/multipart-upload",
+		nullptr,
+		[](conflux::http::RequestView req,
+		   conflux::http::RequestContext const &ctx) -> conflux::work::Task<conflux::http::Response> {
+			conflux::http::MultipartUpload upload{ctx.upload_body, req.header("content-type")};
+			std::string result;
+			while (true) {
+				auto next = co_await upload.read();
+				if (!next) {
+					co_return conflux::http::upload_error_response(next.error());
+				}
+				if (!*next) {
+					break;
+				}
+				if (auto const *begin = std::get_if<conflux::http::MultipartPartBegin>(&**next)) {
+					result += std::format("[{}:{}]", begin->name, begin->filename);
+				} else if (auto const *data = std::get_if<conflux::http::MultipartPartData>(&**next)) {
+					result += data->text_view();
+				} else {
+					result += "[/]";
+				}
+			}
+			co_return conflux::http::Response::text(result);
+		});
+	conflux::tests::HttpsServerFixture const fx{std::move(router)};
+	H2Client client{fx.port()};
+	auto const body = std::string{
+		"--h2-boundary\r\n"
+		"Content-Disposition: form-data; name=\"upload\"; filename=\"h2.txt\"\r\n\r\n"
+		"h2-file\r\n"
+		"--h2-boundary--\r\n"};
+	auto resp = client.post_with_headers_and_frame_size(
+		"/multipart-upload",
+		body,
+		{
+			{"content-type", "multipart/form-data; boundary=h2-boundary"}
+    },
+		1);
+	REQUIRE(resp.status == 200);
+	REQUIRE(resp.body == "[upload:h2.txt]h2-file[/]");
+}
+TEST_CASE(
 	"h2: streaming upload early response cancels remaining DATA") {
 	conflux::http::Router router;
 	router.add_upload_context_with_timeout(
