@@ -743,6 +743,8 @@ class FlowBuilder {
 	Ring &ring_;
 	FlowRuntime &rt_;
 
+	[[nodiscard]] DirectFileBuilder *next_builder() noexcept;
+	[[nodiscard]] DirectFileFlow mark_runtime_allocated(DirectFileFlow flow) noexcept;
 	void reject(std::uint32_t local_idx, int err) noexcept;
 	void reject_unstable_borrowed_paths() noexcept;
 	[[nodiscard]] bool reserve_flow_sqes(
@@ -1258,19 +1260,15 @@ DirectFileFlow FlowBuilder::open_direct(
 	BorrowedPath path,
 	int open_flags,
 	mode_t mode) noexcept {
-	if (rt_.builder_count_ >= kMaxBatch) {
-		if (rt_.rejection_count_ < kMaxBatch) {
-			rt_.rejections_[rt_.rejection_count_++] = {rt_.builder_count_, -ENOBUFS};
-		}
+	auto *b = next_builder();
+	if (b == nullptr) {
 		return DirectFileFlow{nullptr};
 	}
-	auto &b = rt_.builders_[rt_.builder_count_++];
-	b = {};
-	b.slot = slot;
-	auto &op = b.ops[b.op_count++];
+	b->slot = slot;
+	auto &op = b->ops[b->op_count++];
 	op.kind = FlowOpKind::open_direct;
 	op.open = {slot, dfd, path.ptr, open_flags, mode};
-	return DirectFileFlow{&b};
+	return DirectFileFlow{b};
 }
 DirectFileFlow FlowBuilder::open_direct_owned(
 	DirectSlot slot,
@@ -1278,21 +1276,17 @@ DirectFileFlow FlowBuilder::open_direct_owned(
 	OwnedInlinePath path,
 	int open_flags,
 	mode_t mode) noexcept {
-	if (rt_.builder_count_ >= kMaxBatch) {
-		if (rt_.rejection_count_ < kMaxBatch) {
-			rt_.rejections_[rt_.rejection_count_++] = {rt_.builder_count_, -ENOBUFS};
-		}
+	auto *b = next_builder();
+	if (b == nullptr) {
 		return DirectFileFlow{nullptr};
 	}
-	auto &b = rt_.builders_[rt_.builder_count_++];
-	b = {};
-	b.slot = slot;
-	b.owns_path = true;
-	b.owned_path.set_inline(path);
-	auto &op = b.ops[b.op_count++];
+	b->slot = slot;
+	b->owns_path = true;
+	b->owned_path.set_inline(path);
+	auto &op = b->ops[b->op_count++];
 	op.kind = FlowOpKind::open_direct;
-	op.open = {slot, dfd, b.owned_path.c_str(), open_flags, mode};
-	return DirectFileFlow{&b};
+	op.open = {slot, dfd, b->owned_path.c_str(), open_flags, mode};
+	return DirectFileFlow{b};
 }
 DirectFileFlow FlowBuilder::open_direct_owned(
 	DirectSlot slot,
@@ -1301,81 +1295,76 @@ DirectFileFlow FlowBuilder::open_direct_owned(
 	int open_flags,
 	mode_t mode) noexcept {
 	if (rt_.builder_count_ >= kMaxBatch) {
-		if (rt_.rejection_count_ < kMaxBatch) {
-			rt_.rejections_[rt_.rejection_count_++] = {rt_.builder_count_, -ENOBUFS};
-		}
-		return DirectFileFlow{nullptr};
+		return DirectFileFlow{next_builder()};
 	}
 	if (path.find('\0') != std::string_view::npos) {
-		auto &b = rt_.builders_[rt_.builder_count_++];
-		b = {};
-		b.err = -EINVAL;
-		return DirectFileFlow{&b};
+		auto *b = next_builder();
+		b->err = -EINVAL;
+		return DirectFileFlow{b};
 	}
 	if (path.size() <= OwnedInlinePath::cap) {
 		auto p = OwnedInlinePath::from_sv(path);
 		if (!p) {
-			auto &b = rt_.builders_[rt_.builder_count_++];
-			b = {};
-			b.err = p.error();
-			return DirectFileFlow{&b};
+			auto *b = next_builder();
+			b->err = p.error();
+			return DirectFileFlow{b};
 		}
 		return open_direct_owned(slot, dfd, *p, open_flags, mode);
 	}
 	if (path.size() > PATH_MAX) {
-		auto &b = rt_.builders_[rt_.builder_count_++];
-		b = {};
-		b.err = -ENAMETOOLONG;
-		return DirectFileFlow{&b};
+		auto *b = next_builder();
+		b->err = -ENAMETOOLONG;
+		return DirectFileFlow{b};
 	}
-	auto &b = rt_.builders_[rt_.builder_count_++];
-	b = {};
-	b.slot = slot;
-	b.owns_path = true;
-	if (!b.owned_path.set_heap(path)) {
-		b.err = -ENOMEM;
-		return DirectFileFlow{&b};
+	auto *b = next_builder();
+	b->slot = slot;
+	b->owns_path = true;
+	if (!b->owned_path.set_heap(path)) {
+		b->err = -ENOMEM;
+		return DirectFileFlow{b};
 	}
-	auto &op = b.ops[b.op_count++];
+	auto &op = b->ops[b->op_count++];
 	op.kind = FlowOpKind::open_direct;
-	op.open = {slot, dfd, b.owned_path.c_str(), open_flags, mode};
-	return DirectFileFlow{&b};
+	op.open = {slot, dfd, b->owned_path.c_str(), open_flags, mode};
+	return DirectFileFlow{b};
 }
 DirectFileFlow FlowBuilder::open_direct_allocated(
 	int dfd,
 	BorrowedPath path,
 	int open_flags,
 	mode_t mode) noexcept {
-	auto f = open_direct(DirectSlot{}, dfd, path, open_flags, mode);
-	if (f.b_ != nullptr) {
-		f.b_->runtime_allocated_slot = true;
-		f.b_->close_requested = true;
-	}
-	return f;
+	return mark_runtime_allocated(open_direct(DirectSlot{}, dfd, path, open_flags, mode));
 }
 DirectFileFlow FlowBuilder::open_direct_allocated_owned(
 	int dfd,
 	OwnedInlinePath path,
 	int open_flags,
 	mode_t mode) noexcept {
-	auto f = open_direct_owned(DirectSlot{}, dfd, path, open_flags, mode);
-	if (f.b_ != nullptr) {
-		f.b_->runtime_allocated_slot = true;
-		f.b_->close_requested = true;
-	}
-	return f;
+	return mark_runtime_allocated(open_direct_owned(DirectSlot{}, dfd, path, open_flags, mode));
 }
 DirectFileFlow FlowBuilder::open_direct_allocated_owned(
 	int dfd,
 	std::string_view path,
 	int open_flags,
 	mode_t mode) noexcept {
-	auto f = open_direct_owned(DirectSlot{}, dfd, path, open_flags, mode);
-	if (f.b_ != nullptr) {
-		f.b_->runtime_allocated_slot = true;
-		f.b_->close_requested = true;
+	return mark_runtime_allocated(open_direct_owned(DirectSlot{}, dfd, path, open_flags, mode));
+}
+DirectFileBuilder *FlowBuilder::next_builder() noexcept {
+	if (rt_.builder_count_ >= kMaxBatch) {
+		reject(rt_.builder_count_, -ENOBUFS);
+		return nullptr;
 	}
-	return f;
+	auto &builder = rt_.builders_[rt_.builder_count_++];
+	builder = {};
+	return &builder;
+}
+DirectFileFlow FlowBuilder::mark_runtime_allocated(
+	DirectFileFlow flow) noexcept {
+	if (flow.b_ != nullptr) {
+		flow.b_->runtime_allocated_slot = true;
+		flow.b_->close_requested = true;
+	}
+	return flow;
 }
 std::span<FlowRejection const> FlowBuilder::rejected_flows() const noexcept {
 	return {rt_.rejections_.data(), rt_.rejection_count_};

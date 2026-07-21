@@ -99,20 +99,6 @@ struct Connection {
 	long long const s = (ms.count() + 999) / 1000;
 	return static_cast<int>(std::min<long long>(s, INT_MAX));
 }
-void close_conn(
-	Connection &conn) noexcept {
-#if CONFLUX_HAS_TLS
-	if (conn.tls_stream) {
-		conn.tls_stream->shutdown_safe();
-		conn.tls_stream.reset();
-	}
-	conn.tls_ctx.reset();
-#endif
-	if (conn.fd >= 0) {
-		::close(conn.fd);
-		conn.fd = -1;
-	}
-}
 void discard_conn(
 	Connection &conn) noexcept {
 #if CONFLUX_HAS_TLS
@@ -123,6 +109,15 @@ void discard_conn(
 		::close(conn.fd);
 		conn.fd = -1;
 	}
+}
+void close_conn(
+	Connection &conn) noexcept {
+#if CONFLUX_HAS_TLS
+	if (conn.tls_stream) {
+		conn.tls_stream->shutdown_safe();
+	}
+#endif
+	discard_conn(conn);
 }
 struct ConnectionKey {
 	std::string scheme;
