@@ -82,6 +82,28 @@ struct FlowResult {
 		return close_cqe_seen ? std::optional<std::int32_t>{close_raw_res} : std::nullopt;
 	}
 };
+struct OwnedFlowResult {
+	static constexpr std::size_t max_ops = 8;
+	std::array<OpResult, max_ops> op_storage{};
+	std::uint8_t op_count{};
+	bool close_needed{};
+	bool close_in_chain{};
+	bool close_cqe_seen{};
+	std::int32_t close_raw_res{};
+	[[nodiscard]] constexpr std::span<OpResult const> ops() const noexcept {
+		return std::span<OpResult const>{op_storage.data(), op_count};
+	}
+	[[nodiscard]] constexpr bool open_ok() const noexcept { return op_count != 0 && op_storage[0].res >= 0; }
+	[[nodiscard]] std::optional<std::int32_t> cleanup_result() const noexcept {
+		if (!close_needed || !close_cqe_seen) {
+			return std::nullopt;
+		}
+		return close_raw_res;
+	}
+	[[nodiscard]] std::optional<std::int32_t> raw_close_result() const noexcept {
+		return close_cqe_seen ? std::optional<std::int32_t>{close_raw_res} : std::nullopt;
+	}
+};
 // encode_tag / encode_tag_raw — exported so tests can craft CQEs without
 // duplicating the bitfield layout.
 [[nodiscard]] constexpr std::uint64_t encode_tag_raw(
@@ -109,6 +131,7 @@ namespace conflux::uring::flow {
 
 inline constexpr std::uint8_t max_initial_ops = 8;
 inline constexpr std::uint8_t max_chain_cqes = max_initial_ops + 1;
+static_assert(OwnedFlowResult::max_ops == max_initial_ops);
 inline constexpr std::uint32_t kMaxFlows = 4096;
 inline constexpr std::uint32_t kMaxBatch = 64;
 
@@ -210,6 +233,12 @@ static_assert([] {
 		&& decoded.op_index == 0x42u
 		&& decoded.op_kind == 0x7Fu;
 }());
+struct AsyncFlowWaitState {
+	std::mutex mutex{};
+	std::coroutine_handle<> continuation{};
+	std::optional<std::expected<OwnedFlowResult, int>> result{};
+	bool detached{};
+};
 struct DirectFileFlowState {
 	std::uint32_t flow_index;
 	std::uint32_t generation;
@@ -227,6 +256,7 @@ struct DirectFileFlowState {
 	bool close_seen = false;
 	std::int32_t close_res = 0;
 	std::array<OpResult, max_initial_ops> results{};
+	std::shared_ptr<AsyncFlowWaitState> async_waiter{};
 };
 [[nodiscard]] inline bool close_needed_pred(
 	DirectFileFlowState const &st) noexcept {
@@ -520,6 +550,7 @@ private:
 export namespace conflux::uring::flow {
 
 class FlowRuntime;
+class AsyncFlowSubmission;
 
 } // namespace conflux::uring::flow
 // ── Exported: FlowBuilder ───────────────────────────────────────────────────────
@@ -549,7 +580,7 @@ class FlowBuilder {
 		std::uint8_t emitted,
 		bool mode_b,
 		char const *open_path_override) noexcept;
-	[[nodiscard]] bool submit_one_flow(std::uint32_t local_idx) noexcept;
+	[[nodiscard]] DirectFileFlowState *submit_one_flow(std::uint32_t local_idx) noexcept;
 
 public:
 	FlowBuilder(
@@ -588,8 +619,36 @@ public:
 		f.close_if_opened();
 	}
 	[[nodiscard]] std::uint32_t submit() noexcept;
+	[[nodiscard]] AsyncFlowSubmission async_submit() noexcept;
 
 	[[nodiscard]] std::span<FlowRejection const> rejected_flows() const noexcept;
+};
+
+} // namespace conflux::uring::flow
+export namespace conflux::uring::flow {
+
+class AsyncFlowSubmission {
+	std::shared_ptr<AsyncFlowWaitState> state_{};
+	std::optional<std::expected<OwnedFlowResult, int>> immediate_{};
+
+	AsyncFlowSubmission(
+		std::shared_ptr<AsyncFlowWaitState> state) noexcept
+		: state_{std::move(state)} {}
+	explicit AsyncFlowSubmission(
+		int error) noexcept
+		: immediate_{std::unexpected{error}} {}
+
+	friend class FlowBuilder;
+
+public:
+	AsyncFlowSubmission(AsyncFlowSubmission const &) = delete;
+	AsyncFlowSubmission &operator =(AsyncFlowSubmission const &) = delete;
+	AsyncFlowSubmission(AsyncFlowSubmission &&) noexcept = default;
+	AsyncFlowSubmission &operator =(AsyncFlowSubmission &&) = delete;
+	~AsyncFlowSubmission() noexcept;
+	[[nodiscard]] bool await_ready() const noexcept;
+	[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept;
+	[[nodiscard]] std::expected<OwnedFlowResult, int> await_resume() noexcept;
 };
 
 } // namespace conflux::uring::flow
@@ -620,6 +679,37 @@ class FlowRuntime {
 	};
 	std::array<DeferredClose, kMaxFlows> deferred_{};
 	std::uint32_t deferred_count_ = 0;
+
+	[[nodiscard]] static OwnedFlowResult own_result(
+		FlowResult result) noexcept {
+		OwnedFlowResult owned{
+			.op_count = static_cast<std::uint8_t>(result.ops.size()),
+			.close_needed = result.close_needed,
+			.close_in_chain = result.close_in_chain,
+			.close_cqe_seen = result.close_cqe_seen,
+			.close_raw_res = result.close_raw_res,
+		};
+		std::ranges::copy(result.ops, owned.op_storage.begin());
+		return owned;
+	}
+	static void complete_async_waiter(
+		std::shared_ptr<AsyncFlowWaitState> const &waiter,
+		std::expected<OwnedFlowResult, int> result) noexcept {
+		if (!waiter) {
+			return;
+		}
+		std::coroutine_handle<> continuation;
+		{
+			std::scoped_lock lock{waiter->mutex};
+			waiter->result.emplace(std::move(result));
+			if (!waiter->detached) {
+				continuation = std::exchange(waiter->continuation, {});
+			}
+		}
+		if (continuation) {
+			continuation.resume();
+		}
+	}
 
 public:
 	template<class Cb>
@@ -769,8 +859,10 @@ public:
 					.generation = e.generation,
 				});
 			st->close_pending = false;
+			auto waiter = std::move(st->async_waiter);
 			++n;
 			slab_.release(*st);
+			complete_async_waiter(waiter, std::unexpected{-ECANCELED});
 		}
 		deferred_count_ = 0;
 		return n;
@@ -832,7 +924,15 @@ private:
 		if (cb_) {
 			cb_(r);
 		}
+		auto waiter = std::move(st.async_waiter);
+		std::optional<OwnedFlowResult> owned;
+		if (waiter) {
+			owned = own_result(r);
+		}
 		slab_.release(st);
+		if (waiter) {
+			complete_async_waiter(waiter, std::move(*owned));
+		}
 	}
 	void on_chain_complete(
 		DirectFileFlowState &st) noexcept {
@@ -871,6 +971,41 @@ private:
 		st.close_pending = false;
 	}
 };
+
+} // namespace conflux::uring::flow
+
+namespace conflux::uring::flow {
+
+AsyncFlowSubmission::~AsyncFlowSubmission() noexcept {
+	if (state_) {
+		std::scoped_lock lock{state_->mutex};
+		state_->detached = true;
+		state_->continuation = {};
+	}
+}
+bool AsyncFlowSubmission::await_ready() const noexcept {
+	if (immediate_) {
+		return true;
+	}
+	std::scoped_lock lock{state_->mutex};
+	return state_->result.has_value();
+}
+bool AsyncFlowSubmission::await_suspend(
+	std::coroutine_handle<> continuation) noexcept {
+	std::scoped_lock lock{state_->mutex};
+	if (state_->result) {
+		return false;
+	}
+	state_->continuation = continuation;
+	return true;
+}
+std::expected<OwnedFlowResult, int> AsyncFlowSubmission::await_resume() noexcept {
+	if (immediate_) {
+		return std::move(*immediate_);
+	}
+	std::scoped_lock lock{state_->mutex};
+	return std::move(*state_->result);
+}
 
 } // namespace conflux::uring::flow
 // ── FlowBuilder method bodies ───────────────────────────────────────────────────
@@ -1025,6 +1160,7 @@ void FlowBuilder::init_flow_state(
 	state.close_pending = false;
 	state.close_seen = false;
 	state.close_res = 0;
+	state.async_waiter.reset();
 }
 char const *FlowBuilder::move_owned_path_if_needed(
 	DirectFileFlowState &state,
@@ -1068,16 +1204,16 @@ void FlowBuilder::emit_flow_sqes(
 		}
 	}
 }
-bool FlowBuilder::submit_one_flow(
+DirectFileFlowState *FlowBuilder::submit_one_flow(
 	std::uint32_t local_idx) noexcept {
 	auto &b = rt_.builders_[local_idx];
 	if (b.err != 0) {
 		reject(local_idx, b.err);
-		return false;
+		return nullptr;
 	}
 	if (b.owns_path && !rt_.ensure_owned_paths()) {
 		reject(local_idx, -ENOMEM);
-		return false;
+		return nullptr;
 	}
 
 	bool const mode_b = b.close_requested && mode_b_eligible(b);
@@ -1086,39 +1222,66 @@ bool FlowBuilder::submit_one_flow(
 	auto *state_ptr = rt_.slab_.try_allocate();
 	if (state_ptr == nullptr) {
 		reject(local_idx, -ENOSPC);
-		return false;
+		return nullptr;
 	}
 
 	if (ring_.sq_space_left() < emitted) {
 		rt_.slab_.release(*state_ptr);
 		reject(local_idx, -EAGAIN);
-		return false;
+		return nullptr;
 	}
 
 	std::array<io_uring_sqe *, max_chain_cqes> sqes{};
 	if (!reserve_flow_sqes(local_idx, sqes, emitted)) {
 		rt_.slab_.release(*state_ptr);
-		return false;
+		return nullptr;
 	}
 
 	auto &state = *state_ptr;
 	init_flow_state(state, b, emitted, mode_b);
 	auto const *open_path_override = move_owned_path_if_needed(state, b);
 	emit_flow_sqes(sqes, state, b, emitted, mode_b, open_path_override);
-	return true;
+	return std::addressof(state);
 }
 std::uint32_t FlowBuilder::submit() noexcept {
 	rt_.assert_owner_thread();
 	reject_unstable_borrowed_paths();
 	std::uint32_t accepted = 0;
 	for (std::uint32_t local_idx = 0; local_idx < rt_.builder_count_; ++local_idx) {
-		if (submit_one_flow(local_idx)) {
+		if (submit_one_flow(local_idx) != nullptr) {
 			++accepted;
 		}
 	}
 
 	rt_.builder_count_ = 0;
 	return accepted;
+}
+AsyncFlowSubmission FlowBuilder::async_submit() noexcept {
+	rt_.assert_owner_thread();
+	if (rt_.builder_count_ != 1) {
+		for (std::uint32_t local_idx = 0; local_idx < rt_.builder_count_; ++local_idx) {
+			reject(local_idx, -EINVAL);
+		}
+		rt_.builder_count_ = 0;
+		return AsyncFlowSubmission{-EINVAL};
+	}
+	std::shared_ptr<AsyncFlowWaitState> waiter;
+	try {
+		waiter = std::make_shared<AsyncFlowWaitState>();
+	} catch (std::bad_alloc const &) {
+		reject(0, -ENOMEM);
+		rt_.builder_count_ = 0;
+		return AsyncFlowSubmission{-ENOMEM};
+	}
+	reject_unstable_borrowed_paths();
+	auto *state = submit_one_flow(0);
+	rt_.builder_count_ = 0;
+	if (state == nullptr) {
+		int const error = rt_.rejection_count_ == 0 ? -EIO : rt_.rejections_[rt_.rejection_count_ - 1].err;
+		return AsyncFlowSubmission{error};
+	}
+	state->async_waiter = waiter;
+	return AsyncFlowSubmission{std::move(waiter)};
 }
 
 } // namespace conflux::uring::flow

@@ -42,6 +42,7 @@ add_executable(conflux_uring_flow_tests uring_flow_test.cxx)
 target_link_libraries(conflux_uring_flow_tests
     PRIVATE
         conflux_uring
+        conflux_work
         conflux_options
         Catch2::Catch2WithMain
 )

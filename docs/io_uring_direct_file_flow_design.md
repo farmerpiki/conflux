@@ -1506,7 +1506,7 @@ A later API may add `create_direct(...)` for the `O_CREAT|O_RDWR` case but v1 do
 
 ## Current Implementation And Remaining Extensions
 
-The landed API supports this shape:
+The landed callback API supports this shape:
 
 ```cpp
 flow.with_direct_file(k, dfd, path, O_RDWR | O_CLOEXEC, 0, [&](auto f) {
@@ -1519,9 +1519,31 @@ The default uses mode A; a hard tail such as `hard_write` selects mode B. The
 runtime also supports multiple flows per submit, framework completion callbacks,
 and owned paths.
 
+For a single direct-file flow, coroutine callers can await an owning result:
+
+```cpp
+auto flow = runtime.flow();
+auto file = flow.open_direct(slot, dfd, path, O_RDONLY);
+file.then_read(buffer, size, offset).close_if_opened();
+
+auto result = co_await flow.async_submit();
+```
+
+`async_submit()` accepts exactly one flow and returns
+`std::expected<OwnedFlowResult, int>`. Submission failures are returned as the
+unexpected error. Operation and close results remain in `OwnedFlowResult`, whose
+storage outlives the completion callback. The runtime's completion callback runs
+before the awaiting coroutine resumes. The builder, CQE delivery, and coroutine
+continuation all remain on the flow runtime's owner thread. Abandoning a deferred
+close during shutdown resumes the coroutine with `-ECANCELED` and preserves the
+existing rule that the normal completion callback is not invoked.
+
+The regular `submit()` path remains the allocation-free batching API. The
+coroutine adapter allocates its shared completion state; multi-flow builders are
+rejected with `-EINVAL`.
+
 Remaining extensions, each requiring a separately selected use case, are:
 
-- coroutine integration;
 - runtime-allocated direct slots instead of externally leased slots;
 - owned buffer helpers;
 - branching or recovery flows;

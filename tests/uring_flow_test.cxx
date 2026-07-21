@@ -1,11 +1,13 @@
 // Plain TU — not a module unit.
 #include <catch2/catch_test_macros.hpp>
+#include <coroutine>
 #include <liburing.h>
 
 import std;
 import conflux.types;
 import conflux.uring;
 import conflux.uring.flow;
+import conflux.work;
 
 namespace uf = conflux::uring::flow;
 using namespace conflux::uring;
@@ -44,7 +46,125 @@ struct TestRig {
 	}
 };
 
+[[nodiscard]] conflux::work::Task<std::expected<uf::OwnedFlowResult, int>> async_read_flow(
+	uf::FlowRuntime &runtime,
+	char *buffer) {
+	auto builder = runtime.flow();
+	auto flow = builder.open_direct(DirectSlot{0}, AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDONLY);
+	flow.then_read(buffer, 4, 0).close_if_opened();
+	co_return co_await builder.async_submit();
+}
+
+[[nodiscard]] conflux::work::Task<std::expected<uf::OwnedFlowResult, int>> async_invalid_flow(
+	uf::FlowRuntime &runtime,
+	char *buffer) {
+	auto builder = runtime.flow();
+	auto flow = builder.open_direct(DirectSlot{0}, AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDONLY);
+	flow.hard_read(buffer, 4, 0);
+	co_return co_await builder.async_submit();
+}
+
+[[nodiscard]] conflux::work::Task<std::expected<uf::OwnedFlowResult, int>> async_multi_flow(
+	uf::FlowRuntime &runtime) {
+	auto builder = runtime.flow();
+	(void)builder.open_direct(DirectSlot{0}, AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDONLY);
+	(void)builder.open_direct(DirectSlot{1}, AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDONLY);
+	co_return co_await builder.async_submit();
+}
+
+[[nodiscard]] conflux::work::Task<std::expected<uf::OwnedFlowResult, int>> async_deferred_flow(
+	uf::FlowRuntime &runtime,
+	char *buffer) {
+	auto builder = runtime.flow();
+	auto flow = builder.open_direct(DirectSlot{0}, AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDWR);
+	flow.then_read(buffer, 4, 0).then_write(buffer, 4, 0).then_read(buffer, 4, 0).close_if_opened();
+	co_return co_await builder.async_submit();
+}
+
 } // namespace
+TEST_CASE(
+	"flow.async_submit: coroutine resumes with owned single-flow result",
+	"[flow][coroutine]") {
+	TestRig rig;
+	char buffer[4]{};
+	auto task = async_read_flow(rig.rt, buffer);
+	CHECK(rig.results.empty());
+	{
+		auto cqe = make_flow_cqe(0, 1, 0, uf::FlowOpKind::open_direct, 0);
+		rig.rt.on_cqe(&cqe);
+	}
+	CHECK(rig.results.empty());
+	{
+		auto cqe = make_flow_cqe(0, 1, 1, uf::FlowOpKind::read, 4);
+		rig.rt.on_cqe(&cqe);
+	}
+	CHECK(rig.results.empty());
+	{
+		auto cqe = make_flow_cqe(0, 1, 2, uf::FlowOpKind::close_direct, 0);
+		rig.rt.on_cqe(&cqe);
+	}
+	auto result = conflux::work::sync_wait(std::move(task));
+	REQUIRE(result.has_value());
+	CHECK(result->open_ok());
+	CHECK(result->close_in_chain);
+	CHECK(result->cleanup_result() == 0);
+	REQUIRE(result->ops().size() == 2);
+	CHECK(result->ops()[0].kind == uf::FlowOpKind::open_direct);
+	CHECK(result->ops()[1].kind == uf::FlowOpKind::read);
+	CHECK(result->ops()[1].res == 4);
+	REQUIRE(rig.results.size() == 1);
+}
+TEST_CASE(
+	"flow.async_submit: builder rejection completes without suspension",
+	"[flow][coroutine]") {
+	TestRig rig;
+	char buffer[4]{};
+	auto result = conflux::work::sync_wait(async_invalid_flow(rig.rt, buffer));
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error() == -EINVAL);
+	REQUIRE(rig.results.empty());
+}
+TEST_CASE(
+	"flow.async_submit: rejects a multi-flow builder",
+	"[flow][coroutine]") {
+	TestRig rig;
+	auto result = conflux::work::sync_wait(async_multi_flow(rig.rt));
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error() == -EINVAL);
+	REQUIRE(rig.results.empty());
+}
+TEST_CASE(
+	"flow.async_submit: abandoning a deferred close resumes with cancellation",
+	"[flow][coroutine][deferred]") {
+	TestRig rig{4};
+	char buffer[4]{};
+	auto task = async_deferred_flow(rig.rt, buffer);
+	{
+		auto cqe = make_flow_cqe(0, 1, 0, uf::FlowOpKind::open_direct, 0);
+		rig.rt.on_cqe(&cqe);
+	}
+	{
+		auto cqe = make_flow_cqe(0, 1, 1, uf::FlowOpKind::read, 4);
+		rig.rt.on_cqe(&cqe);
+	}
+	{
+		auto cqe = make_flow_cqe(0, 1, 2, uf::FlowOpKind::write, 4);
+		rig.rt.on_cqe(&cqe);
+	}
+	{
+		auto cqe = make_flow_cqe(0, 1, 3, uf::FlowOpKind::read, 4);
+		rig.rt.on_cqe(&cqe);
+	}
+	REQUIRE(rig.rt.deferred_close_count() == 1);
+	std::optional<DirectSlot> abandoned_slot;
+	CHECK(rig.rt.abandon_deferred_closes([&](auto abandoned) noexcept { abandoned_slot = abandoned.slot; }) == 1);
+	auto result = conflux::work::sync_wait(std::move(task));
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error() == -ECANCELED);
+	REQUIRE(abandoned_slot.has_value());
+	CHECK(abandoned_slot->value == 0);
+	CHECK(rig.results.empty());
+}
 // ── Auto-mode selection ───────────────────────────────────────────────────────
 
 TEST_CASE(
