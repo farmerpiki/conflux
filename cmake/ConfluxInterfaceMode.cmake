@@ -1229,6 +1229,7 @@ function(conflux_add_header_test_compile_targets)
         tests/work_carrier_phase5_test
         tests/work_carrier_phase6_test
         tests/work_carrier_streams_test
+        tests/work_channel_test
         tests/work_carrier_test
         tests/work_carrier_timer_test
         tests/work_root_test

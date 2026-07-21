@@ -15,6 +15,7 @@ semantics, see [`api-surface-profiles.md`](api-surface-profiles.md).
 | Stable candidate | `import conflux.json;` / `<conflux/json.hxx>` | JSON DOM/view/serde. |
 | Advanced | `import conflux.extended;` / `<conflux/extended.hxx>` | Stable extension points, production customization, and advanced HTTP façade helpers. |
 | Advanced | `import conflux.work;` / `<conflux/work.hxx>` | Task/runtime primitives. |
+| Advanced | `import conflux.work.channel;` | Bounded multi-producer/single-consumer async value streams. |
 | Low-level public | `import conflux.complete;` / `<conflux/complete.hxx>` | Documented low-level escape hatches. |
 | Low-level public | `import conflux.uring;` / `<conflux/uring.hxx>` | Raw Linux/io_uring machinery. |
 | Low-level public | `import conflux.work.uring_executor;` | Generic io_uring owner-thread executor. |

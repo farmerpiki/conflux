@@ -7,5 +7,5 @@ This file tracks only DB work that remains useful for future implementation.
 ## Open
 
 - Deferred: COPY API waits until an in-tree consumer or non-perf product need makes it useful.
-- Blocked: single-row streaming waits on a framework-level multi-shot stream/channel
-  primitive. DB must not invent a local stream abstraction.
+- Open: build single-row streaming over the landed framework-level
+  `conflux.work.channel` primitive; DB must not add a local stream abstraction.

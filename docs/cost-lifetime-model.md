@@ -127,6 +127,8 @@ arena, string interning, or writer strategy.
 | `conflux::http::HttpServer::drain` | Caller requests drain; rings perform connection work | No long wait in the API itself; `run()` returns when rings finish | Wakes ring threads; deadline close work runs on rings | Yes | Yes from a controller thread, not from a handler |
 | File mmap setup | Caller performs setup/syscalls | May block on filesystem metadata/page setup | Yes, if caller is a ring thread | Yes through file/static setup path | Avoid in hot handler path unless cached or explicitly acceptable |
 | Socket send/recv task | Ring/task executor | No ordinary caller blocking | Ring thread progresses I/O events; task code must not block | Yes through async/socket API | Yes for non-blocking socket task operations |
+| `BoundedChannelSender<T>::try_send` | Calling producer | No; returns `full` instead of waiting | No; waiting consumer is completed after releasing the channel mutex | Yes through bounded-channel construction | Yes; producers must handle `full`, `closed`, and `receiver_gone` |
+| `BoundedChannelReceiver<T>::next` | Consumer task | Suspends when empty | No | Yes | Yes; one outstanding receive only, and each call allocates a task control block |
 
 HTTP handlers run on the server's `io_uring` ring threads. The framework does
 not silently move arbitrary synchronous handlers to a worker pool; use explicit

@@ -12,6 +12,7 @@ import std;
 import conflux.types;
 import conflux.small_function;
 import conflux.work;
+import conflux.work.channel;
 import conflux.work.root;
 import conflux.work.carrier;
 import conflux.work.race;
@@ -49,6 +50,31 @@ void _check_facade_make_and_join() {
 }
 
 } // namespace snapshot_work_facade
+
+namespace snapshot_work_channel {
+
+using _ChannelSendResult = conflux::work::ChannelSendResult;
+using _ChannelErrorCode = conflux::work::ChannelErrorCode;
+using _ChannelError = conflux::work::ChannelError;
+using _BoundedChannelStats = conflux::work::BoundedChannelStats;
+template<class T>
+using _BoundedChannelSender = conflux::work::BoundedChannelSender<T>;
+template<class T>
+using _BoundedChannelReceiver = conflux::work::BoundedChannelReceiver<T>;
+
+static_assert(std::same_as<
+			  decltype(conflux::work::make_bounded_channel<int>(1)),
+			  std::pair<conflux::work::BoundedChannelSender<int>, conflux::work::BoundedChannelReceiver<int>>>);
+static_assert(std::same_as<
+			  decltype(std::declval<conflux::work::BoundedChannelSender<int> &>().try_send(1)),
+			  conflux::work::ChannelSendResult>);
+static_assert(std::same_as<
+			  decltype(std::declval<conflux::work::BoundedChannelReceiver<int> &>().next()),
+			  conflux::work::root::Task<std::optional<int>>>);
+static_assert(!std::copy_constructible<conflux::work::BoundedChannelReceiver<int>>);
+static_assert(std::copy_constructible<conflux::work::BoundedChannelSender<int>>);
+
+} // namespace snapshot_work_channel
 
 namespace snapshot_work_pool_api {
 

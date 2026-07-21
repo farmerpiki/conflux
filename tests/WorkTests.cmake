@@ -35,6 +35,9 @@ target_link_libraries(conflux_work_carrier_phase6_tests PRIVATE conflux_work con
 add_executable(conflux_work_carrier_streams_tests work_carrier_streams_test.cxx)
 target_link_libraries(conflux_work_carrier_streams_tests PRIVATE conflux_work conflux_options Catch2::Catch2WithMain)
 
+add_executable(conflux_work_channel_tests work_channel_test.cxx)
+target_link_libraries(conflux_work_channel_tests PRIVATE conflux_work conflux_options Catch2::Catch2WithMain)
+
 add_executable(conflux_work_carrier_timer_tests work_carrier_timer_test.cxx)
 target_link_libraries(conflux_work_carrier_timer_tests PRIVATE conflux_work conflux_options Catch2::Catch2WithMain)
 

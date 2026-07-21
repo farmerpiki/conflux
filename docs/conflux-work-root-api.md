@@ -183,13 +183,51 @@ body if cancellation was already requested before the queued job starts, and map
 `CancelledError` to a cancelled outcome. Running jobs remain cooperatively
 cancelled; cancellation never kills a worker thread.
 
+## Bounded multi-shot channels
+
+`conflux.work.channel` provides the common multi-producer/single-consumer stream
+primitive for repeated asynchronous values:
+
+```cpp
+auto [sender, receiver] = work::make_bounded_channel<Row>(64);
+
+if (sender.try_send(std::move(row)) == work::ChannelSendResult::full) {
+    // Apply producer-specific backpressure; the channel never grows past 64.
+}
+
+while (auto row = co_await receiver.next()) {
+    consume(std::move(*row));
+}
+```
+
+Capacity is measured in elements and must be positive. Construction allocates a
+fixed ring; successful queued sends do not grow it. `try_send` returns `sent`,
+`full`, `closed`, or `receiver_gone`, so each producer chooses its own retry or
+backpressure policy. Sender handles are copyable and thread-safe. The receiver
+is move-only and permits exactly one outstanding `next()`; a second concurrent
+receive completes with `ChannelErrorCode::concurrent_receive`.
+
+`close()` ends the whole channel normally. `fail(exception_ptr)` ends it with an
+error. Already-queued values are delivered in FIFO order before EOF or the error.
+`try_send(T&&)` moves from its argument only after admission, so `full`, `closed`,
+and `receiver_gone` leave the producer's value available for retry or fallback.
+Dropping the last sender is equivalent to normal close. Destroying the receiver
+drops queued values, cancels its pending receive, and makes future sends return
+`receiver_gone`. A dropped/detached `next()` task still owns that receive slot and
+consumes the next value or terminal signal; consumers must not issue another
+`next()` until the previous task settles.
+
+Every `next()` uses the normal task control-block allocation. Waiter completion
+and coroutine resumption occur after releasing the channel mutex. `stats()`
+reports queue high-watermark, direct waiter delivery, full/closed rejections,
+receive waits, and terminal reads.
+
 ## Application Guidance
 
-Long-running jobs should expose progress through an application-owned channel or
-callback today. The root API provides cancellation, ownership, and terminal
-outcomes; it does not yet standardize a public progress/event channel. Keep the
-channel tied to the same owner as the work so cancellation, shutdown, and UI
-handoff do not outlive the backing state.
+Long-running jobs can expose repeated progress through a bounded channel and
+their terminal outcome through the normal root task result. Keep both endpoints
+tied to the same owner as the work so cancellation, shutdown, and UI handoff do
+not outlive the backing state.
 
 Use `join_all` when all sibling tasks must complete. Use `work::race` for
 first-completer or first-success flows where losers should be cancelled through
