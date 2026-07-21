@@ -1,6 +1,7 @@
 // Plain TU — not a module unit.
 #include <catch2/catch_test_macros.hpp>
 #include <coroutine>
+#include <cstring>
 #include <liburing.h>
 
 import std;
@@ -33,15 +34,17 @@ struct TestRig {
 	std::vector<uf::FlowResult> results;
 	uf::FlowRuntime rt;
 	explicit TestRig(
-		unsigned sq_size = 16)
+		unsigned sq_size = 16,
+		uf::FlowRuntimeOptions options = {})
 		: ring{[sq_size] {
 			auto r = Ring::init(sq_size, {});
 			REQUIRE(r);
 			return std::move(*r);
 		}()}
-		, rt{ring, detect_caps(ring.ref()), [&](uf::FlowResult fr) noexcept {
-				 results.push_back(fr);
-			 }} { // NOLINT(bugprone-exception-escape) — reserve below prevents allocation
+		, rt{ring,
+			 detect_caps(ring.ref()),
+			 [&](uf::FlowResult fr) noexcept { results.push_back(fr); },
+			 options} { // NOLINT(bugprone-exception-escape) — reserve below prevents allocation
 		results.reserve(64);
 	}
 };
@@ -78,6 +81,20 @@ struct TestRig {
 	auto builder = runtime.flow();
 	auto flow = builder.open_direct(DirectSlot{0}, AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDWR);
 	flow.then_read(buffer, 4, 0).then_write(buffer, 4, 0).then_read(buffer, 4, 0).close_if_opened();
+	co_return co_await builder.async_submit();
+}
+
+[[nodiscard]] conflux::work::Task<std::expected<uf::OwnedFlowResult, int>> async_owned_allocated_flow(
+	uf::FlowRuntime &runtime) {
+	auto builder = runtime.flow();
+	auto flow = builder.open_direct_allocated(AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDWR);
+	std::array<std::byte, 4> const payload{
+		static_cast<std::byte>('w'),
+		static_cast<std::byte>('r'),
+		static_cast<std::byte>('i'),
+		static_cast<std::byte>('t'),
+	};
+	flow.then_read_owned(4, 0).hard_write_owned(payload, 4);
 	co_return co_await builder.async_submit();
 }
 
@@ -164,6 +181,96 @@ TEST_CASE(
 	REQUIRE(abandoned_slot.has_value());
 	CHECK(abandoned_slot->value == 0);
 	CHECK(rig.results.empty());
+}
+
+TEST_CASE(
+	"flow.runtime_slots: allocated slot and owned buffers survive through coroutine result",
+	"[flow][runtime_slot][owned_buffer][coroutine]") {
+	TestRig rig{
+		16,
+		uf::FlowRuntimeOptions{
+							   .first_runtime_direct_slot = 7,
+							   .runtime_direct_slot_count = 2,
+							   },
+	};
+	auto task = async_owned_allocated_flow(rig.rt);
+	CHECK(rig.rt.runtime_direct_slot_capacity() == 2);
+	CHECK(rig.rt.runtime_direct_slots_free() == 1);
+
+	auto *raw = rig.ring.raw();
+	REQUIRE(raw->sq.sqe_tail >= 4);
+	auto const mask = raw->sq.ring_mask;
+	auto &read_sqe = raw->sq.sqes[(raw->sq.sqe_tail - 3) & mask];
+	std::memcpy(reinterpret_cast<void *>(read_sqe.addr), "read", 4);
+
+	{
+		auto cqe = make_flow_cqe(0, 1, 0, uf::FlowOpKind::open_direct, 0);
+		rig.rt.on_cqe(&cqe);
+	}
+	{
+		auto cqe = make_flow_cqe(0, 1, 1, uf::FlowOpKind::read, 4);
+		rig.rt.on_cqe(&cqe);
+	}
+	{
+		auto cqe = make_flow_cqe(0, 1, 2, uf::FlowOpKind::write, 4);
+		rig.rt.on_cqe(&cqe);
+	}
+	{
+		auto cqe = make_flow_cqe(0, 1, 3, uf::FlowOpKind::close_direct, 0);
+		rig.rt.on_cqe(&cqe);
+	}
+
+	auto result = conflux::work::sync_wait(std::move(task));
+	REQUIRE(result);
+	CHECK(result->runtime_allocated_slot);
+	CHECK(result->slot.value == 7);
+	CHECK(result->owned_buffer(0).empty());
+	REQUIRE(result->owned_buffer(1).size() == 4);
+	CHECK(std::memcmp(result->owned_buffer(1).data(), "read", 4) == 0);
+	REQUIRE(result->owned_buffer(2).size() == 4);
+	CHECK(std::memcmp(result->owned_buffer(2).data(), "writ", 4) == 0);
+	CHECK(rig.rt.runtime_direct_slots_free() == 2);
+	CHECK(rig.rt.runtime_direct_slots_poisoned() == 0);
+}
+
+TEST_CASE(
+	"flow.runtime_slots: open failure releases and close failure poisons",
+	"[flow][runtime_slot]") {
+	TestRig rig{
+		16,
+		uf::FlowRuntimeOptions{
+							   .first_runtime_direct_slot = 11,
+							   .runtime_direct_slot_count = 1,
+							   },
+	};
+	{
+		auto builder = rig.rt.flow();
+		(void)builder.open_direct_allocated(AT_FDCWD, uf::BorrowedPath{"/missing"}, O_RDONLY);
+		REQUIRE(builder.submit() == 1);
+		auto open = make_flow_cqe(0, 1, 0, uf::FlowOpKind::open_direct, -ENOENT);
+		rig.rt.on_cqe(&open);
+		auto close = make_flow_cqe(0, 1, 1, uf::FlowOpKind::close_direct, -ECANCELED);
+		rig.rt.on_cqe(&close);
+		CHECK(rig.rt.runtime_direct_slots_free() == 1);
+	}
+	{
+		auto builder = rig.rt.flow();
+		(void)builder.open_direct_allocated(AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDONLY);
+		REQUIRE(builder.submit() == 1);
+		auto open = make_flow_cqe(0, 2, 0, uf::FlowOpKind::open_direct, 0);
+		rig.rt.on_cqe(&open);
+		auto close = make_flow_cqe(0, 2, 1, uf::FlowOpKind::close_direct, -EIO);
+		rig.rt.on_cqe(&close);
+		CHECK(rig.rt.runtime_direct_slots_free() == 0);
+		CHECK(rig.rt.runtime_direct_slots_poisoned() == 1);
+	}
+	{
+		auto builder = rig.rt.flow();
+		(void)builder.open_direct_allocated(AT_FDCWD, uf::BorrowedPath{"/dev/null"}, O_RDONLY);
+		CHECK(builder.submit() == 0);
+		REQUIRE(builder.rejected_flows().size() == 1);
+		CHECK(builder.rejected_flows()[0].err == -ENOSPC);
+	}
 }
 // ── Auto-mode selection ───────────────────────────────────────────────────────
 

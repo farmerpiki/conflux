@@ -65,8 +65,19 @@ struct FlowRejection {
 	std::uint32_t flow_local_index;
 	int err;
 };
+struct FlowRuntimeOptions {
+	std::uint32_t first_runtime_direct_slot{};
+	std::uint32_t runtime_direct_slot_count{};
+};
+struct FlowBufferView {
+	std::span<std::byte const> bytes{};
+	[[nodiscard]] constexpr explicit operator bool() const noexcept { return !bytes.empty(); }
+};
 struct FlowResult {
 	std::span<OpResult const> ops;
+	std::span<FlowBufferView const> owned_buffers;
+	DirectSlot slot;
+	bool runtime_allocated_slot;
 	bool close_needed;
 	bool close_in_chain;
 	bool close_cqe_seen;
@@ -81,11 +92,23 @@ struct FlowResult {
 	[[nodiscard]] std::optional<std::int32_t> raw_close_result() const noexcept {
 		return close_cqe_seen ? std::optional<std::int32_t>{close_raw_res} : std::nullopt;
 	}
+	[[nodiscard]] constexpr std::span<std::byte const> owned_buffer(
+		std::size_t op_index) const noexcept {
+		return op_index < owned_buffers.size() ? owned_buffers[op_index].bytes : std::span<std::byte const>{};
+	}
+};
+struct OwnedFlowBuffer {
+	std::unique_ptr<std::byte[]> storage{};
+	std::size_t size{};
+	[[nodiscard]] std::span<std::byte const> bytes() const noexcept { return {storage.get(), size}; }
 };
 struct OwnedFlowResult {
 	static constexpr std::size_t max_ops = 8;
 	std::array<OpResult, max_ops> op_storage{};
+	std::array<OwnedFlowBuffer, max_ops> buffer_storage{};
 	std::uint8_t op_count{};
+	DirectSlot slot{};
+	bool runtime_allocated_slot{};
 	bool close_needed{};
 	bool close_in_chain{};
 	bool close_cqe_seen{};
@@ -102,6 +125,10 @@ struct OwnedFlowResult {
 	}
 	[[nodiscard]] std::optional<std::int32_t> raw_close_result() const noexcept {
 		return close_cqe_seen ? std::optional<std::int32_t>{close_raw_res} : std::nullopt;
+	}
+	[[nodiscard]] std::span<std::byte const> owned_buffer(
+		std::size_t op_index) const noexcept {
+		return op_index < op_count ? buffer_storage[op_index].bytes() : std::span<std::byte const>{};
 	}
 };
 // encode_tag / encode_tag_raw — exported so tests can craft CQEs without
@@ -162,6 +189,90 @@ struct OwnedPathStorage {
 		return true;
 	}
 	[[nodiscard]] char const *c_str() const noexcept { return heap_backed ? heap_path.get() : inline_path.c_str(); }
+};
+
+struct OwnedBufferStorage {
+	std::unique_ptr<std::byte[]> storage{};
+	std::size_t size{};
+	[[nodiscard]] bool allocate(
+		std::size_t requested) noexcept {
+		if (requested == 0) {
+			storage.reset();
+			size = 0;
+			return true;
+		}
+		auto next = std::unique_ptr<std::byte[]>{new (std::nothrow) std::byte[requested]};
+		if (!next) {
+			return false;
+		}
+		storage = std::move(next);
+		size = requested;
+		return true;
+	}
+	[[nodiscard]] std::span<std::byte> bytes() noexcept { return {storage.get(), size}; }
+	[[nodiscard]] std::span<std::byte const> bytes() const noexcept { return {storage.get(), size}; }
+};
+
+class RuntimeDirectSlotPool {
+	std::unique_ptr<std::uint32_t[]> free_{};
+	std::uint32_t first_{};
+	std::uint32_t capacity_{};
+	std::uint32_t free_count_{};
+	std::uint32_t poisoned_count_{};
+	int config_error_{};
+
+public:
+	void configure(
+		FlowRuntimeOptions options) noexcept {
+		first_ = options.first_runtime_direct_slot;
+		capacity_ = options.runtime_direct_slot_count;
+		free_count_ = 0;
+		if (capacity_ == 0) {
+			return;
+		}
+		if (first_ > std::numeric_limits<std::uint32_t>::max() - (capacity_ - 1)) {
+			config_error_ = -EINVAL;
+			capacity_ = 0;
+			return;
+		}
+		free_ = std::unique_ptr<std::uint32_t[]>{new (std::nothrow) std::uint32_t[capacity_]};
+		if (!free_) {
+			config_error_ = -ENOMEM;
+			capacity_ = 0;
+			return;
+		}
+		for (std::uint32_t i = 0; i < capacity_; ++i) {
+			free_[i] = first_ + capacity_ - 1 - i;
+		}
+		free_count_ = capacity_;
+	}
+	[[nodiscard]] std::expected<DirectSlot, int> acquire() noexcept {
+		if (config_error_ != 0) {
+			return std::unexpected{config_error_};
+		}
+		if (free_count_ == 0) {
+			return std::unexpected{-ENOSPC};
+		}
+		return DirectSlot{free_[--free_count_]};
+	}
+	void release(
+		DirectSlot slot) noexcept {
+		assert(contains(slot));
+		assert(free_count_ < capacity_);
+		free_[free_count_++] = slot.value;
+	}
+	void poison(
+		DirectSlot slot) noexcept {
+		assert(contains(slot));
+		++poisoned_count_;
+	}
+	[[nodiscard]] bool contains(
+		DirectSlot slot) const noexcept {
+		return capacity_ != 0 && slot.value >= first_ && slot.value - first_ < capacity_;
+	}
+	[[nodiscard]] std::uint32_t capacity() const noexcept { return capacity_; }
+	[[nodiscard]] std::uint32_t free_count() const noexcept { return free_count_; }
+	[[nodiscard]] std::uint32_t poisoned_count() const noexcept { return poisoned_count_; }
 };
 
 enum class LinkVariant : std::uint8_t {
@@ -243,6 +354,7 @@ struct DirectFileFlowState {
 	std::uint32_t flow_index;
 	std::uint32_t generation;
 	DirectSlot slot;
+	bool runtime_allocated_slot = false;
 	std::uint8_t initial_op_count = 0;
 	std::uint8_t expected_cqes = 0;
 	std::uint8_t seen_cqes = 0;
@@ -256,6 +368,8 @@ struct DirectFileFlowState {
 	bool close_seen = false;
 	std::int32_t close_res = 0;
 	std::array<OpResult, max_initial_ops> results{};
+	std::array<OwnedBufferStorage, max_initial_ops> owned_buffers{};
+	std::array<FlowBufferView, max_initial_ops> buffer_views{};
 	std::shared_ptr<AsyncFlowWaitState> async_waiter{};
 };
 [[nodiscard]] inline bool close_needed_pred(
@@ -264,11 +378,13 @@ struct DirectFileFlowState {
 }
 struct DirectFileBuilder {
 	DirectSlot slot;
+	bool runtime_allocated_slot = false;
 	std::array<PendingOp, max_initial_ops> ops{};
 	std::uint8_t op_count = 0;
 	bool close_requested = false;
 	bool owns_path = false;
 	OwnedPathStorage owned_path{};
+	std::array<OwnedBufferStorage, max_initial_ops> owned_buffers{};
 	int err = 0;
 };
 // ── Slab with O(1) freelist ───────────────────────────────────────────────────
@@ -455,6 +571,7 @@ export namespace conflux::uring::flow {
 
 class DirectFileFlow {
 	DirectFileBuilder *b_;
+	friend class FlowBuilder;
 
 public:
 	explicit DirectFileFlow(
@@ -472,6 +589,16 @@ public:
 		std::uint64_t offset) noexcept {
 		return append_read(LinkVariant::hard_, buf, len, offset);
 	}
+	DirectFileFlow &then_read_owned(
+		std::size_t len,
+		std::uint64_t offset) noexcept {
+		return append_read_owned(LinkVariant::then_, len, offset);
+	}
+	DirectFileFlow &hard_read_owned(
+		std::size_t len,
+		std::uint64_t offset) noexcept {
+		return append_read_owned(LinkVariant::hard_, len, offset);
+	}
 	DirectFileFlow &then_write(
 		void const *buf,
 		std::size_t len,
@@ -483,6 +610,16 @@ public:
 		std::size_t len,
 		std::uint64_t offset) noexcept {
 		return append_write(LinkVariant::hard_, buf, len, offset);
+	}
+	DirectFileFlow &then_write_owned(
+		std::span<std::byte const> bytes,
+		std::uint64_t offset) noexcept {
+		return append_write_owned(LinkVariant::then_, bytes, offset);
+	}
+	DirectFileFlow &hard_write_owned(
+		std::span<std::byte const> bytes,
+		std::uint64_t offset) noexcept {
+		return append_write_owned(LinkVariant::hard_, bytes, offset);
 	}
 	void close_if_opened() noexcept {
 		if (b_ != nullptr && b_->err == 0) {
@@ -528,6 +665,28 @@ private:
 		op.read = PendingRead{buf, static_cast<std::uint32_t>(len), off};
 		return *this;
 	}
+	DirectFileFlow &append_read_owned(
+		LinkVariant var,
+		std::size_t len,
+		std::uint64_t off) noexcept {
+		if (!check_append(var, len)) {
+			return *this;
+		}
+		auto const index = b_->op_count;
+		if (!b_->owned_buffers[index].allocate(len)) {
+			b_->err = -ENOMEM;
+			return *this;
+		}
+		auto &op = b_->ops[b_->op_count++];
+		op.kind = FlowOpKind::read;
+		op.variant = var;
+		op.read = PendingRead{
+			b_->owned_buffers[index].storage.get(),
+			static_cast<std::uint32_t>(len),
+			off,
+		};
+		return *this;
+	}
 	DirectFileFlow &append_write(
 		LinkVariant var,
 		void const *buf,
@@ -540,6 +699,29 @@ private:
 		op.kind = FlowOpKind::write;
 		op.variant = var;
 		op.write = PendingWrite{buf, static_cast<std::uint32_t>(len), off};
+		return *this;
+	}
+	DirectFileFlow &append_write_owned(
+		LinkVariant var,
+		std::span<std::byte const> bytes,
+		std::uint64_t off) noexcept {
+		if (!check_append(var, bytes.size())) {
+			return *this;
+		}
+		auto const index = b_->op_count;
+		if (!b_->owned_buffers[index].allocate(bytes.size())) {
+			b_->err = -ENOMEM;
+			return *this;
+		}
+		std::ranges::copy(bytes, b_->owned_buffers[index].storage.get());
+		auto &op = b_->ops[b_->op_count++];
+		op.kind = FlowOpKind::write;
+		op.variant = var;
+		op.write = PendingWrite{
+			b_->owned_buffers[index].storage.get(),
+			static_cast<std::uint32_t>(bytes.size()),
+			off,
+		};
 		return *this;
 	}
 };
@@ -567,11 +749,7 @@ class FlowBuilder {
 		std::uint32_t local_idx,
 		std::array<io_uring_sqe *, max_chain_cqes> &sqes,
 		std::uint8_t emitted) noexcept;
-	void init_flow_state(
-		DirectFileFlowState &state,
-		DirectFileBuilder const &b,
-		std::uint8_t emitted,
-		bool mode_b) noexcept;
+	void init_flow_state(DirectFileFlowState &state, DirectFileBuilder &b, std::uint8_t emitted, bool mode_b) noexcept;
 	[[nodiscard]] char const *move_owned_path_if_needed(DirectFileFlowState &state, DirectFileBuilder &b) noexcept;
 	void emit_flow_sqes(
 		std::array<io_uring_sqe *, max_chain_cqes> const &sqes,
@@ -594,6 +772,12 @@ public:
 	open_direct_owned(DirectSlot slot, int dfd, OwnedInlinePath path, int open_flags, mode_t mode = 0) noexcept;
 	[[nodiscard]] DirectFileFlow
 	open_direct_owned(DirectSlot slot, int dfd, std::string_view path, int open_flags, mode_t mode = 0) noexcept;
+	[[nodiscard]] DirectFileFlow
+	open_direct_allocated(int dfd, BorrowedPath path, int open_flags, mode_t mode = 0) noexcept;
+	[[nodiscard]] DirectFileFlow
+	open_direct_allocated_owned(int dfd, OwnedInlinePath path, int open_flags, mode_t mode = 0) noexcept;
+	[[nodiscard]] DirectFileFlow
+	open_direct_allocated_owned(int dfd, std::string_view path, int open_flags, mode_t mode = 0) noexcept;
 	template<class Fn>
 	void with_direct_file(
 		DirectSlot slot,
@@ -617,6 +801,26 @@ public:
 		auto f = open_direct_owned(slot, dfd, path, open_flags, mode);
 		std::forward<Fn>(build_ops)(f);
 		f.close_if_opened();
+	}
+	template<class Fn>
+	void with_allocated_direct_file(
+		int dfd,
+		BorrowedPath path,
+		int open_flags,
+		mode_t mode,
+		Fn &&build_ops) noexcept {
+		auto f = open_direct_allocated(dfd, path, open_flags, mode);
+		std::forward<Fn>(build_ops)(f);
+	}
+	template<class Fn>
+	void with_allocated_direct_file_owned(
+		int dfd,
+		OwnedInlinePath path,
+		int open_flags,
+		mode_t mode,
+		Fn &&build_ops) noexcept {
+		auto f = open_direct_allocated_owned(dfd, path, open_flags, mode);
+		std::forward<Fn>(build_ops)(f);
 	}
 	[[nodiscard]] std::uint32_t submit() noexcept;
 	[[nodiscard]] AsyncFlowSubmission async_submit() noexcept;
@@ -663,6 +867,7 @@ class FlowRuntime {
 	bool path_lifetime_stable_;
 	FlowSlab slab_;
 	FlowCb cb_;
+	RuntimeDirectSlotPool runtime_slots_{};
 
 	std::array<DirectFileBuilder, kMaxBatch> builders_{};
 	std::array<FlowRejection, kMaxBatch> rejections_{};
@@ -681,15 +886,25 @@ class FlowRuntime {
 	std::uint32_t deferred_count_ = 0;
 
 	[[nodiscard]] static OwnedFlowResult own_result(
-		FlowResult result) noexcept {
+		FlowResult result,
+		DirectFileFlowState &state) noexcept {
 		OwnedFlowResult owned{
 			.op_count = static_cast<std::uint8_t>(result.ops.size()),
+			.slot = result.slot,
+			.runtime_allocated_slot = result.runtime_allocated_slot,
 			.close_needed = result.close_needed,
 			.close_in_chain = result.close_in_chain,
 			.close_cqe_seen = result.close_cqe_seen,
 			.close_raw_res = result.close_raw_res,
 		};
 		std::ranges::copy(result.ops, owned.op_storage.begin());
+		for (std::size_t i = 0; i < result.ops.size(); ++i) {
+			owned.buffer_storage[i] = OwnedFlowBuffer{
+				.storage = std::move(state.owned_buffers[i].storage),
+				.size = state.owned_buffers[i].size,
+			};
+			state.owned_buffers[i].size = 0;
+		}
 		return owned;
 	}
 	static void complete_async_waiter(
@@ -716,10 +931,12 @@ public:
 	FlowRuntime(
 		Ring &ring,
 		conflux::uring::IoUringCaps const &caps,
-		Cb &&cb) noexcept
+		Cb &&cb,
+		FlowRuntimeOptions options = {}) noexcept
 		: ring_{ring}
 		, path_lifetime_stable_{caps.path_lifetime_stable} {
 		cb_.set(std::forward<Cb>(cb));
+		runtime_slots_.configure(options);
 	}
 	~FlowRuntime() noexcept {
 		assert(
@@ -727,6 +944,11 @@ public:
 			&& "FlowRuntime destroyed with pending deferred closes; call abandon_deferred_closes() first");
 	}
 	[[nodiscard]] std::uint32_t invalid_cqe_count() const noexcept { return invalid_cqe_count_; }
+	[[nodiscard]] std::uint32_t runtime_direct_slot_capacity() const noexcept { return runtime_slots_.capacity(); }
+	[[nodiscard]] std::uint32_t runtime_direct_slots_free() const noexcept { return runtime_slots_.free_count(); }
+	[[nodiscard]] std::uint32_t runtime_direct_slots_poisoned() const noexcept {
+		return runtime_slots_.poisoned_count();
+	}
 	void on_cqe(
 		io_uring_cqe *cqe) noexcept {
 		assert_owner_thread();
@@ -832,6 +1054,7 @@ public:
 	[[nodiscard]] bool has_deferred_closes() const noexcept { return deferred_count_ != 0; }
 	struct AbandonedDeferredClose {
 		DirectSlot slot;
+		bool runtime_allocated_slot;
 		std::uint32_t flow_index;
 		std::uint32_t generation;
 	};
@@ -855,11 +1078,15 @@ public:
 			on_abandon(
 				AbandonedDeferredClose{
 					.slot = st->slot,
+					.runtime_allocated_slot = st->runtime_allocated_slot,
 					.flow_index = e.flow_index,
 					.generation = e.generation,
 				});
 			st->close_pending = false;
 			auto waiter = std::move(st->async_waiter);
+			if (st->runtime_allocated_slot) {
+				runtime_slots_.poison(st->slot);
+			}
 			++n;
 			slab_.release(*st);
 			complete_async_waiter(waiter, std::unexpected{-ECANCELED});
@@ -915,7 +1142,10 @@ private:
 	void finish_flow(
 		DirectFileFlowState &st) noexcept {
 		FlowResult const r{
-			.ops = std::span<OpResult const>{st.results.data(), st.initial_op_count},
+			.ops = std::span<OpResult const>{     st.results.data(), st.initial_op_count},
+			.owned_buffers = std::span<FlowBufferView const>{st.buffer_views.data(), st.initial_op_count},
+			.slot = st.slot,
+			.runtime_allocated_slot = st.runtime_allocated_slot,
 			.close_needed = close_needed_pred(st),
 			.close_in_chain = st.close_in_chain,
 			.close_cqe_seen = st.close_seen,
@@ -927,7 +1157,17 @@ private:
 		auto waiter = std::move(st.async_waiter);
 		std::optional<OwnedFlowResult> owned;
 		if (waiter) {
-			owned = own_result(r);
+			owned = own_result(r, st);
+		}
+		if (st.runtime_allocated_slot) {
+			if (!st.open_ok || (st.close_seen && st.close_res >= 0)) {
+				runtime_slots_.release(st.slot);
+			} else {
+				runtime_slots_.poison(st.slot);
+			}
+		}
+		for (auto &buffer: st.owned_buffers) {
+			buffer = {};
 		}
 		slab_.release(st);
 		if (waiter) {
@@ -1101,6 +1341,42 @@ DirectFileFlow FlowBuilder::open_direct_owned(
 	op.open = {slot, dfd, b.owned_path.c_str(), open_flags, mode};
 	return DirectFileFlow{&b};
 }
+DirectFileFlow FlowBuilder::open_direct_allocated(
+	int dfd,
+	BorrowedPath path,
+	int open_flags,
+	mode_t mode) noexcept {
+	auto f = open_direct(DirectSlot{}, dfd, path, open_flags, mode);
+	if (f.b_ != nullptr) {
+		f.b_->runtime_allocated_slot = true;
+		f.b_->close_requested = true;
+	}
+	return f;
+}
+DirectFileFlow FlowBuilder::open_direct_allocated_owned(
+	int dfd,
+	OwnedInlinePath path,
+	int open_flags,
+	mode_t mode) noexcept {
+	auto f = open_direct_owned(DirectSlot{}, dfd, path, open_flags, mode);
+	if (f.b_ != nullptr) {
+		f.b_->runtime_allocated_slot = true;
+		f.b_->close_requested = true;
+	}
+	return f;
+}
+DirectFileFlow FlowBuilder::open_direct_allocated_owned(
+	int dfd,
+	std::string_view path,
+	int open_flags,
+	mode_t mode) noexcept {
+	auto f = open_direct_owned(DirectSlot{}, dfd, path, open_flags, mode);
+	if (f.b_ != nullptr) {
+		f.b_->runtime_allocated_slot = true;
+		f.b_->close_requested = true;
+	}
+	return f;
+}
 std::span<FlowRejection const> FlowBuilder::rejected_flows() const noexcept {
 	return {rt_.rejections_.data(), rt_.rejection_count_};
 }
@@ -1144,13 +1420,14 @@ bool FlowBuilder::reserve_flow_sqes(
 }
 void FlowBuilder::init_flow_state(
 	DirectFileFlowState &state,
-	DirectFileBuilder const &b,
+	DirectFileBuilder &b,
 	std::uint8_t emitted,
 	bool mode_b) noexcept {
 	state.initial_op_count = b.op_count;
 	state.expected_cqes = emitted;
 	state.seen_cqes = 0;
 	state.slot = b.slot;
+	state.runtime_allocated_slot = b.runtime_allocated_slot;
 	state.open_seen = false;
 	state.open_ok = false;
 	state.open_res = 0;
@@ -1160,6 +1437,10 @@ void FlowBuilder::init_flow_state(
 	state.close_pending = false;
 	state.close_seen = false;
 	state.close_res = 0;
+	for (std::size_t i = 0; i < state.owned_buffers.size(); ++i) {
+		state.owned_buffers[i] = std::move(b.owned_buffers[i]);
+		state.buffer_views[i] = FlowBufferView{state.owned_buffers[i].bytes()};
+	}
 	state.async_waiter.reset();
 }
 char const *FlowBuilder::move_owned_path_if_needed(
@@ -1215,6 +1496,10 @@ DirectFileFlowState *FlowBuilder::submit_one_flow(
 		reject(local_idx, -ENOMEM);
 		return nullptr;
 	}
+	if (!b.runtime_allocated_slot && rt_.runtime_slots_.contains(b.slot)) {
+		reject(local_idx, -EBUSY);
+		return nullptr;
+	}
 
 	bool const mode_b = b.close_requested && mode_b_eligible(b);
 	std::uint8_t const emitted = static_cast<std::uint8_t>(b.op_count + (mode_b ? 1u : 0u));
@@ -1224,8 +1509,23 @@ DirectFileFlowState *FlowBuilder::submit_one_flow(
 		reject(local_idx, -ENOSPC);
 		return nullptr;
 	}
+	bool runtime_slot_leased = false;
+	if (b.runtime_allocated_slot) {
+		auto slot = rt_.runtime_slots_.acquire();
+		if (!slot) {
+			rt_.slab_.release(*state_ptr);
+			reject(local_idx, slot.error());
+			return nullptr;
+		}
+		b.slot = *slot;
+		b.ops[0].open.slot = *slot;
+		runtime_slot_leased = true;
+	}
 
 	if (ring_.sq_space_left() < emitted) {
+		if (runtime_slot_leased) {
+			rt_.runtime_slots_.release(b.slot);
+		}
 		rt_.slab_.release(*state_ptr);
 		reject(local_idx, -EAGAIN);
 		return nullptr;
@@ -1233,6 +1533,9 @@ DirectFileFlowState *FlowBuilder::submit_one_flow(
 
 	std::array<io_uring_sqe *, max_chain_cqes> sqes{};
 	if (!reserve_flow_sqes(local_idx, sqes, emitted)) {
+		if (runtime_slot_leased) {
+			rt_.runtime_slots_.release(b.slot);
+		}
 		rt_.slab_.release(*state_ptr);
 		return nullptr;
 	}
@@ -1253,6 +1556,9 @@ std::uint32_t FlowBuilder::submit() noexcept {
 		}
 	}
 
+	for (std::uint32_t local_idx = 0; local_idx < rt_.builder_count_; ++local_idx) {
+		rt_.builders_[local_idx] = {};
+	}
 	rt_.builder_count_ = 0;
 	return accepted;
 }
@@ -1262,6 +1568,9 @@ AsyncFlowSubmission FlowBuilder::async_submit() noexcept {
 		for (std::uint32_t local_idx = 0; local_idx < rt_.builder_count_; ++local_idx) {
 			reject(local_idx, -EINVAL);
 		}
+		for (std::uint32_t local_idx = 0; local_idx < rt_.builder_count_; ++local_idx) {
+			rt_.builders_[local_idx] = {};
+		}
 		rt_.builder_count_ = 0;
 		return AsyncFlowSubmission{-EINVAL};
 	}
@@ -1270,11 +1579,13 @@ AsyncFlowSubmission FlowBuilder::async_submit() noexcept {
 		waiter = std::make_shared<AsyncFlowWaitState>();
 	} catch (std::bad_alloc const &) {
 		reject(0, -ENOMEM);
+		rt_.builders_[0] = {};
 		rt_.builder_count_ = 0;
 		return AsyncFlowSubmission{-ENOMEM};
 	}
 	reject_unstable_borrowed_paths();
 	auto *state = submit_one_flow(0);
+	rt_.builders_[0] = {};
 	rt_.builder_count_ = 0;
 	if (state == nullptr) {
 		int const error = rt_.rejection_count_ == 0 ? -EIO : rt_.rejections_[rt_.rejection_count_ - 1].err;

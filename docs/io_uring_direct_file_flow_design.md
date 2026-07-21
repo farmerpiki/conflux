@@ -1,6 +1,7 @@
 # io_uring Direct File Flow API Design (v2)
 
-Status: core flow runtime landed; remaining extensions are listed below.
+Status: core flow runtime, coroutine submission, runtime slot leasing, and owned
+buffer helpers landed; remaining extensions are listed below.
 
 ## Goal
 
@@ -41,7 +42,8 @@ The surrounding framework is responsible for:
 3. **Reserving SQ slots for an entire initial linked chain before flow emission begins.** `IOSQE_IO_LINK` does not span submission boundaries; a partial chain spread across two `io_uring_enter` calls is silently broken at the gap. This applies to mode A chains (open + body) and mode B chains (open + body + close); see *Cleanup Mode Selection*.
 4. SQE emission serialization for a given ring.
 5. Threading and locking.
-6. Direct-slot leasing/allocation.
+6. Direct-slot table registration and ownership of any slot range not reserved
+   for the flow runtime.
 7. Ring submit batching.
 8. **Deferred retry hook for cleanup SQEs that cannot acquire an SQ slot at completion time** (mode A only); see *Cleanup Backpressure*.
 9. Routing all managed CQEs into the flow runtime.
@@ -53,6 +55,8 @@ The flow layer assumes:
 
 - SQE emission for a given ring is serialized externally.
 - A `DirectSlot` passed to a flow is exclusively leased to that flow until cleanup completes.
+  Alternatively, `open_direct_allocated` leases from the range reserved in
+  `FlowRuntimeOptions`.
 - The direct descriptor table is already registered and large enough for the requested slot.
 - The CQE handler receives every CQE belonging to managed flow operations.
 - Flow-state slab entries are not reused without changing their generation.
@@ -106,6 +110,13 @@ io_uring_prep_openat2_direct(...)
 ```
 
 For explicit slots, the ring must already have a registered direct descriptor table large enough to contain `slot`.
+
+Runtime-allocated flows use a userspace allocator over a caller-reserved direct
+slot range. They deliberately do not pass `IORING_FILE_INDEX_ALLOC` to the open:
+the following linked read/write SQEs must contain their fixed-file index before
+the open CQE exists. The runtime therefore leases a known empty slot before SQE
+emission, writes that slot into every operation, and returns it only after open
+failure or successful cleanup.
 
 If a specified direct slot already contains a file, direct-open semantics replace the slot contents and close the old file. Therefore, accidental slot reuse is a correctness bug. The flow API assumes the surrounding framework provides exclusive slot leasing.
 
@@ -399,7 +410,10 @@ A flow contains:
 
 The cleanup op is **synthesized at submit time**; it does not consume builder-side `ops` storage. The result for the close lives in a separate `close_res` field, not in the `results` array.
 
-Storage uses `std::array` only. No third-party containers. No `std::vector`, no allocators in the hot path. No new dependencies.
+Fixed-capacity operation/result storage uses `std::array`. Runtime slot metadata
+is allocated once at construction and owned body buffers are allocated while
+building, never in submit/CQE handling. There are no third-party containers or
+new dependencies.
 
 ```cpp
 std::array<pending_op, max_initial_ops> ops;       // user-recorded ops (open + body)
@@ -415,7 +429,8 @@ The submit/CQE hot path must not allocate.
 
 ## Builder Error Surface
 
-The builder must report errors without allocation and without throwing. Project compiles with `-fno-exceptions` are valid targets.
+The builder reports errors without throwing. Borrowed operations do not allocate;
+owned-buffer helpers allocate with non-throwing allocation and report `-ENOMEM`.
 
 ```cpp
 class direct_file_flow {
@@ -1319,7 +1334,9 @@ Cleanup failure is reported but does not overwrite the primary body/open failure
 
 ## Result Model
 
-The result model exposes fixed-capacity spans/views into framework-owned result storage. No heap-owning futures in v1.
+The callback result exposes fixed-capacity spans/views into framework-owned
+storage. The single-flow coroutine adapter returns an owning result and uses a
+shared completion allocation.
 
 ```cpp
 struct flow_result {
@@ -1466,8 +1483,11 @@ A later API may add `create_direct(...)` for the `O_CREAT|O_RDWR` case but v1 do
 ## Core Invariants
 
 1. Direct slots are represented by typed objects (`DirectSlot`), not repeatedly passed as raw integers.
-2. Slot leasing/allocation is external to this flow layer.
-3. The framework guarantees exclusive slot ownership for the flow lifetime.
+2. Explicit slot leasing is external; runtime slot leasing uses the range in
+   `FlowRuntimeOptions`.
+3. The framework guarantees exclusive ownership of explicit slots and must not
+   use the runtime-reserved range. Explicit flows targeting that range are
+   rejected with `-EBUSY`.
 4. Body operations through the direct-file flow object automatically use `IOSQE_FIXED_FILE`; `close_direct` does not.
 5. The initial open/body sequence (and, in mode B, the close) is submitted as one linked chain emitted in a single `io_uring_enter`. `IOSQE_IO_LINK` does not span submit boundaries; the framework reserves all SQ slots for the chain before emission, all-or-nothing.
 6. Every chain operation produces an accounted CQE.
@@ -1494,12 +1514,17 @@ A later API may add `create_direct(...)` for the `O_CREAT|O_RDWR` case but v1 do
 16. `user_data` tags identify flow slab index, generation, operation index, and operation kind.
 17. Generation 0 is reserved; live SQEs never carry `generation == 0`. Allocator increments and skips 0 on wrap.
 18. Managed flow operations do not skip CQEs required for accounting.
-19. Submit/CQE hot paths do not allocate.
+19. Submit/CQE hot paths do not allocate. Runtime slot metadata is allocated at
+    runtime construction, while owned buffers allocate during builder calls.
 20. State lookup in the CQE path is slab-indexed, not hash-map-based.
 21. The scoped syntax desugars to explicit `open_direct` + body + `close_if_opened()` semantics.
 22. The builder callback is synchronous and only records operations; the `f` handle must not be held across coroutine suspension.
-23. Storage uses `std::array` only; no `std::vector`, no third-party containers, no new dependencies.
-24. The builder error surface is allocation-free and exception-free; appending to an invalid flow is a no-op (including `close_if_opened`).
+23. Fixed-capacity flow bookkeeping uses `std::array`; runtime-slot metadata and
+    owned operation buffers use one-time/pre-submit owning allocations. There
+    are no third-party containers or new dependencies.
+24. The builder error surface is exception-free; owned buffer allocation can
+    report `-ENOMEM`. Appending to an invalid flow is a no-op (including
+    `close_if_opened`).
 25. `cleanup_result()` returns `nullopt` whenever `!close_needed`, so mode A and mode B are observably equivalent for the open-failure case. `raw_close_result()` exposes the un-normalized close CQE result for debugging.
 
 ---
@@ -1517,7 +1542,52 @@ flow.with_direct_file(k, dfd, path, O_RDWR | O_CLOEXEC, 0, [&](auto f) {
 
 The default uses mode A; a hard tail such as `hard_write` selects mode B. The
 runtime also supports multiple flows per submit, framework completion callbacks,
-and owned paths.
+owned paths, a configured direct-slot range, and owned operation buffers.
+
+Configure a range that the surrounding framework has registered and reserved
+exclusively for the flow runtime:
+
+```cpp
+FlowRuntime runtime{
+    ring,
+    caps,
+    on_complete,
+    FlowRuntimeOptions{
+        .first_runtime_direct_slot = 64,
+        .runtime_direct_slot_count = 128,
+    },
+};
+
+auto flow = runtime.flow();
+auto file = flow.open_direct_allocated(
+    AT_FDCWD, BorrowedPath{"asset.bin"}, O_RDONLY);
+file.then_read_owned(4096, 0); // allocated slot is always closed automatically
+```
+
+`open_direct_allocated` and `open_direct_allocated_owned` always request cleanup;
+callers cannot accidentally turn an internally leased slot into a persistent
+handle. Admission leases a slot before acquiring SQEs. Builder rejection, slab
+exhaustion, or SQ admission failure leaves/returns it to the pool. Open failure
+returns it after chain accounting, successful close returns it, and close
+failure or abandoned deferred cleanup poisons it for the ring lifetime. Capacity,
+free, and poisoned counts are observable on `FlowRuntime`.
+
+Owned helpers remove the caller-buffer lifetime requirement:
+
+```cpp
+file.then_read_owned(4096, 0)
+    .hard_write_owned(std::as_bytes(std::span{header}), 4096);
+```
+
+`then_read_owned` / `hard_read_owned` allocate the requested buffer during the
+builder call. `then_write_owned` / `hard_write_owned` allocate and copy the input
+during the builder call. Submission moves those allocations into the flow slab
+cell without allocating; CQE handling also does not allocate. `FlowResult` exposes
+operation-index-aligned borrowed views that are valid only during the completion
+callback. `OwnedFlowResult::owned_buffer(index)` owns the corresponding buffer
+after `async_submit`; for reads, `OpResult::res` identifies the initialized prefix
+of the requested-size buffer. Rejected builders release their owned buffers when
+submission returns.
 
 For a single direct-file flow, coroutine callers can await an owning result:
 
@@ -1544,8 +1614,6 @@ rejected with `-EINVAL`.
 
 Remaining extensions, each requiring a separately selected use case, are:
 
-- runtime-allocated direct slots instead of externally leased slots;
-- owned buffer helpers;
 - branching or recovery flows;
 - compensated CQE skipping, if benchmark evidence makes it worthwhile.
 

@@ -103,6 +103,15 @@ arena, string interning, or writer strategy.
 | Static mapped response | Response owns a lease to the mapped file region | Response send completion or cancellation | No file-body copy on the plain path | Metadata/cache entries may allocate | `stat`, `open`, cache lookup, and range handling may block unless offloaded/cached | TLS may bypass kernel zero-copy and copy through TLS buffers |
 | Static streamed file response | Response owns a streamed-file handle | Response send completion or cancellation | No whole-body copy on the plain path | Metadata/control state allocates | `open`/metadata setup can block unless offloaded/cached | TLS uses fixed-buffer reads and TLS writes rather than splice/sendfile |
 
+## Direct-file flow lifetimes
+
+| API/type | slot ownership | buffer ownership | valid until | copies? | allocates? | failure behavior |
+|---|---|---|---|---|---|---|
+| `flow.open_direct(slot, ...)` | Caller leases the explicit slot until the completion callback/result permits release | Body buffers remain caller-owned | Path and body borrows must satisfy the documented SQE/completion lifetime | No body copy | No submit/CQE allocation | Rejected flow leaves the lease with the caller; close failure requires caller poisoning policy |
+| `flow.open_direct_allocated(...)` | Runtime leases from the range reserved in `FlowRuntimeOptions` and always requests cleanup | Body buffers follow the selected borrowed/owned helper | Slot stays leased through final cleanup accounting | No slot copy | Slot metadata allocates once at runtime construction; admission is allocation-free | Open failure returns the slot, successful close returns it, close failure/abandon poisons it |
+| `then_read_owned` / `hard_read_owned` | Unchanged | Flow allocates and owns requested-size storage | Callback view lasts through the callback; `OwnedFlowResult` storage lasts through the result object | No input copy; kernel fills buffer | Allocates during builder call; submit/CQE paths do not | `OpResult::res` identifies initialized read prefix; rejection frees storage |
+| `then_write_owned` / `hard_write_owned` | Unchanged | Flow owns a copy of supplied bytes | Callback view lasts through the callback; `OwnedFlowResult` storage lasts through the result object | Yes, once during builder call | Allocates during builder call; submit/CQE paths do not | Allocation failure invalidates builder with `-ENOMEM`; rejection frees storage |
+
 ## Runtime blocking model
 
 | API/path | runs on caller? | blocks caller? | blocks ring thread? | requires explicit opt-in? | safe inside HTTP handler? |
