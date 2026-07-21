@@ -14,9 +14,3 @@ implementation.
   same-machine evidence that the storage-read bottleneck justifies the extra
   ring and fixed-buffer constraints.
 - Profiling-gated: ring hot/cold layout or padding changes only.
-
-## Verified Done
-
-- Poll-first recv policy support is implemented and covered by policy tests;
-  future work here is benchmark/evidence capture, not initial implementation.
-- Storage-only IOPOLL primitive, tests, and storage-read benchmark gate exist.

@@ -1,156 +1,38 @@
 # API Naming Audit
 
-This audit records public and near-public names that should be considered during
-one later pre-v1 naming pass. It intentionally makes no code changes and should
-not be used as permission to rename symbols opportunistically across component
-boundaries.
+Status: three deferred component-level decisions remain.
 
-Canonical execution-name families are defined in `docs/execution-model.md`; review
-rules and component-boundary semantics are consolidated in
+Canonical execution-name families are defined in `docs/execution-model.md` and
 `docs/concurrency-naming-model.md`:
 
-- `blocking_*` — raw blocking syscall-style helpers that may block the caller
-  thread directly;
-- `sync_*` — executor-owned, non-coroutine user surfaces that run a chain and
-  return/report the result synchronously;
-- `async_*` — coroutine/task APIs with explicit suspension.
+- `blocking_*` names runtime-free operations that may block the caller thread;
+- `sync_*` names synchronous surfaces backed by Conflux executor/runtime work;
+- `async_*` names coroutine/task APIs.
 
-Current `*_sync` and `*_async` names are cleanup candidates. The preview surface
-should use final names directly; deprecated compatibility aliases should not be
-advertised as part of the public API.
+The preview cleanup removed the old function aliases and suffix-style async
+spellings. Do not restore compatibility aliases for those completed renames.
 
-## Review rules
+## Remaining Decisions
 
-1. Do not rename while unrelated implementation branches are active.
-2. Do not use `blocking_*` merely because an API is not a coroutine.
-3. Do not rename executor-owned sync chains to `blocking_*`; use `sync_*`.
-4. Do not rename ordinary pure value/CPU helpers merely to add a prefix.
-5. Keep module/target renames separate from function renames unless the component
+| Current surface | Decision gate |
+|---|---|
+| `conflux.file_io_sync` | Consider a module/target rename such as `conflux.file_io.blocking` only with a component-local CMake, package, docs, and migration pass. The exported functions already use `blocking_*`. |
+| `conflux.net.async_client` | Keep unless the HTTP client modules are reorganized; module names do not have to mirror function-prefix order. |
+| `conflux.net.http.static_async` | Split public static-route registration from internal static I/O before deciding whether this internal module name should change. |
+
+Internal helpers such as `client_detail::do_blocking_request` do not justify a
+public naming branch. Rename them only when their implementation is already in
+scope.
+
+## Review Rules
+
+1. Keep module/target renames separate from function renames unless a component
    is already being split.
-6. For public APIs, update call sites and docs in the same component-local pass.
-7. For internal exported helper modules, prefer narrow local renames with no
-   alias when no downstream public import is intended.
-
-## Blocking syscall-style and file-backed helpers
-
-These names are runtime-free caller-thread blocking helpers. Most already live in
-`conflux.file_io_sync`, `conflux.file_map`, or `conflux.json.file`; the issue is
-mainly suffix order and a few unprefixed helpers.
-
-| Current name | Current location | Final-shape candidate | Notes |
-|---|---|---|---|
-| `conflux.file_io_sync` | `src/file_io/file_io_sync.cxx` | keep target for now; later consider `conflux.file_io.blocking` | Module/target rename is broad CMake/docs churn; defer until function aliases exist. |
-| `TemporaryFileSync` | `conflux.file_io_sync` | `BlockingTemporaryFile` | Removed for public preview cleanup. |
-| file errors | `conflux.file_io.reader`, `conflux.file_io_sync` | `conflux::IoError` | The removed `FileIoError` and `FileIoSyncError` aliases pointed at the common `IoError` type. |
-| `blocking_open_tmpfile` | `conflux.file_io_sync` | `blocking_open_tmpfile` | Raw `open`/`openat`-style helper. |
-| `blocking_publish_tmpfile` | `conflux.file_io_sync` | `blocking_publish_tmpfile` | Raw link/rename/fsync-style helper. |
-| `write_all_fd` | `conflux.file_io_sync` | `blocking_write_all_fd` | Removed for public preview cleanup. |
-| `read_all_fd` | `conflux.file_io_sync` | `blocking_read_all_fd` | Removed for public preview cleanup. |
-| `blocking_write_file_atomic_at` | `conflux.file_io_sync` | `blocking_write_file_atomic_at` | File-backed convenience around raw blocking helpers. |
-| `blocking_write_text_file_atomic_at` | `conflux.file_io_sync` | `blocking_write_text_file_atomic_at` | Same batch as binary atomic write. |
-| `blocking_fstat` | `conflux.file_io_sync` | `blocking_fstat` | Thin statx/fstat-style helper. |
-| `blocking_stat_at` | `conflux.file_io_sync` | `blocking_stat_at` | Thin statx/openat-style helper. |
-| `blocking_read_file_at` | `conflux.file_io_sync` | `blocking_read_file_at` | File-backed convenience around raw blocking helpers. |
-| `blocking_map_fd_readonly` | `conflux.file_map` | `blocking_map_fd_readonly` | May fault later through mmap access; still caller-thread blocking setup. |
-| `blocking_map_file_readonly` | `conflux.file_map` | `blocking_map_file_readonly` | Uses blocking file open/stat/map helpers. |
-| `blocking_parse_file_at` | `conflux.json.file` | `blocking_parse_file_at` | Keep separate from pure `json::parse*`; this one performs blocking file I/O. |
-| `blocking_parse_file` | `conflux.json.file` | `blocking_parse_file` | Same batch as `blocking_parse_file_at`. |
-
-Status: `file/blocking-name-aliases` added these `blocking_*` function names for
-`conflux.file_io_sync`, `conflux.file_map`, and the file-backed
-`conflux.json.file` helpers. The unprefixed fd helper aliases have been removed;
-type/module renames remain deferred until they can be done without broad
-component churn.
-
-## Coroutine/task APIs with suffix-style async names
-
-These names return `root::Task<T>` or another awaitable. They are semantically
-async, but most use suffix style. The final pass should prefer `async_*` names or
-an explicit documented exception where the enclosing type/module already makes
-coroutine behavior obvious.
-
-| Current family/name | Current location | Final-shape candidate | Notes |
-|---|---|---|---|
-| `FileReader::*_async` | `src/file_io/file_io.cxx` | `FileReader::async_*` | Removed for public preview cleanup. |
-| `conflux.uring.timeout::{async_timeout, async_timeout_remove, async_link_timeout}` | `src/uring/uring_timeout.cxx` and forwarding methods in `FileReader` | `async_timeout`, `async_timeout_remove`, `async_link_timeout` | Preferred aliases landed; `FileReader::async_timeout_update` covers the update SQE wrapper. |
-| `conflux::http::send_async` | `conflux.net.async_client` | `async_send` | Removed for public preview cleanup. |
-| `conflux.net.async_client` | module name | maybe `conflux.net.http.client_async` or keep | Module names do not have to follow function-prefix order; only rename if HTTP client modules are reorganized. |
-| `proxy_async` | `conflux.net.proxy` | `async_proxy` | Removed for public preview cleanup. |
-| `spawn_async_in`, `run_async_in`, `wait_async_in` | `conflux.process` | `async_spawn_in`, `async_run_in`, `async_wait_in` | Removed for public preview cleanup. |
-| `tcp_connect`, `tcp_accept`, `tcp_accept_multishot`, `sleep_for` | `conflux.socket_io.coro` | `async_tcp_connect`, `async_tcp_accept`, `async_tcp_accept_multishot`, `async_sleep_for` | Removed for public preview cleanup. |
-| `TcpStream::{recv_borrowed, recv_owned, write_borrowed, write_copy, write_owned, write_all_* , shutdown, close}` | `conflux.socket_io.coro` | `async_recv_borrowed`, `async_recv_owned`, `async_write_*`, `async_shutdown`, `async_close` | Removed for public preview cleanup. |
-| `UdpSocket::{send_to_borrowed, send_to_copy, recv_from}` | `conflux.socket_io.coro` | `async_send_to_*`, `async_recv_from` | Removed for public preview cleanup. |
-
-Legacy `FileReader::*_async` names have been removed; the exported methods use
-the `async_*` prefix form.
-
-## Executor-owned synchronous surfaces
-
-These APIs block the caller while waiting for executor-owned work or expose a
-non-coroutine shape over executor/ring-owned progress. They should use `sync_*`
-when they are public. They should not become `blocking_*` unless they stop using
-Conflux task/executor machinery.
-
-| Current name | Current location | Final-shape candidate | Notes |
-|---|---|---|---|
-| `sync_wait` | `conflux.work` | keep | Already prefix-style and matches familiar async ecosystem terminology. |
-| `run_on_task` | `conflux.work` | `async_run_on` | Removed for public preview cleanup. |
-| `block_on_socket_task` | `conflux.socket_io.blocking` | `sync_wait_socket_task` | Removed for public preview cleanup. |
-| `dispatch_sync_routes` | `conflux.net.router_dispatch` | `conflux::http::detail::dispatch_immediate_routes` | Removed the old wrapper during global export cleanup. Internal helper; not executor-owned sync API, just immediate route dispatch on current ring thread. |
-| `Router::dispatch` | `conflux.net.router` | keep | Immediate in-process dispatch; ordinary method name is clear. |
-
-## Names containing `async` but not returning an awaitable
-
-These are the highest semantic-risk names because `async_*` should mean a
-coroutine/task API. If they stay non-coroutine, prefer names that describe route
-class, context dispatch, or deferred response creation instead of async execution.
-
-| Current name | Current location | Final-shape candidate | Notes |
-|---|---|---|---|
-| `Router::dispatch_async` | `conflux.net.router` | `dispatch_context` | Removed for public preview cleanup. |
-| `VHostRouter::dispatch_async` | `conflux.net.vhost` | `dispatch_context` | Removed for public preview cleanup. |
-| `try_dispatch_async` | `src/net/http_server_impl.cxx` | `try_dispatch_context` | Internal helper renamed. |
-| `dispatch_async_routes` | `conflux.net.router_dispatch` | `dispatch_context_routes` | Removed for public preview cleanup. |
-| `router_run_async_http_task` / `Router::run_async_http_task` | router dispatch internals | `conflux::http::detail::router_defer_http_task` / `Router::defer_http_task` | Removed the internal wrapper during global export cleanup. |
-| `conflux.net.http.static_async` | static-file module | decide later | The module contains async/static helpers and blocking write fallbacks. Split route registration/static I/O first, then rename. |
-
-Suggested branch shape: one `router/dispatch-naming-aliases` branch after static
-route registration split. This should be separate from HTTP event-loop work.
-
-## Blocking HTTP/proxy names needing explicit decision
-
-These names are caller-thread blocking, but they are higher-level than the strict
-raw-syscall `blocking_*` definition. Do not rename them blindly.
-
-| Current name | Current location | Options | Notes |
-|---|---|---|---|
-| `HttpClient::send_blocking` | `conflux.net.client` | `blocking_send` | Removed for public preview cleanup. Current implementation uses blocking socket/poll/TLS code directly, so `sync_send` would be wrong unless implementation changes. |
-| `client_detail::do_blocking_request` | `src/net/client.cxx` | internal `blocking_request` or keep internal | Internal helper; rename only if public method changes. |
-| `proxy_sync` | `conflux.net.proxy` | `blocking_proxy` | Removed for public preview cleanup. It calls `HttpClient::blocking_send`, so avoid using it on HTTP ring threads unless explicitly offloaded. Prefer `async_proxy` in context routes. |
-
-The archived `docs/archive/final-syntax-before-release.md` text allowed broad
-high-level `blocking_*` convenience APIs. Current policy is narrower. Treat the
-execution model and this audit as canonical.
-
-## Ordinary names that should stay ordinary
-
-These names do not need execution prefixes merely because they perform work:
-
-- pure JSON value APIs such as `parse`, `parse_view`, `parse_copy`, `write`,
-  `stringify`, and provider-boundary helpers;
-- pure HTTP value builders such as `Response::json`, `ClientRequest::Builder`, URL
-  parsing, header manipulation, cookie formatting, ETag/cache-control helpers;
-- low-level SQE submission helpers named `submit_*`, because they prepare work on
-  a ring and report immediate submission success/failure rather than blocking or
-  suspending;
-- router registration methods such as `get`, `post`, `use`, `group`, `serve_static`,
-  and `sse`.
-
-## Preview cleanup order
-
-1. Finish active implementation branches that touch the same components.
-2. Rename within component-local branches only when the seam is clear.
-3. Migrate tests, examples, and docs to final names in the same branch.
-4. Update historical migration records only when they help explain removed names.
-5. Confirm no deprecated public compatibility aliases are advertised for the
-   preview surface.
+2. Update code, tests, examples, component metadata, and docs in the same
+   component-local change.
+3. Do not use `blocking_*` merely because an API is not a coroutine.
+4. Do not rename executor-owned synchronous chains to `blocking_*`; use
+   `sync_*`.
+5. Keep ordinary value APIs and immediate router operations unprefixed.
+6. Do not advertise deprecated public compatibility aliases in the preview
+   surface.

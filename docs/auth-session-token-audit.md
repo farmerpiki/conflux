@@ -77,4 +77,5 @@ Cookie signing should be combined with explicit cookie attributes, usually `Path
 - No account/login throttling beyond the current Basic-auth failed-attempt limiter.
 - No JWT encryption; HS256 signing only.
 
-Those belong in later `auth/rate-limit-hooks` or dedicated session-store branches.
+Those require application-owned infrastructure or a separately selected
+session-store design.

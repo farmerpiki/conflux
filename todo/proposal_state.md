@@ -2,49 +2,28 @@
 
 Status: active TODO index
 
-Purpose: keep branch selection and TODO cleanup tied to live work only. Use this
-file with `todo/parallel_priority_plan.md`; completed proposals and TODO files
-are removed instead of kept as historical planning records.
+This index links only to records with remaining implementation, evidence, or
+surface-design work. Completed branches and rationale-only proposals are
+deleted; durable behavior belongs in API and design documentation.
 
-Performance proof and external proof-repository work are out of scope for this
-planning index. Benchmark evidence can still gate a risky implementation, but
-there is no release-proof branch here.
+## Remaining Records
 
-## Active Implementation TODOs
-
-- None. Current implementation branches are complete; remaining work is gated
-  cleanup, evidence, or future-surface tracking in the component TODO files.
-
-## Historical Proposal References
-
-These proposal files stay mentioned for the planning guard, but they are not
-active implementation TODOs:
-
-- `proposals/conflux_composable_race_full_proposal.md`: core race primitive,
-  reason propagation, callback ownership, and live N-way coverage landed.
-- `proposals/simd_dispatch_independence_stage1_proposal.md`: SIMD dispatch
-  independence Stage 1 implementation and validation landed.
-- `proposals/t2_c_iopoll_ring_proposal.md`: storage-only IOPOLL primitive,
-  tests, and storage-read benchmark gate landed; HTTP/static adoption remains
-  evidence-gated in `todo/io_uring_remaining.md`.
-
-| Status | Branch | Historical proposal |
+| Area | Record | Gate |
 |---|---|---|
-| DONE | `work/composable-race` | `proposals/conflux_composable_race_full_proposal.md` |
-| DONE | `simd/dispatch-independence-stage1` | `proposals/simd_dispatch_independence_stage1_proposal.md` |
-| DONE | `uring/iopoll-static-evidence` | `proposals/t2_c_iopoll_ring_proposal.md` |
-
-## Active Cleanup TODOs
-
-| Area | TODO state |
-|---|---|
-| Release verification | Deferred release gate: run the configured compiler/test/example/package lanes before tagging, outside this implementation pass. |
+| Database | `todo/db_remaining.md` | Consumer or shared streaming primitive |
+| io_uring/socket | `todo/io_uring_remaining.md` | Capability, benchmark, or profiling evidence |
+| JSON | `todo/json_remaining.md` | Benchmark, toolchain, or user demand |
+| HTTP server | `todo/server_gaps.md` | Concrete streaming caller or HTTP/3 conformance work |
+| HTTP client | `docs/http-client-reactor-plan.md` | Persistent-reactor state-machine review |
+| Direct-file flow | `docs/io_uring_direct_file_flow_design.md` | Selected use case for an extension |
+| Public naming | `docs/naming-audit.md` | Component-local rename or split |
+| Root-document follow-up | `todo/root_doc_claims_to_triage.md` | Concrete user or release requirement |
+| Performance | `docs/performance-hot-path-proposal.md` | Profiling and same-machine evidence |
 
 ## Selection Rules
 
 - There is no current P1 implementation branch.
-- Future/deferred items are intentionally out of scope for this implementation pass.
-- Treat component TODO files as the source of current remaining work.
+- Do not turn a deferred item into a branch until its stated gate is satisfied.
 - Do not recreate completed proposal files as rationale-only documents.
-- Do not start broad source splits or API alias removal outside the final release
-  cleanup lane.
+- Release verification is tracked by `docs/release-checklist.md`, not as an
+  implementation TODO.

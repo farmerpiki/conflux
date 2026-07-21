@@ -1,6 +1,6 @@
 # JSON parser/DOM policy design
 
-Status: preview policy slice for `json/parser-dom-design` with historical branch notes.
+Status: implemented policy surface and current DOM contract.
 
 This document records the parser/DOM shape that future implementation branches
 should preserve. It deliberately does **not** start a full tokenizer or DOM
@@ -209,10 +209,9 @@ through `conflux.json.native_provider` / `conflux.net.http.native_json`.
 Future provider work should add a provider adapter around this policy surface
 rather than importing HTTP/app modules into the parser layer.
 
-## Implementation sequence after this slice
+## Evolution constraint
 
-1. Keep the policy/facade tests green while refactoring internals.
-2. Extract duplicated parser storage reset/BOM setup into private helpers.
-3. Prototype a Stage-0 tokenizer behind the same `JsonDomPolicy` surface.
-4. Measure with the route/edge/malformed fixtures before changing defaults.
-5. Only then decide whether to introduce a new public DOM representation.
+Any tokenizer or DOM replacement must stay behind `JsonDomPolicy`, preserve the
+route/edge/malformed contracts, and earn a default change with representative
+benchmark evidence. A new public DOM representation requires a separate API
+decision.

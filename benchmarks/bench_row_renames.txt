@@ -27,8 +27,8 @@ find_member/1024-member object (per lookup)
   => find_member/1024-member object (hot indexed, per lookup)   (conflux_json_bench)
   -- The member index is pre-built (warm_member_index) before timing, so it
      measures hot steady-state indexed lookup and hides first-access/hash-build
-     latency. Name now says "hot indexed". (Cold-first / cold-miss rows are
-     tracked as deferred work; see findings/benchmark_followups_C.md.)
+     latency. Name now says "hot indexed". Cold-first / cold-miss rows remain
+     required before object-lookup claims, as documented in `benchmarks/README.md`.
 
 builder/64-member object
   => builder/64-member object (formatted keys)     (conflux_json_bench)

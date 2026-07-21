@@ -1,5 +1,7 @@
 # io_uring Direct File Flow API Design (v2)
 
+Status: core flow runtime landed; remaining extensions are listed below.
+
 ## Goal
 
 Provide a high-level C++ API over `io_uring` that makes direct/fixed-file-slot usage natural while preserving correct resource lifetime semantics.
@@ -1502,9 +1504,9 @@ A later API may add `create_direct(...)` for the `O_CREAT|O_RDWR` case but v1 do
 
 ---
 
-## Minimal First Implementation Target
+## Current Implementation And Remaining Extensions
 
-Implement only this case first:
+The landed API supports this shape:
 
 ```cpp
 flow.with_direct_file(k, dfd, path, O_RDWR | O_CLOEXEC, 0, [&](auto f) {
@@ -1513,39 +1515,23 @@ flow.with_direct_file(k, dfd, path, O_RDWR | O_CLOEXEC, 0, [&](auto f) {
 });
 ```
 
-The implementation must support both this default (mode A) and the hard-tail variant (`hard_write` instead of `then_write`, routing to mode B). The auto-mode-selection logic is part of v1, not v2.
+The default uses mode A; a hard tail such as `hard_write` selects mode B. The
+runtime also supports multiple flows per submit, framework completion callbacks,
+and owned paths.
 
-Support:
+Remaining extensions, each requiring a separately selected use case, are:
 
-- one direct open;
-- explicit externally leased direct slot;
-- one or more dependent fixed-file body operations;
-- automatic auto-mode close after the chain (mode B when eligible, mode A otherwise);
-- per-operation result storage;
-- short-I/O visibility;
-- generation-checked slab lookup;
-- zero hot-path allocation;
-- no drain;
-- no CQE skipping;
-- no branching inside the body;
-- no owned path/buffer helpers yet;
-- no internal locking.
-
-After that works, generalize to:
-
-- multiple direct-file flows in one `flow.submit()`;
-- framework callbacks;
 - coroutine integration;
-- allocated direct slots;
-- owned path/buffer helpers;
+- runtime-allocated direct slots instead of externally leased slots;
+- owned buffer helpers;
 - branching or recovery flows;
-- compensated CQE skipping, if worthwhile.
+- compensated CQE skipping, if benchmark evidence makes it worthwhile.
 
 ---
 
-## Minimal Test Matrix
+## Regression Matrix
 
-Cover these first:
+The flow tests preserve these cases:
 
 ```text
 auto-mode selection:

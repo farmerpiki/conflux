@@ -20,15 +20,6 @@ def fail(message: str) -> None:
 
 
 state_text = STATE.read_text(encoding="utf-8")
-if "todo/parallel_priority_plan.md" not in state_text:
-    fail("proposal_state.md must name parallel_priority_plan.md as branch-selection partner")
-
-done_branches: set[str] = set()
-for line in state_text.splitlines():
-    if line.startswith("| DONE |"):
-        cells = [cell.strip(" `") for cell in line.strip().strip("|").split("|")]
-        if len(cells) >= 2:
-            done_branches.add(cells[1])
 
 for path in sorted(PROPOSALS.glob("*.md")):
     rel = path.relative_to(ROOT).as_posix()
@@ -42,18 +33,11 @@ for path in sorted(PROPOSALS.glob("*.md")):
         fail(f"todo/proposal_state.md does not mention active proposal {rel}")
 
     lowered = first.lower()
-    historical = "historical" in lowered or "archive" in lowered or "state note" in lowered
-    if (re.search(r"\bimplemented\b", lowered) or re.search(r"\bsuperseded\b", lowered)) and not historical:
-        fail(f"{rel} is marked implemented/superseded without a historical/archive state note")
-
-    branch_match = re.search(r"^Branch:\s*`?([^`\n]+)`?", first, re.MULTILINE)
-    status_match = re.search(r"^Status:\s*([^\n]+)", first, re.MULTILINE)
-    if branch_match and status_match and branch_match.group(1).strip() in done_branches:
-        if "in progress" in status_match.group(1).lower():
-            fail(f"{rel} claims in progress but proposal_state.md marks its branch DONE")
+    if any(marker in lowered for marker in ("historical", "implemented", "completed", "superseded")):
+        fail(f"{rel} is a completed or historical proposal and should be removed")
 
 for path in sorted((ROOT / "todo").glob("*.md")):
-    if path.name in {"proposal_state.md", "parallel_priority_plan.md"}:
+    if path.name == "proposal_state.md":
         continue
     text = path.read_text(encoding="utf-8")
     first = "\n".join(text.splitlines()[:25]).lower()
