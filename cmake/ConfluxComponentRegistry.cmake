@@ -67,7 +67,8 @@ set(CONFLUX_COMPONENT_DECLARATIONS
     "conflux_direct_slot_pool|_direct_slot_pool|SUPPORT|INTERNAL_SUPPORT"
     "conflux_uring_primitives|_uring_primitives|SUPPORT|INTERNAL_SUPPORT"
     "conflux_simd_runtime|_simd_runtime|SUPPORT|INTERNAL_SUPPORT"
-    "conflux_cpu_features|_cpu_features|SUPPORT|INTERNAL_SUPPORT")
+    "conflux_cpu_features|_cpu_features|SUPPORT|INTERNAL_SUPPORT"
+    "conflux_openssl_raii|_openssl_raii|SUPPORT|INTERNAL_SUPPORT")
 
 set(CONFLUX_INSTALLED_SURFACE_ALIAS_DECLARATIONS
     "http|HTTP_FACADE|VISIBLE"

@@ -14,6 +14,9 @@
 #endif
 
 import std;
+#if CONFLUX_BENCH_HAS_TLS
+import conflux.openssl_raii;
+#endif
 import conflux.types;
 import conflux.net.http;
 import conflux.work;
@@ -637,23 +640,16 @@ SendZcBenchStats run_remote_concurrent_variant(
 }
 
 #if CONFLUX_BENCH_HAS_TLS
-struct SslCtxDeleter {
-	void operator ()(
-		SSL_CTX *p) const noexcept {
-		if (p) {
-			SSL_CTX_free(p);
-		}
-	}
-};
-struct SslDeleter {
+struct ShutdownSslDeleter {
 	void operator ()(
 		SSL *p) const noexcept {
 		if (p) {
 			SSL_shutdown(p);
-			SSL_free(p);
+			conflux::openssl_raii::SslDeleter{}(p);
 		}
 	}
 };
+using UniqueShutdownSsl = std::unique_ptr<SSL, ShutdownSslDeleter>;
 struct TempCertFiles {
 	std::string cert;
 	std::string key;
@@ -1091,15 +1087,15 @@ int main(
 
 #if CONFLUX_BENCH_HAS_TLS
 	auto tls_cert_files = make_self_signed_cert();
-	std::unique_ptr<SSL_CTX, SslCtxDeleter> ssl_ctx{[] {
-		SSL_CTX *c = SSL_CTX_new(TLS_client_method());
-		if (c == nullptr) {
+	conflux::openssl_raii::UniqueSslCtx ssl_ctx = [] {
+		conflux::openssl_raii::UniqueSslCtx c{SSL_CTX_new(TLS_client_method())};
+		if (!c) {
 			throw std::runtime_error{"SSL_CTX_new failed"};
 		}
-		SSL_CTX_set_verify(c, SSL_VERIFY_NONE, nullptr);
-		SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_OFF);
+		SSL_CTX_set_verify(c.get(), SSL_VERIFY_NONE, nullptr);
+		SSL_CTX_set_session_cache_mode(c.get(), SSL_SESS_CACHE_OFF);
 		return c;
-	}()};
+	}();
 
 	auto make_tls_variant = [&](std::string name,
 								std::string_view mode,
@@ -1109,7 +1105,7 @@ int main(
 		struct State {
 			std::unique_ptr<ServerHandle> server;
 			std::unique_ptr<BenchClient> client;
-			std::unique_ptr<SSL, SslDeleter> ssl;
+			UniqueShutdownSsl ssl;
 			HttpServerMetrics metrics{};
 		};
 		auto st = std::make_shared<State>();
@@ -1123,16 +1119,15 @@ int main(
 					cfg.key_file = tls_cert_files.key;
 					st->server = std::make_unique<ServerHandle>(start_server(cfg, router_factory()));
 					st->client = std::make_unique<BenchClient>(st->server->port);
-					SSL *ssl = SSL_new(ssl_ctx.get());
-					if (ssl == nullptr) {
+					UniqueShutdownSsl ssl{SSL_new(ssl_ctx.get())};
+					if (!ssl) {
 						throw std::runtime_error{"SSL_new failed"};
 					}
-					SSL_set_fd(ssl, st->client->fd);
-					if (SSL_connect(ssl) != 1) {
-						SSL_free(ssl);
+					SSL_set_fd(ssl.get(), st->client->fd);
+					if (SSL_connect(ssl.get()) != 1) {
 						throw std::runtime_error{"SSL_connect failed"};
 					}
-					st->ssl.reset(ssl);
+					st->ssl = std::move(ssl);
 				},
 			.run =
 				[st, request = std::move(request), rb] {

@@ -792,7 +792,12 @@ struct Ring {
 	void finish_plain_ws_handoff(int fd, WsInstallEntry entry);
 	void handoff_plain_ws(Conn &conn, int fd);
 #if CONFLUX_HAS_TLS
-	void launch_tls_ws_handler(WorkPool &pool, WsHandoffState state, int fd, SSL *ssl, std::string initial_buf);
+	void launch_tls_ws_handler(
+		WorkPool &pool,
+		WsHandoffState state,
+		int fd,
+		conflux::net_tls::UniqueSsl ssl,
+		std::string initial_buf);
 	void handoff_tls_ws(Conn &conn, int fd);
 #endif
 	void queue_ws_cancel(int fd, WsInstallEntry entry);
@@ -806,7 +811,7 @@ struct Ring {
 		std::string initial_buf
 #if CONFLUX_HAS_TLS
 		,
-		SSL *ssl = nullptr
+		conflux::net_tls::UniqueSsl ssl = {}
 #endif
 	);
 	void handle_fixed_fd_install(int slot_fd, int real_fd);

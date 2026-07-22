@@ -79,6 +79,30 @@ resources until reuse, idle eviction, or destruction of the last client copy.
 `blocking_send` and `blocking_send_streaming` still block their caller even when
 they reuse a connection. Caller-owned async rings do not share this pool.
 
+## TLS and OpenSSL ownership
+
+TLS contexts, sessions, BIOs, certificates, keys, key-generation contexts, and
+cipher contexts are held by stateless-deleter `std::unique_ptr` aliases. Moving
+one of these aliases transfers ownership; `.get()` borrows only for the current
+OpenSSL call. A BIO released into `SSL_set_bio` is thereafter owned by the
+`SSL`, and a certificate released into an ownership-taking OpenSSL call is
+thereafter owned by that destination. WebSocket and deferred ring handoffs move
+the `SSL` owner rather than passing an owning raw pointer.
+
+Framework-owned TLS threads use the one-byte `OpenSslThreadCleanup` scope
+guard. Its destructor releases OpenSSL's current-thread state after scoped TLS
+objects have been destroyed. Callers that create their own long-lived TLS
+threads should place the same guard at the start of the thread function.
+
+The public crypto value routines return C++ values and do not expose OpenSSL
+allocation lifetimes. Low-level native TLS integrations can import
+`conflux.net.tls` and use its `Unique*` aliases. Provider-level code shared by
+the stream-TLS and HTTP/3 QUIC implementations imports the internal
+`conflux.openssl_raii` ownership module. Direct `SSL_free`,
+`SSL_CTX_free`, `BIO_free`, `EVP_*_free`, and `X509_free` calls are reserved for
+the central deleters, and direct `OPENSSL_thread_stop` calls are reserved for
+the central thread guard.
+
 ## JSON ownership and allocation
 
 | API | input ownership | string ownership | arena/PMR behavior | copies? | allocates? | error path allocations? | UTF-8 validation? | duplicate key behavior? |

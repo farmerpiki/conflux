@@ -216,3 +216,4 @@ link interfaces may need them. They are not intended as public starting points:
 | `_uring_primitives` | private `conflux.uring.fd` / `conflux.uring.sqe` export | raw io_uring fd/SQE leaf modules used by runtime link interfaces |
 | `_simd_runtime` | private `_simd_runtime` export | private selected SIMD backend symbols for static-library link interfaces |
 | `_cpu_features` | private `_cpu_features` export | CPU feature probe symbols used by SIMD/crypto helpers |
+| `_openssl_raii` | private `conflux.openssl_raii` export | shared OpenSSL ownership leaf for stream TLS, HTTP/3 QUIC, and native test/benchmark integrations |

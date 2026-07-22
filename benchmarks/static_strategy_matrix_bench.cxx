@@ -20,6 +20,9 @@
 #endif
 
 import std;
+#if CONFLUX_BENCH_HAS_TLS
+import conflux.openssl_raii;
+#endif
 import conflux.types;
 import conflux.net.http;
 import conflux.net.http.client;
@@ -185,23 +188,8 @@ std::atomic<std::size_t> BenchClient::g_sink{};
 
 #if CONFLUX_BENCH_HAS_TLS
 struct KeyCert {
-	EVP_PKEY *pkey{nullptr};
-	X509 *cert{nullptr};
-	~KeyCert() {
-		if (pkey != nullptr) {
-			EVP_PKEY_free(pkey);
-		}
-		if (cert != nullptr) {
-			X509_free(cert);
-		}
-	}
-	KeyCert() = default;
-	KeyCert(KeyCert const &) = delete;
-	KeyCert &operator =(KeyCert const &) = delete;
-	KeyCert(
-		KeyCert &&o) noexcept
-		: pkey{std::exchange(o.pkey, nullptr)}
-		, cert{std::exchange(o.cert, nullptr)} {}
+	conflux::openssl_raii::UniqueEvpPkey pkey{};
+	conflux::openssl_raii::UniqueX509 cert{};
 };
 
 struct TlsFiles {
@@ -211,28 +199,31 @@ struct TlsFiles {
 
 [[nodiscard]] KeyCert make_self_signed() {
 	KeyCert kc;
-	EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
-	if (pctx == nullptr) {
+	conflux::openssl_raii::UniqueEvpPkeyCtx pctx{EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr)};
+	if (!pctx) {
 		throw std::runtime_error{"EVP_PKEY_CTX_new_id failed"};
 	}
-	if (EVP_PKEY_keygen_init(pctx) <= 0
-		|| EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) <= 0
-		|| EVP_PKEY_keygen(pctx, &kc.pkey) <= 0) {
-		EVP_PKEY_CTX_free(pctx);
+	if (EVP_PKEY_keygen_init(pctx.get()) <= 0 || EVP_PKEY_CTX_set_rsa_keygen_bits(pctx.get(), 2048) <= 0) {
 		throw std::runtime_error{"TLS key generation failed"};
 	}
-	EVP_PKEY_CTX_free(pctx);
+	EVP_PKEY *pkey{};
+	int const keygen_result = EVP_PKEY_keygen(pctx.get(), &pkey);
+	conflux::openssl_raii::UniqueEvpPkey owned_pkey{pkey};
+	if (keygen_result <= 0) {
+		throw std::runtime_error{"TLS key generation failed"};
+	}
+	kc.pkey = std::move(owned_pkey);
 
-	kc.cert = X509_new();
-	if (kc.cert == nullptr) {
+	kc.cert.reset(X509_new());
+	if (!kc.cert) {
 		throw std::runtime_error{"X509_new failed"};
 	}
-	X509_set_version(kc.cert, 2);
-	ASN1_INTEGER_set(X509_get_serialNumber(kc.cert), 1);
-	X509_gmtime_adj(X509_getm_notBefore(kc.cert), 0);
-	X509_gmtime_adj(X509_getm_notAfter(kc.cert), 60L * 60L * 24L * 365L);
-	X509_set_pubkey(kc.cert, kc.pkey);
-	X509_NAME *name = X509_get_subject_name(kc.cert);
+	X509_set_version(kc.cert.get(), 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(kc.cert.get()), 1);
+	X509_gmtime_adj(X509_getm_notBefore(kc.cert.get()), 0);
+	X509_gmtime_adj(X509_getm_notAfter(kc.cert.get()), 60L * 60L * 24L * 365L);
+	X509_set_pubkey(kc.cert.get(), kc.pkey.get());
+	X509_NAME *name = X509_get_subject_name(kc.cert.get());
 	X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC, reinterpret_cast<unsigned char const *>("RO"), -1, -1, 0);
 	X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, reinterpret_cast<unsigned char const *>("Conflux"), -1, -1, 0);
 	X509_NAME_add_entry_by_txt(
@@ -243,8 +234,8 @@ struct TlsFiles {
 		-1,
 		-1,
 		0);
-	X509_set_issuer_name(kc.cert, name);
-	if (X509_sign(kc.cert, kc.pkey, EVP_sha256()) == 0) {
+	X509_set_issuer_name(kc.cert.get(), name);
+	if (X509_sign(kc.cert.get(), kc.pkey.get(), EVP_sha256()) == 0) {
 		throw std::runtime_error{"X509_sign failed"};
 	}
 	return kc;
@@ -257,13 +248,13 @@ void write_self_signed_files(
 	if (cf == nullptr) {
 		throw std::runtime_error{"open cert file failed"};
 	}
-	bool const cert_ok = PEM_write_X509(cf, kc.cert) == 1;
+	bool const cert_ok = PEM_write_X509(cf, kc.cert.get()) == 1;
 	std::fclose(cf);
 	FILE *kf = std::fopen(files.key.string().c_str(), "wb");
 	if (kf == nullptr) {
 		throw std::runtime_error{"open key file failed"};
 	}
-	bool const key_ok = PEM_write_PrivateKey(kf, kc.pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1;
+	bool const key_ok = PEM_write_PrivateKey(kf, kc.pkey.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1;
 	std::fclose(kf);
 	if (!cert_ok || !key_ok) {
 		throw std::runtime_error{"write TLS cert/key failed"};

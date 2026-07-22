@@ -1,6 +1,7 @@
 add_executable(conflux_tests)
 target_sources(conflux_tests
     PRIVATE
+        openssl_test_main.cxx
         http_protocol_e2e.cxx
         http_app_e2e.cxx
         http_router_e2e.cxx
@@ -30,8 +31,9 @@ target_link_libraries(conflux_tests
     PRIVATE
         conflux
         conflux_http_static_core
+        conflux_openssl_raii
         conflux_options
-        Catch2::Catch2WithMain
+        Catch2::Catch2
 )
 if(ZLIB_FOUND)
     target_link_libraries(conflux_tests PRIVATE ZLIB::ZLIB)

@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 import std;
+import conflux.openssl_raii;
 import conflux.types;
 import conflux.work;
 import conflux.file_io;
@@ -71,47 +72,39 @@ Config parse_args(
 	return cfg;
 }
 struct KeyCert {
-	EVP_PKEY *pkey{nullptr};
-	X509 *cert{nullptr};
-	~KeyCert() {
-		if (pkey != nullptr) {
-			EVP_PKEY_free(pkey);
-		}
-		if (cert != nullptr) {
-			X509_free(cert);
-		}
-	}
+	conflux::openssl_raii::UniqueEvpPkey pkey{};
+	conflux::openssl_raii::UniqueX509 cert{};
 };
 KeyCert make_self_signed() {
 	KeyCert kc;
-	EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
-	if (pctx == nullptr) {
+	conflux::openssl_raii::UniqueEvpPkeyCtx pctx{EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr)};
+	if (!pctx) {
 		throw std::runtime_error{"EVP_PKEY_CTX_new"};
 	}
-	if (EVP_PKEY_keygen_init(pctx) <= 0) {
-		EVP_PKEY_CTX_free(pctx);
+	if (EVP_PKEY_keygen_init(pctx.get()) <= 0) {
 		throw std::runtime_error{"keygen_init"};
 	}
-	if (EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) <= 0) {
-		EVP_PKEY_CTX_free(pctx);
+	if (EVP_PKEY_CTX_set_rsa_keygen_bits(pctx.get(), 2048) <= 0) {
 		throw std::runtime_error{"rsa_bits"};
 	}
-	if (EVP_PKEY_keygen(pctx, &kc.pkey) <= 0) {
-		EVP_PKEY_CTX_free(pctx);
+	EVP_PKEY *pkey{};
+	int const keygen_result = EVP_PKEY_keygen(pctx.get(), &pkey);
+	conflux::openssl_raii::UniqueEvpPkey owned_pkey{pkey};
+	if (keygen_result <= 0) {
 		throw std::runtime_error{"keygen"};
 	}
-	EVP_PKEY_CTX_free(pctx);
+	kc.pkey = std::move(owned_pkey);
 
-	kc.cert = X509_new();
-	if (kc.cert == nullptr) {
+	kc.cert.reset(X509_new());
+	if (!kc.cert) {
 		throw std::runtime_error{"X509_new"};
 	}
-	X509_set_version(kc.cert, 2);
-	ASN1_INTEGER_set(X509_get_serialNumber(kc.cert), 1);
-	X509_gmtime_adj(X509_getm_notBefore(kc.cert), 0);
-	X509_gmtime_adj(X509_getm_notAfter(kc.cert), 60L * 60L * 24L * 365L);
-	X509_set_pubkey(kc.cert, kc.pkey);
-	X509_NAME *name = X509_get_subject_name(kc.cert);
+	X509_set_version(kc.cert.get(), 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(kc.cert.get()), 1);
+	X509_gmtime_adj(X509_getm_notBefore(kc.cert.get()), 0);
+	X509_gmtime_adj(X509_getm_notAfter(kc.cert.get()), 60L * 60L * 24L * 365L);
+	X509_set_pubkey(kc.cert.get(), kc.pkey.get());
+	X509_NAME *name = X509_get_subject_name(kc.cert.get());
 	X509_NAME_add_entry_by_txt(
 		name,
 		"CN",
@@ -120,8 +113,8 @@ KeyCert make_self_signed() {
 		-1,
 		-1,
 		0);
-	X509_set_issuer_name(kc.cert, name);
-	if (X509_sign(kc.cert, kc.pkey, EVP_sha256()) == 0) {
+	X509_set_issuer_name(kc.cert.get(), name);
+	if (X509_sign(kc.cert.get(), kc.pkey.get(), EVP_sha256()) == 0) {
 		throw std::runtime_error{"X509_sign"};
 	}
 	return kc;
@@ -392,14 +385,17 @@ int main(
 		std::println(std::cerr, "SSL_CTX_new server failed");
 		return 1;
 	}
-	SSL_CTX_use_certificate(sctx.get(), kc.cert);
-	SSL_CTX_use_PrivateKey(sctx.get(), kc.pkey);
+	SSL_CTX_use_certificate(sctx.get(), kc.cert.get());
+	SSL_CTX_use_PrivateKey(sctx.get(), kc.pkey.get());
 
 	for (int which = 0; which < 2; ++which) {
 		std::uint16_t port = 0;
 		int const lfd = start_listener(port);
 		std::atomic_flag server_stop{};
-		std::thread server{[lfd, sctx_raw = sctx.get(), &server_stop] { run_server(lfd, sctx_raw, server_stop); }};
+		std::thread server{[lfd, sctx_raw = sctx.get(), &server_stop] {
+			conflux::openssl_raii::OpenSslThreadCleanup const openssl_thread_cleanup;
+			run_server(lfd, sctx_raw, server_stop);
+		}};
 
 		int const csock = connect_to(port);
 

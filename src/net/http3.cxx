@@ -21,6 +21,7 @@ module;
 
 export module conflux.net.http3;
 import std;
+import conflux.openssl_raii;
 import conflux.types;
 import std.compat;
 import conflux.net.config;
@@ -126,7 +127,7 @@ struct Http3SslDeleter {
 		// HACK: app_data points back into Http3Conn — clear before free so any
 		// SSL teardown callback can't follow a dangling pointer.
 		SSL_set_app_data(p, nullptr);
-		SSL_free(p);
+		conflux::openssl_raii::SslDeleter{}(p);
 	}
 };
 using UniqueNgtcp2Conn = std::unique_ptr<ngtcp2_conn, Ngtcp2ConnDeleter>;
@@ -897,7 +898,10 @@ public:
 			throw std::runtime_error{std::format("bind(h3 UDP :{}) failed: {}", port_, strerror(e))};
 		}
 		stopping_.clear(std::memory_order_release);
-		thread_ = std::thread{[this] { run_loop(); }};
+		thread_ = std::thread{[this] {
+			conflux::openssl_raii::OpenSslThreadCleanup const openssl_thread_cleanup;
+			run_loop();
+		}};
 	}
 	void stop() {
 		std::scoped_lock const lk{stop_mu_};

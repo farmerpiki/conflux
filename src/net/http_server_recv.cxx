@@ -359,23 +359,17 @@ bool Ring::maybe_start_tls_sniff(
 		if (static_cast<unsigned char>(conn.partial.front()) == 0x16U) {
 			conn.ssl.reset(SSL_new(ssl_ctx));
 			if (conn.ssl) {
-				BIO *rbio = BIO_new(BIO_s_mem());
+				conflux::net_tls::UniqueBio rbio{BIO_new(BIO_s_mem())};
 				if (rbio != nullptr) {
-					BIO_set_mem_eof_return(rbio, -1);
+					BIO_set_mem_eof_return(rbio.get(), -1);
 				}
-				BIO *wbio = BIO_new(BIO_s_mem());
+				conflux::net_tls::UniqueBio wbio{BIO_new(BIO_s_mem())};
 				if (rbio == nullptr || wbio == nullptr) {
-					if (rbio != nullptr) {
-						BIO_free(rbio);
-					}
-					if (wbio != nullptr) {
-						BIO_free(wbio);
-					}
 					conn.ssl.reset();
 					queue_close(conn.fd);
 					return false;
 				}
-				SSL_set_bio(conn.ssl.get(), rbio, wbio);
+				SSL_set_bio(conn.ssl.get(), rbio.release(), wbio.release());
 				SSL_set_accept_state(conn.ssl.get());
 			} else {
 				queue_close(conn.fd);

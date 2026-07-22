@@ -117,14 +117,14 @@ endif()
 if(CONFLUX_HAS_TLS STREQUAL "true" AND TARGET bench_io_common AND TARGET conflux)
     conflux_add_recordable_benchmark(conflux_tls_tcp_increment_coro_bench tls_tcp_increment_coro_bench.cxx)
     target_link_libraries(conflux_tls_tcp_increment_coro_bench
-        PRIVATE bench_common conflux conflux_file_io conflux_work conflux_options
+        PRIVATE bench_common conflux conflux_file_io conflux_work conflux_openssl_raii conflux_options
                 OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 if(CONFLUX_HAS_TLS STREQUAL "true")
     conflux_add_recordable_benchmark(conflux_tls_mem_bio_bench tls_mem_bio_bench.cxx)
     target_link_libraries(conflux_tls_mem_bio_bench
-        PRIVATE bench_common conflux_options OpenSSL::SSL OpenSSL::Crypto)
+        PRIVATE bench_common conflux_openssl_raii conflux_options OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 if(CONFLUX_HAS_DB STREQUAL "true")
@@ -427,7 +427,7 @@ endif()
 if(CONFLUX_HAS_HTTP2 STREQUAL "true" AND TARGET conflux AND TARGET conflux_work)
     conflux_add_recordable_benchmark(conflux_http2_server_bench http2_server_bench.cxx)
     target_link_libraries(conflux_http2_server_bench
-        PRIVATE bench_common conflux conflux_work conflux_options
+        PRIVATE bench_common conflux conflux_work conflux_openssl_raii conflux_options
                 OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
@@ -439,11 +439,11 @@ endif()
 
 if(CONFLUX_HAS_TLS STREQUAL "true")
     if(TARGET conflux_http_server_bench)
-        target_link_libraries(conflux_http_server_bench PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_link_libraries(conflux_http_server_bench PRIVATE conflux_openssl_raii OpenSSL::SSL OpenSSL::Crypto)
         target_compile_definitions(conflux_http_server_bench PRIVATE CONFLUX_BENCH_HAS_TLS=1)
     endif()
     if(TARGET conflux_static_strategy_matrix_bench)
-        target_link_libraries(conflux_static_strategy_matrix_bench PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_link_libraries(conflux_static_strategy_matrix_bench PRIVATE conflux_openssl_raii OpenSSL::SSL OpenSSL::Crypto)
         target_compile_definitions(conflux_static_strategy_matrix_bench PRIVATE CONFLUX_BENCH_HAS_TLS=1)
     endif()
 endif()
@@ -453,7 +453,7 @@ if(CONFLUX_EXPERIMENTAL_SEND_ZC)
     target_link_libraries(conflux_send_zc_bench
         PRIVATE bench_common conflux conflux_work conflux_options)
     if(CONFLUX_HAS_TLS STREQUAL "true")
-        target_link_libraries(conflux_send_zc_bench PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_link_libraries(conflux_send_zc_bench PRIVATE conflux_openssl_raii OpenSSL::SSL OpenSSL::Crypto)
         target_compile_definitions(conflux_send_zc_bench PRIVATE CONFLUX_BENCH_HAS_TLS=1)
     endif()
 endif()

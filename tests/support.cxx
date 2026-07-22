@@ -17,6 +17,9 @@ module;
 export module conflux.tests.support;
 
 import std;
+#if CONFLUX_HAS_TLS
+import conflux.openssl_raii;
+#endif
 import conflux.types;
 import conflux.net.config;
 import conflux.net.http_server;
@@ -26,35 +29,10 @@ import conflux.net.vhost;
 namespace conflux::tests::support_detail {
 
 #if CONFLUX_HAS_TLS
-struct TestBioDeleter {
-	void operator ()(
-		BIO *p) const noexcept {
-		BIO_free(p);
-	}
-};
-struct TestEvpPkeyDeleter {
-	void operator ()(
-		EVP_PKEY *p) const noexcept {
-		EVP_PKEY_free(p);
-	}
-};
-struct TestEvpPkeyCtxDeleter {
-	void operator ()(
-		EVP_PKEY_CTX *p) const noexcept {
-		EVP_PKEY_CTX_free(p);
-	}
-};
-struct TestX509Deleter {
-	void operator ()(
-		X509 *p) const noexcept {
-		X509_free(p);
-	}
-};
-
-using TestUniqueBio = std::unique_ptr<BIO, TestBioDeleter>;
-using TestUniqueEvpPkey = std::unique_ptr<EVP_PKEY, TestEvpPkeyDeleter>;
-using TestUniqueEvpPkeyCtx = std::unique_ptr<EVP_PKEY_CTX, TestEvpPkeyCtxDeleter>;
-using TestUniqueX509 = std::unique_ptr<X509, TestX509Deleter>;
+using TestUniqueBio = conflux::openssl_raii::UniqueBio;
+using TestUniqueEvpPkey = conflux::openssl_raii::UniqueEvpPkey;
+using TestUniqueEvpPkeyCtx = conflux::openssl_raii::UniqueEvpPkeyCtx;
+using TestUniqueX509 = conflux::openssl_raii::UniqueX509;
 
 [[nodiscard]] TestUniqueEvpPkey make_test_private_key() {
 	TestUniqueEvpPkeyCtx ctx{EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr)};
@@ -62,10 +40,12 @@ using TestUniqueX509 = std::unique_ptr<X509, TestX509Deleter>;
 		throw std::runtime_error{"test TLS keygen init failed"};
 	}
 	EVP_PKEY *raw = nullptr;
-	if (EVP_PKEY_keygen(ctx.get(), &raw) <= 0 || raw == nullptr) {
+	int const keygen_result = EVP_PKEY_keygen(ctx.get(), &raw);
+	TestUniqueEvpPkey key{raw};
+	if (keygen_result <= 0 || !key) {
 		throw std::runtime_error{"test TLS keygen failed"};
 	}
-	return TestUniqueEvpPkey{raw};
+	return key;
 }
 
 [[nodiscard]] TestUniqueX509 make_test_certificate(
@@ -412,6 +392,18 @@ class TestServerRegistry {
 	std::vector<std::thread> threads_;
 
 public:
+	void stop() noexcept {
+		for (auto const &srv: servers_) {
+			srv->request_shutdown();
+		}
+		for (auto &thread: threads_) {
+			if (thread.joinable()) {
+				thread.join();
+			}
+		}
+		threads_.clear();
+		servers_.clear();
+	}
 	std::uint16_t start(
 		conflux::http::Config const &cfg,
 		conflux::http::Router router) {
@@ -441,16 +433,7 @@ public:
 		wait_for_server(port);
 		return port;
 	}
-	~TestServerRegistry() {
-		for (auto const &srv: servers_) {
-			srv->request_shutdown();
-		}
-		for (auto &thread: threads_) {
-			if (thread.joinable()) {
-				thread.join();
-			}
-		}
-	}
+	~TestServerRegistry() { stop(); }
 };
 TestServerRegistry &test_servers() {
 	static TestServerRegistry registry;
@@ -515,6 +498,10 @@ std::uint16_t start_mw_server(
 	conflux::http::Config const &cfg,
 	conflux::http::Router router) {
 	return test_servers().start(cfg, std::move(router));
+}
+
+void shutdown_test_servers() noexcept {
+	test_servers().stop();
 }
 
 } // namespace conflux::tests

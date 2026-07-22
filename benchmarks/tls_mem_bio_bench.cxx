@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+import conflux.openssl_raii;
 import bench_common;
 
 using namespace std::string_view_literals;
@@ -65,128 +66,44 @@ struct Config {
 	return cfg;
 }
 
-struct UniqueCtx {
-	SSL_CTX *ptr{};
-	UniqueCtx() = default;
-	explicit UniqueCtx(
-		SSL_CTX *p)
-		: ptr{p} {}
-	~UniqueCtx() {
-		if (ptr != nullptr) {
-			SSL_CTX_free(ptr);
-		}
-	}
-	UniqueCtx(UniqueCtx const &) = delete;
-	UniqueCtx &operator =(UniqueCtx const &) = delete;
-	UniqueCtx(
-		UniqueCtx &&other) noexcept
-		: ptr{std::exchange(other.ptr, nullptr)} {}
-	UniqueCtx &operator =(
-		UniqueCtx &&other) noexcept {
-		if (this != &other) {
-			if (ptr != nullptr) {
-				SSL_CTX_free(ptr);
-			}
-			ptr = std::exchange(other.ptr, nullptr);
-		}
-		return *this;
-	}
-	[[nodiscard]] SSL_CTX *get() const noexcept { return ptr; }
-};
-
-struct UniqueSsl {
-	SSL *ptr{};
-	UniqueSsl() = default;
-	explicit UniqueSsl(
-		SSL *p)
-		: ptr{p} {}
-	~UniqueSsl() {
-		if (ptr != nullptr) {
-			SSL_free(ptr);
-		}
-	}
-	UniqueSsl(UniqueSsl const &) = delete;
-	UniqueSsl &operator =(UniqueSsl const &) = delete;
-	UniqueSsl(
-		UniqueSsl &&other) noexcept
-		: ptr{std::exchange(other.ptr, nullptr)} {}
-	UniqueSsl &operator =(
-		UniqueSsl &&other) noexcept {
-		if (this != &other) {
-			if (ptr != nullptr) {
-				SSL_free(ptr);
-			}
-			ptr = std::exchange(other.ptr, nullptr);
-		}
-		return *this;
-	}
-	[[nodiscard]] SSL *get() const noexcept { return ptr; }
-};
+using UniqueCtx = conflux::openssl_raii::UniqueSslCtx;
+using UniqueSsl = conflux::openssl_raii::UniqueSsl;
 
 struct KeyCert {
-	EVP_PKEY *pkey{};
-	X509 *cert{};
-	KeyCert() = default;
-	~KeyCert() {
-		if (pkey != nullptr) {
-			EVP_PKEY_free(pkey);
-		}
-		if (cert != nullptr) {
-			X509_free(cert);
-		}
-	}
-	KeyCert(KeyCert const &) = delete;
-	KeyCert &operator =(KeyCert const &) = delete;
-	KeyCert(
-		KeyCert &&other) noexcept
-		: pkey{std::exchange(other.pkey, nullptr)}
-		, cert{std::exchange(other.cert, nullptr)} {}
-	KeyCert &operator =(
-		KeyCert &&other) noexcept {
-		if (this != &other) {
-			if (pkey != nullptr) {
-				EVP_PKEY_free(pkey);
-			}
-			if (cert != nullptr) {
-				X509_free(cert);
-			}
-			pkey = std::exchange(other.pkey, nullptr);
-			cert = std::exchange(other.cert, nullptr);
-		}
-		return *this;
-	}
+	conflux::openssl_raii::UniqueEvpPkey pkey{};
+	conflux::openssl_raii::UniqueX509 cert{};
 };
 
 [[nodiscard]] KeyCert make_self_signed() {
 	KeyCert kc;
-	EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
-	if (pctx == nullptr) {
+	conflux::openssl_raii::UniqueEvpPkeyCtx pctx{EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr)};
+	if (!pctx) {
 		throw std::runtime_error{"EVP_PKEY_CTX_new_from_name"};
 	}
-	if (EVP_PKEY_keygen_init(pctx) <= 0) {
-		EVP_PKEY_CTX_free(pctx);
+	if (EVP_PKEY_keygen_init(pctx.get()) <= 0) {
 		throw std::runtime_error{"EVP_PKEY_keygen_init"};
 	}
-	if (EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) <= 0) {
-		EVP_PKEY_CTX_free(pctx);
+	if (EVP_PKEY_CTX_set_rsa_keygen_bits(pctx.get(), 2048) <= 0) {
 		throw std::runtime_error{"EVP_PKEY_CTX_set_rsa_keygen_bits"};
 	}
-	if (EVP_PKEY_keygen(pctx, &kc.pkey) <= 0) {
-		EVP_PKEY_CTX_free(pctx);
+	EVP_PKEY *pkey{};
+	int const keygen_result = EVP_PKEY_keygen(pctx.get(), &pkey);
+	conflux::openssl_raii::UniqueEvpPkey owned_pkey{pkey};
+	if (keygen_result <= 0) {
 		throw std::runtime_error{"EVP_PKEY_keygen"};
 	}
-	EVP_PKEY_CTX_free(pctx);
+	kc.pkey = std::move(owned_pkey);
 
-	kc.cert = X509_new();
-	if (kc.cert == nullptr) {
+	kc.cert.reset(X509_new());
+	if (!kc.cert) {
 		throw std::runtime_error{"X509_new"};
 	}
-	X509_set_version(kc.cert, 2);
-	ASN1_INTEGER_set(X509_get_serialNumber(kc.cert), 1);
-	X509_gmtime_adj(X509_getm_notBefore(kc.cert), 0);
-	X509_gmtime_adj(X509_getm_notAfter(kc.cert), 60L * 60L * 24L * 365L);
-	X509_set_pubkey(kc.cert, kc.pkey);
-	X509_NAME *name = X509_get_subject_name(kc.cert);
+	X509_set_version(kc.cert.get(), 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(kc.cert.get()), 1);
+	X509_gmtime_adj(X509_getm_notBefore(kc.cert.get()), 0);
+	X509_gmtime_adj(X509_getm_notAfter(kc.cert.get()), 60L * 60L * 24L * 365L);
+	X509_set_pubkey(kc.cert.get(), kc.pkey.get());
+	X509_NAME *name = X509_get_subject_name(kc.cert.get());
 	X509_NAME_add_entry_by_txt(
 		name,
 		"CN",
@@ -195,8 +112,8 @@ struct KeyCert {
 		-1,
 		-1,
 		0);
-	X509_set_issuer_name(kc.cert, name);
-	if (X509_sign(kc.cert, kc.pkey, EVP_sha256()) == 0) {
+	X509_set_issuer_name(kc.cert.get(), name);
+	if (X509_sign(kc.cert.get(), kc.pkey.get(), EVP_sha256()) == 0) {
 		throw std::runtime_error{"X509_sign"};
 	}
 	return kc;
@@ -208,10 +125,10 @@ struct KeyCert {
 	if (ctx.get() == nullptr) {
 		throw std::runtime_error{"SSL_CTX_new server"};
 	}
-	if (SSL_CTX_use_certificate(ctx.get(), kc.cert) != 1) {
+	if (SSL_CTX_use_certificate(ctx.get(), kc.cert.get()) != 1) {
 		throw std::runtime_error{"SSL_CTX_use_certificate"};
 	}
-	if (SSL_CTX_use_PrivateKey(ctx.get(), kc.pkey) != 1) {
+	if (SSL_CTX_use_PrivateKey(ctx.get(), kc.pkey.get()) != 1) {
 		throw std::runtime_error{"SSL_CTX_use_PrivateKey"};
 	}
 	SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION);
@@ -259,14 +176,22 @@ void throw_ssl_error(
 	}
 	BIO *client_rbio{};
 	BIO *server_wbio{};
-	BIO *server_rbio{};
-	BIO *client_wbio{};
-	if (BIO_new_bio_pair(&client_rbio, 0, &server_wbio, 0) != 1
-		|| BIO_new_bio_pair(&server_rbio, 0, &client_wbio, 0) != 1) {
+	int const first_pair_result = BIO_new_bio_pair(&client_rbio, 0, &server_wbio, 0);
+	conflux::openssl_raii::UniqueBio owned_client_rbio{client_rbio};
+	conflux::openssl_raii::UniqueBio owned_server_wbio{server_wbio};
+	if (first_pair_result != 1) {
 		throw std::runtime_error{"BIO_new_bio_pair"};
 	}
-	SSL_set_bio(pair.client.get(), client_rbio, client_wbio);
-	SSL_set_bio(pair.server.get(), server_rbio, server_wbio);
+	BIO *server_rbio{};
+	BIO *client_wbio{};
+	int const second_pair_result = BIO_new_bio_pair(&server_rbio, 0, &client_wbio, 0);
+	conflux::openssl_raii::UniqueBio owned_server_rbio{server_rbio};
+	conflux::openssl_raii::UniqueBio owned_client_wbio{client_wbio};
+	if (second_pair_result != 1) {
+		throw std::runtime_error{"BIO_new_bio_pair"};
+	}
+	SSL_set_bio(pair.client.get(), owned_client_rbio.release(), owned_client_wbio.release());
+	SSL_set_bio(pair.server.get(), owned_server_rbio.release(), owned_server_wbio.release());
 	SSL_set_connect_state(pair.client.get());
 	SSL_set_accept_state(pair.server.get());
 

@@ -32,6 +32,7 @@ target_sources(conflux_net_tls
 )
 target_link_libraries(conflux_net_tls
     PRIVATE conflux_options
+    PUBLIC  conflux_openssl_raii
     PUBLIC  conflux_types
     PUBLIC  conflux_utils
     PUBLIC  conflux_work

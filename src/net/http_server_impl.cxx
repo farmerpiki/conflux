@@ -326,6 +326,9 @@ template<typename Impl>
 	unsigned ring_index,
 	unsigned entries) {
 	return std::thread{[server, &impl, ring_index, entries] {
+#if CONFLUX_HAS_TLS
+		conflux::net_tls::OpenSslThreadCleanup const openssl_thread_cleanup;
+#endif
 		try {
 			auto &r = *impl.ring_vec[ring_index];
 			configure_ring_from_server(
@@ -483,7 +486,7 @@ void HttpServer::initialize(
 			SSL_CTX *const vhost_ctx = impl_->tls_ctx->add_vhost(vh.hostname, vhost_opts);
 			conflux::http::detail::http2_configure_alpn(vhost_ctx);
 	#else
-			(void) impl_->tls_ctx->add_vhost(vh.hostname, vhost_opts);
+			(void)impl_->tls_ctx->add_vhost(vh.hostname, vhost_opts);
 	#endif
 	#if CONFLUX_HAS_HTTP3
 			if (impl_->http3_tls_ctx) {

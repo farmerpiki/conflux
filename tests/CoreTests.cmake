@@ -18,7 +18,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 if(CONFLUX_HAS_TLS STREQUAL "true" AND CONFLUX_BUILD_AES_GCM_COMPARE)
     add_executable(conflux_aes_gcm_compare aes_gcm_openssl_compare.cxx)
-    target_link_libraries(conflux_aes_gcm_compare PRIVATE conflux conflux_options OpenSSL::SSL OpenSSL::Crypto)
+    target_link_libraries(conflux_aes_gcm_compare PRIVATE conflux conflux_openssl_raii conflux_options OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 add_executable(conflux_utils_tests utils_test.cxx)

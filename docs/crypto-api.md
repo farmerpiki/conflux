@@ -62,3 +62,27 @@ The caller owns IV generation and must never reuse an IV with the same key.
 Additional authenticated data may be empty but must match for decryption. The
 current implementation requires its accelerated AES-GCM backend and reports an
 error when that backend is unavailable.
+
+## OpenSSL ownership
+
+The `conflux.crypto` value API does not expose OpenSSL contexts or transfer
+OpenSSL ownership to callers. The stream-TLS and HTTP/3 QUIC implementations,
+plus direct native OpenSSL integration, share the stateless deleters and
+`std::unique_ptr` aliases from the internal `conflux.openssl_raii` support
+module. `conflux.net.tls` exports the corresponding
+`UniqueSslCtx`, `UniqueSsl`, `UniqueBio`, `UniqueEvpPkey`,
+`UniqueEvpPkeyCtx`, `UniqueEvpCipherCtx`, and `UniqueX509` aliases for low-level
+native-handle integration.
+
+Code that integrates with OpenSSL below the stream-TLS API imports
+`conflux.openssl_raii` and links the `_openssl_raii` support target. It does not
+define a local deleter or call an OpenSSL object-free function directly.
+
+An allocating OpenSSL result is placed in its matching unique owner before any
+later operation can fail. `.get()` is a borrow. `.release()` is used only when
+an OpenSSL API explicitly takes ownership; ordinary handoffs move the unique
+owner. OpenSSL process initialization keeps the library's supported exit
+cleanup enabled, while object destruction remains deterministic at the owning
+C++ scope. Framework-owned threads that perform TLS also carry the pointer-free
+`OpenSslThreadCleanup` scope guard, which releases OpenSSL's per-thread error
+and random-number-generator state when that thread finishes.

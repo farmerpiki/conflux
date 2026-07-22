@@ -192,19 +192,19 @@ void Ring::launch_tls_ws_handler(
 	WorkPool &pool,
 	Ring::WsHandoffState state,
 	int fd,
-	SSL *ssl,
+	conflux::net_tls::UniqueSsl ssl,
 	std::string initial_buf) {
-	conflux::net_tls::UniqueSsl owned{ssl};
 	auto pressure_counter = ws_pressure_counter_;
 	auto registry = active_ws_registry;
 	register_active_ws(fd);
 	if (!pool.enqueue([state = std::move(state),
 					   registry,
 					   fd,
-					   ssl_owned = std::move(owned),
+					   ssl_owned = std::move(ssl),
 					   ibuf = std::move(initial_buf),
 					   pressure_counter]() mutable {
-			conflux::http::WsConn ws{fd, ssl_owned.release(), std::move(ibuf), std::move(pressure_counter)};
+			conflux::net_tls::OpenSslThreadCleanup const openssl_thread_cleanup;
+			conflux::http::WsConn ws{fd, std::move(ssl_owned), std::move(ibuf), std::move(pressure_counter)};
 			state.upgrade->handler(state.request, ws);
 			{
 				std::scoped_lock const lk{registry->mu};
@@ -278,7 +278,7 @@ void Ring::finish_tls_ws_handoff(
 	int fd,
 	Ring::WsInstallEntry entry) {
 	if (conn_uses_direct(fd)) {
-		queue_ws_fixed_install(fd, std::move(entry.state), std::move(entry.initial_buf), entry.ssl.release());
+		queue_ws_fixed_install(fd, std::move(entry.state), std::move(entry.initial_buf), std::move(entry.ssl));
 		return;
 	}
 	// Replace memory BIOs with a socket BIO and make fd blocking.
@@ -295,7 +295,7 @@ void Ring::finish_tls_ws_handoff(
 		return;
 	}
 	auto &pool = *entry.state.pool;
-	launch_tls_ws_handler(pool, std::move(entry.state), fd, entry.ssl.release(), std::move(entry.initial_buf));
+	launch_tls_ws_handler(pool, std::move(entry.state), fd, std::move(entry.ssl), std::move(entry.initial_buf));
 }
 
 #endif
@@ -314,7 +314,7 @@ void Ring::queue_ws_fixed_install(
 	std::string initial_buf
 #if CONFLUX_HAS_TLS
 	,
-	SSL *ssl
+	conflux::net_tls::UniqueSsl ssl
 #endif
 ) {
 	ws_installs.emplace(
@@ -324,7 +324,7 @@ void Ring::queue_ws_fixed_install(
 			std::move(initial_buf)
 #if CONFLUX_HAS_TLS
 				,
-			conflux::net_tls::UniqueSsl{ssl}
+			std::move(ssl)
 #endif
 		});
 	if (!submit_fixed_fd_install(raw_, static_cast<std::uint32_t>(slot_fd), pack(Op::FixedFdInstall, 0, slot_fd))) {
@@ -336,7 +336,7 @@ void Ring::queue_ws_fixed_install(
 				  ib = std::move(entry.initial_buf)
 #if CONFLUX_HAS_TLS
 					  ,
-				  ssl_raw = entry.ssl.release()
+				  ssl_owned = std::move(entry.ssl)
 #endif
 		]() mutable {
 			queue_ws_fixed_install(
@@ -345,7 +345,7 @@ void Ring::queue_ws_fixed_install(
 				std::move(ib)
 #if CONFLUX_HAS_TLS
 					,
-				ssl_raw
+				std::move(ssl_owned)
 #endif
 			);
 		});
@@ -397,7 +397,12 @@ void Ring::handle_fixed_fd_install(
 			return;
 		}
 		auto &pool = *entry.state.pool;
-		launch_tls_ws_handler(pool, std::move(entry.state), real_fd, entry.ssl.release(), std::move(entry.initial_buf));
+		launch_tls_ws_handler(
+			pool,
+			std::move(entry.state),
+			real_fd,
+			std::move(entry.ssl),
+			std::move(entry.initial_buf));
 		return;
 	}
 #endif

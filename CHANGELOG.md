@@ -45,6 +45,11 @@ be called out explicitly. Security-relevant behavior changes always belong under
   query view, including through reverse-proxy forwarding.
 - Blocking HTTP client connection reuse is documented as the default bounded
   behavior; async requests remain one-shot per caller-owned ring.
+- OpenSSL contexts, sessions, BIOs, certificates, keys, and cipher contexts now
+  share stateless-deleter `std::unique_ptr` ownership from a neutral support
+  module across stream TLS, HTTP/3 QUIC, deferred handoffs, and test/benchmark
+  helpers; framework TLS threads also scope OpenSSL per-thread cleanup with a
+  one-byte destructor guard.
 
 ### Fixed
 
@@ -77,6 +82,9 @@ be called out explicitly. Security-relevant behavior changes always belong under
   `.htm` templates.
 - HTTP client response parsing now rejects ambiguous or unsupported wire
   framing instead of accepting it as a normal response.
+- OpenSSL initialization now retains supported process-exit cleanup instead of
+  disabling it, so sanitizer runs release library-global allocations after all
+  scoped TLS owners are destroyed.
 
 ### Removed
 

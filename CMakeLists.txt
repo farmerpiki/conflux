@@ -44,6 +44,7 @@ conflux_add_stdsimd_targets("${_conflux_simd_backend}")
 
 include(cmake/components/CoreTargets.cmake)
 include(cmake/components/CryptoTargets.cmake)
+include(cmake/components/OpenSslTargets.cmake)
 include(cmake/components/JsonTargets.cmake)
 conflux_attach_stdsimd_targets("${_conflux_simd_backend}")
 include("${_conflux_cmake_dir}/ConfluxComponentValidation.cmake")

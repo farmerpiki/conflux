@@ -18,6 +18,9 @@ import std;
 import conflux.types;
 import conflux.net.http.types;
 export import conflux.net.http.server_types;
+#if CONFLUX_HAS_TLS
+import conflux.net.tls;
+#endif
 // GCC requires interface partitions imported by a primary interface to be reexported.
 #if CONFLUX_BUILD_FUZZ || (defined(__GNUC__) && !defined(__clang__))
 export import :support;
@@ -361,22 +364,16 @@ public:
 	// initial_buf carries any plaintext bytes already decrypted before handoff.
 	explicit WsConn(
 		int fd,
-		SSL *ssl,
+		conflux::net_tls::UniqueSsl ssl,
 		std::string initial_buf,
 		std::shared_ptr<std::atomic<std::uint64_t>> pressure_counter = {})
 		: fd_(fd)
-		, ssl_(ssl)
+		, ssl_(std::move(ssl))
 		, pressure_counter_(std::move(pressure_counter))
 		, buf_(std::move(initial_buf)) {}
 #endif
 	~WsConn() noexcept {
 		stop_keepalive();
-#if CONFLUX_HAS_TLS
-		if (ssl_ != nullptr) {
-			SSL_free(ssl_);
-			ssl_ = nullptr;
-		}
-#endif
 		if (!closed_.test_and_set()) {
 			::shutdown(fd_, SHUT_WR);
 		}
@@ -482,8 +479,7 @@ public:
 			// close_notify, deadlocking against a client that sent a WS close frame
 			// but hasn't yet issued a TLS close_notify.  WS close frames are
 			// application-level; just free the SSL object and shut the socket.
-			SSL_free(ssl_);
-			ssl_ = nullptr;
+			ssl_.reset();
 		}
 #endif
 		::shutdown(fd_, SHUT_WR);
@@ -566,7 +562,7 @@ private:
 
 	int fd_;
 #if CONFLUX_HAS_TLS
-	SSL *ssl_{};
+	conflux::net_tls::UniqueSsl ssl_{};
 #endif
 	std::atomic_flag closed_{};
 	std::atomic_flag pressure_counted_{};
@@ -593,7 +589,7 @@ private:
 			std::array<char, 4096> tmp{};
 #if CONFLUX_HAS_TLS
 			if (ssl_) {
-				auto rc = SSL_read(ssl_, tmp.data(), static_cast<int>(tmp.size()));
+				auto rc = SSL_read(ssl_.get(), tmp.data(), static_cast<int>(tmp.size()));
 				if (rc <= 0) {
 					mark_remote_close_noexcept();
 					return false;
@@ -803,7 +799,7 @@ private:
 		bool ok = false;
 #if CONFLUX_HAS_TLS
 		if (ssl_) {
-			ok = realtime_support::ws_tls_send_frame(ssl_, opcode, payload);
+			ok = realtime_support::ws_tls_send_frame(ssl_.get(), opcode, payload);
 		} else
 #endif
 		{

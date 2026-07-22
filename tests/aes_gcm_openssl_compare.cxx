@@ -1,6 +1,3 @@
-// Standalone comparison: conflux AES-256-GCM vs OpenSSL EVP.
-// Build: clang++ -std=c++26 -O2 -o aes_gcm_cmp tests/aes_gcm_openssl_compare.cxx -lssl -lcrypto
-// Not part of the normal test suite — requires OpenSSL headers.
 #include <openssl/evp.h>
 #include <sys/random.h>
 
@@ -13,6 +10,7 @@
 #include <vector>
 
 import std;
+import conflux.openssl_raii;
 import conflux.types;
 import conflux.crypto;
 static bool openssl_encrypt(
@@ -21,26 +19,25 @@ static bool openssl_encrypt(
 	std::span<unsigned char const> pt,
 	std::span<unsigned char const> aad,
 	std::vector<unsigned char> &out) {
-	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	conflux::openssl_raii::UniqueEvpCipherCtx ctx{EVP_CIPHER_CTX_new()};
 	if (!ctx) {
 		return false;
 	}
-	EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, key.data(), iv.data());
+	EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, key.data(), iv.data());
 
 	int len = 0;
 	if (!aad.empty()) {
-		EVP_EncryptUpdate(ctx, nullptr, &len, aad.data(), static_cast<int>(aad.size()));
+		EVP_EncryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size()));
 	}
 
 	out.resize(pt.size() + 16);
-	EVP_EncryptUpdate(ctx, out.data(), &len, pt.data(), static_cast<int>(pt.size()));
+	EVP_EncryptUpdate(ctx.get(), out.data(), &len, pt.data(), static_cast<int>(pt.size()));
 	int ct_len = len;
-	EVP_EncryptFinal_ex(ctx, out.data() + ct_len, &len);
+	EVP_EncryptFinal_ex(ctx.get(), out.data() + ct_len, &len);
 	ct_len += len;
 
-	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out.data() + ct_len);
+	EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, 16, out.data() + ct_len);
 	out.resize(static_cast<std::size_t>(ct_len) + 16);
-	EVP_CIPHER_CTX_free(ctx);
 	return true;
 }
 static bool openssl_decrypt(
@@ -56,26 +53,25 @@ static bool openssl_decrypt(
 	auto ct = ct_and_tag.subspan(0, ct_len);
 	auto tag = ct_and_tag.subspan(ct_len, 16);
 
-	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	conflux::openssl_raii::UniqueEvpCipherCtx ctx{EVP_CIPHER_CTX_new()};
 	if (!ctx) {
 		return false;
 	}
-	EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, key.data(), iv.data());
+	EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, key.data(), iv.data());
 
 	int len = 0;
 	if (!aad.empty()) {
-		EVP_DecryptUpdate(ctx, nullptr, &len, aad.data(), static_cast<int>(aad.size()));
+		EVP_DecryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size()));
 	}
 
 	out.resize(ct_len);
-	EVP_DecryptUpdate(ctx, out.data(), &len, ct.data(), static_cast<int>(ct_len));
+	EVP_DecryptUpdate(ctx.get(), out.data(), &len, ct.data(), static_cast<int>(ct_len));
 	int pt_len = len;
 
-	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, const_cast<unsigned char *>(tag.data()));
-	int ok = EVP_DecryptFinal_ex(ctx, out.data() + pt_len, &len);
+	EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16, const_cast<unsigned char *>(tag.data()));
+	int ok = EVP_DecryptFinal_ex(ctx.get(), out.data() + pt_len, &len);
 	pt_len += len;
 	out.resize(static_cast<std::size_t>(pt_len));
-	EVP_CIPHER_CTX_free(ctx);
 	return ok == 1;
 }
 int main() {

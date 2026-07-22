@@ -39,6 +39,7 @@ target_sources(conflux_http3
 )
 target_link_libraries(conflux_http3
     PRIVATE conflux_options
+    PRIVATE conflux_openssl_raii
     PUBLIC  conflux_types
     PUBLIC  conflux_net_config
     PUBLIC  conflux_http_core

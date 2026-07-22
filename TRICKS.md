@@ -384,7 +384,7 @@ thread (socket BIO).
    `initial_buf` — `WsConn` expects only post-header data (pipelined WS bytes,
    if any). Failing to strip causes `WsConn::recv()` to try parsing the HTTP
    headers as WS frames (garbage).
-2. Call `SSL_set_fd(orig_ssl, orig_fd)` — this replaces the memory BIOs with a
+2. Call `SSL_set_fd(orig_ssl.get(), orig_fd)` — this replaces the memory BIOs with a
    socket BIO. The TLS session state is preserved.
 3. Clear `O_NONBLOCK` on the fd so the blocking `SSL_read` in `WsConn::fill()`
    works correctly.
@@ -398,7 +398,8 @@ waiting for data that never arrives.
 **DO NOT** call `SSL_shutdown()` in `WsConn::close()` for TLS connections. In
 blocking mode it waits for the peer's TLS close_notify. WS clients send WS
 close frames (application-layer) but typically do not send TLS close_notify
-before the TCP close. The correct sequence is `SSL_free()` then
+before the TCP close. The correct sequence is release through the `UniqueSsl`
+owner with `.reset()`, then
 `::shutdown(fd, SHUT_WR)`.
 
 ---

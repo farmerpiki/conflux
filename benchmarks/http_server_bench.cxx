@@ -9,6 +9,9 @@
 #endif
 
 import std;
+#if CONFLUX_BENCH_HAS_TLS
+import conflux.openssl_raii;
+#endif
 import conflux.types;
 import conflux.net.compress;
 import conflux.net.http;
@@ -1700,20 +1703,25 @@ int main(
 
 #if CONFLUX_BENCH_HAS_TLS
 	// ── TLS ────────────────────────────────────────────────────────────
-	struct SslCtxDeleter {
+	struct ShutdownSslDeleter {
 		void operator ()(
-			SSL_CTX *p) const noexcept {
+			SSL *p) const noexcept {
 			if (p) {
-				SSL_CTX_free(p);
+				SSL_shutdown(p);
+				conflux::openssl_raii::SslDeleter{}(p);
 			}
 		}
 	};
-	std::unique_ptr<SSL_CTX, SslCtxDeleter> ctx{[] {
-		SSL_CTX *c = SSL_CTX_new(TLS_client_method());
-		SSL_CTX_set_verify(c, SSL_VERIFY_NONE, nullptr);
-		SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_OFF);
+	using UniqueShutdownSsl = std::unique_ptr<SSL, ShutdownSslDeleter>;
+	conflux::openssl_raii::UniqueSslCtx ctx = [] {
+		conflux::openssl_raii::UniqueSslCtx c{SSL_CTX_new(TLS_client_method())};
+		if (!c) {
+			throw std::runtime_error{"SSL_CTX_new failed"};
+		}
+		SSL_CTX_set_verify(c.get(), SSL_VERIFY_NONE, nullptr);
+		SSL_CTX_set_session_cache_mode(c.get(), SSL_SESS_CACHE_OFF);
 		return c;
-	}()};
+	}();
 
 	auto tls_send_recv = [](SSL *ssl, std::string_view req, std::span<char> buf) -> std::size_t {
 		SSL_write(ssl, req.data(), static_cast<int>(req.size()));
@@ -1753,30 +1761,25 @@ int main(
 		return total;
 	};
 
-	auto tls_connect = [&](std::uint16_t port) -> std::pair<BenchClient, SSL *> {
+	auto tls_connect = [&](std::uint16_t port) -> std::pair<BenchClient, UniqueShutdownSsl> {
 		auto c = std::make_unique<BenchClient>(port);
-		SSL *ssl = SSL_new(ctx.get());
-		SSL_set_fd(ssl, c->fd);
-		if (SSL_connect(ssl) != 1) {
-			SSL_free(ssl);
+		UniqueShutdownSsl ssl{SSL_new(ctx.get())};
+		if (!ssl) {
+			throw std::runtime_error{"SSL_new failed"};
+		}
+		SSL_set_fd(ssl.get(), c->fd);
+		if (SSL_connect(ssl.get()) != 1) {
 			throw std::runtime_error{"SSL_connect failed"};
 		}
-		return {std::move(*c), ssl};
+		return {std::move(*c), std::move(ssl)};
 	};
-	struct SslDeleter {
-		void operator ()(
-			SSL *p) const noexcept {
-			SSL_shutdown(p);
-			SSL_free(p);
-		}
-	};
-	std::unique_ptr<SSL, SslDeleter> tls_ssl;
+	UniqueShutdownSsl tls_ssl;
 	std::unique_ptr<BenchClient> tls_client;
 
 	auto tls_setup = [&] {
 		auto [c, ssl] = tls_connect(tls_srv.port);
 		tls_client = std::make_unique<BenchClient>(std::move(c));
-		tls_ssl.reset(ssl);
+		tls_ssl = std::move(ssl);
 	};
 	auto tls_teardown = [&] {
 		tls_ssl.reset();
@@ -1808,9 +1811,7 @@ int main(
 		 .run =
 			 [&] {
 				 auto [c, ssl] = tls_connect(tls_srv.port);
-				 (void)tls_send_recv(ssl, kGetJsonTLS, sb);
-				 SSL_shutdown(ssl);
-				 SSL_free(ssl);
+				 (void)tls_send_recv(ssl.get(), kGetJsonTLS, sb);
 			 },
 		 .teardown = {}});
 #endif

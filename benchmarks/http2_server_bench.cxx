@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 import std;
+import conflux.openssl_raii;
 import conflux.types;
 import conflux.net.http;
 import conflux.work;
@@ -36,20 +37,8 @@ namespace {
 
 // ── TLS/nghttp2 client helpers ─────────────────────────────────────────────
 
-struct SslCtxDeleter {
-	void operator ()(
-		SSL_CTX *p) const noexcept {
-		SSL_CTX_free(p);
-	}
-};
-struct SslDeleter {
-	void operator ()(
-		SSL *p) const noexcept {
-		SSL_free(p);
-	}
-};
-using UniqueSslCtx = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
-using UniqueSsl = std::unique_ptr<SSL, SslDeleter>;
+using UniqueSslCtx = conflux::openssl_raii::UniqueSslCtx;
+using UniqueSsl = conflux::openssl_raii::UniqueSsl;
 
 struct H2Response {
 	int status = 0;

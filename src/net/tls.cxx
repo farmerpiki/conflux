@@ -8,6 +8,7 @@ module;
 
 export module conflux.net.tls;
 import std;
+import conflux.openssl_raii;
 import conflux.types;
 import conflux.utils;
 import conflux.work;
@@ -30,34 +31,28 @@ export struct TlsError : std::runtime_error {
 		std::string const &msg)
 		: std::runtime_error{msg} {}
 };
-export struct SslCtxDeleter {
-	void operator ()(
-		SSL_CTX *p) const noexcept {
-		SSL_CTX_free(p);
-	}
-};
-export struct SslDeleter {
-	void operator ()(
-		SSL *p) const noexcept {
-		SSL_free(p);
-	}
-};
-export struct BioDeleter {
-	void operator ()(
-		BIO *p) const noexcept {
-		BIO_free(p);
-	}
-};
-export using UniqueSslCtx = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
-export using UniqueSsl = std::unique_ptr<SSL, SslDeleter>;
-export using UniqueBio = std::unique_ptr<BIO, BioDeleter>;
+export using SslCtxDeleter = conflux::openssl_raii::SslCtxDeleter;
+export using SslDeleter = conflux::openssl_raii::SslDeleter;
+export using BioDeleter = conflux::openssl_raii::BioDeleter;
+export using EvpPkeyDeleter = conflux::openssl_raii::EvpPkeyDeleter;
+export using EvpPkeyCtxDeleter = conflux::openssl_raii::EvpPkeyCtxDeleter;
+export using EvpCipherCtxDeleter = conflux::openssl_raii::EvpCipherCtxDeleter;
+export using X509Deleter = conflux::openssl_raii::X509Deleter;
+export using OpenSslThreadCleanup = conflux::openssl_raii::OpenSslThreadCleanup;
+export using UniqueSslCtx = conflux::openssl_raii::UniqueSslCtx;
+export using UniqueSsl = conflux::openssl_raii::UniqueSsl;
+export using UniqueBio = conflux::openssl_raii::UniqueBio;
+export using UniqueEvpPkey = conflux::openssl_raii::UniqueEvpPkey;
+export using UniqueEvpPkeyCtx = conflux::openssl_raii::UniqueEvpPkeyCtx;
+export using UniqueEvpCipherCtx = conflux::openssl_raii::UniqueEvpCipherCtx;
+export using UniqueX509 = conflux::openssl_raii::UniqueX509;
 export void init_openssl_once() {
 	static std::once_flag flag;
 	std::call_once(flag, [] {
-		if (OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr) != 1) {
+		if (OPENSSL_init_ssl(0, nullptr) != 1) {
 			throw TlsError{"OPENSSL_init_ssl failed"};
 		}
-		if (OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr) != 1) {
+		if (OPENSSL_init_crypto(0, nullptr) != 1) {
 			throw TlsError{"OPENSSL_init_crypto failed"};
 		}
 	});
@@ -89,23 +84,6 @@ constexpr std::string_view kDefaultTls13Ciphersuites =
 // Session id context: 1-std::byte tag unique to this build; SSL_CTX requires a
 // non-empty id to enable server-side session cache.
 constexpr std::array<unsigned char, 8> kSessionIdContext{'c', 'o', 'n', 'f', 'l', 'u', 'x', '1'};
-
-struct X509Deleter {
-	void operator ()(
-		X509 *p) const noexcept {
-		X509_free(p);
-	}
-};
-
-struct EvpPkeyDeleter {
-	void operator ()(
-		EVP_PKEY *p) const noexcept {
-		EVP_PKEY_free(p);
-	}
-};
-
-using UniqueX509 = std::unique_ptr<X509, X509Deleter>;
-using UniqueEvpPkey = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
 
 [[nodiscard]] int checked_pem_size(
 	std::string_view pem,
