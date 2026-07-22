@@ -4,7 +4,11 @@ This corpus tracks parser/security cases that must remain covered by tests or fu
 inputs before v1. It is intentionally request-smuggling focused because the HTTP
 server is web-facing and the parser accepts hostile input.
 
-## Covered in `tests/http_e2e.cxx`
+## Covered in the HTTP parser/security E2E suite
+
+The primary raw-wire cases live in `tests/http_parser_rejection_e2e.cxx`.
+Timeout behavior is split into `tests/http_slowloris_e2e.cxx` and the focused
+HTTP lifecycle tests; configuration defaults live in `tests/config_test.cxx`.
 
 ### Request line and headers
 

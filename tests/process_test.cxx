@@ -206,7 +206,6 @@ TEST_CASE(
 	opts.fd_map = {
 		{pipefd[0], 3}
     };
-	opts.close_other_fds = false; // keep fd 3 open
 	opts.stdout_ = conflux::process::Stdio::piped();
 	auto proc = conflux::process::spawn("/bin/sh", {"-c", "cat /proc/self/fd/3"}, opts);
 	::close(pipefd[0]); // parent no longer needs read end
@@ -244,7 +243,6 @@ TEST_CASE(
 	opts.fd_map = {
 		{child_fd, child_fd}
     };
-	opts.close_other_fds = false;
 	opts.stdout_ = conflux::process::Stdio::piped();
 	auto proc = conflux::process::spawn("/bin/sh", {"-c", std::format("cat /proc/self/fd/{}", child_fd)}, opts);
 	::close(child_fd);
@@ -263,6 +261,37 @@ TEST_CASE(
 	::close(out_fd);
 	CHECK(proc->wait() == 0);
 	CHECK(out == msg);
+}
+
+TEST_CASE(
+	"process: fd_map preserves cyclic sources with default descriptor cleanup",
+	"[process]") {
+	int first[2]{};
+	int second[2]{};
+	REQUIRE(::pipe2(first, O_CLOEXEC) == 0);
+	REQUIRE(::pipe2(second, O_CLOEXEC) == 0);
+	REQUIRE(::write(first[1], "first", 5) == 5);
+	REQUIRE(::write(second[1], "second", 6) == 6);
+	::close(first[1]);
+	::close(second[1]);
+
+	conflux::process::SpawnOptions opts;
+	opts.fd_map = {
+		{ first[0], second[0]},
+		{second[0],  first[0]}
+    };
+	opts.stdout_ = conflux::process::Stdio::piped();
+	auto proc = conflux::process::spawn(
+		"/bin/sh",
+		{"-c", std::format("cat /proc/self/fd/{}; cat /proc/self/fd/{}", first[0], second[0])},
+		opts);
+	::close(first[0]);
+	::close(second[0]);
+	REQUIRE(proc.has_value());
+
+	auto const out = drain_stdout(*proc);
+	CHECK(proc->wait() == 0);
+	CHECK(out == "secondfirst");
 }
 TEST_CASE(
 	"process: try_wait returns std::nullopt while running",

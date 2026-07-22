@@ -62,6 +62,36 @@ namespace {
 
 void ignore_noexcept_destructor_failure() noexcept {}
 
+[[nodiscard]] std::string encode_sse_frame(
+	std::optional<std::string_view> event,
+	std::string_view data) {
+	if (event && event->find_first_of("\r\n") != std::string_view::npos) {
+		throw std::invalid_argument{"SSE event name must not contain newlines"};
+	}
+	std::string frame;
+	frame.reserve(data.size() + (event ? event->size() + 9 : 0) + 16);
+	if (event) {
+		frame += "event: ";
+		frame += *event;
+		frame.push_back('\n');
+	}
+	std::size_t start = 0;
+	for (std::size_t pos = 0; pos <= data.size(); ++pos) {
+		if (pos != data.size() && data[pos] != '\r' && data[pos] != '\n') {
+			continue;
+		}
+		frame += "data: ";
+		frame.append(data.substr(start, pos - start));
+		frame.push_back('\n');
+		if (pos < data.size() && data[pos] == '\r' && pos + 1 < data.size() && data[pos + 1] == '\n') {
+			++pos;
+		}
+		start = pos + 1;
+	}
+	frame.push_back('\n');
+	return frame;
+}
+
 } // namespace
 
 export namespace conflux::http {
@@ -137,6 +167,11 @@ public:
 						dropped_.fetch_add(1, std::memory_order_relaxed);
 						dropped_oldest_.fetch_add(1, std::memory_order_relaxed);
 					}
+					if (frame_bytes > max_queue_bytes_) {
+						dropped_.fetch_add(1, std::memory_order_relaxed);
+						dropped_newest_.fetch_add(1, std::memory_order_relaxed);
+						return false;
+					}
 					break;
 				case SseOverflowPolicy::Disconnect:
 					closed_.test_and_set();
@@ -170,15 +205,7 @@ public:
 	[[nodiscard]] bool send_event(
 		std::string_view type,
 		std::string_view data) {
-		// Reject newlines in type and data: they would break SSE framing and
-		// allow injection of arbitrary events.
-		auto has_nl = [](std::string_view s) {
-			return s.find('\n') != std::string_view::npos || s.find('\r') != std::string_view::npos;
-		};
-		if (has_nl(type) || has_nl(data)) {
-			throw std::invalid_argument{"SseChannel::send_event: type and data must not contain newlines"};
-		}
-		return send(std::format("event: {}\ndata: {}\n\n", type, data));
+		return send(encode_sse_frame(type, data));
 	}
 	void close() {
 		if (closed_.test_and_set()) {
@@ -264,13 +291,13 @@ public:
 	void broadcast(
 		std::string_view event,
 		std::string_view data) {
-		auto frame = std::format("event: {}\ndata: {}\n\n", event, data);
+		auto frame = encode_sse_frame(event, data);
 		broadcast_raw(frame);
 	}
 	// Broadcast a data-only SSE message to all active subscribers.
 	void broadcast_data(
 		std::string_view data) {
-		auto frame = std::format("data: {}\n\n", data);
+		auto frame = encode_sse_frame(std::nullopt, data);
 		broadcast_raw(frame);
 	}
 	// Number of currently-active subscribers (approximate; may include ones

@@ -1,4 +1,4 @@
-export module conflux.small_function;
+export module conflux.detail.generated.small_function;
 
 import std;
 

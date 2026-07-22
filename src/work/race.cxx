@@ -5,7 +5,7 @@ export module conflux.work.race;
 
 import std;
 import conflux.types;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 import conflux.work.root;
 import conflux.work.carrier;
 

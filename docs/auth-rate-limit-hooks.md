@@ -96,3 +96,7 @@ OAuth/API-token endpoints, or custom auth flows.
 bounded LRU state across up to 64 mutexes. The configured `max_clients` remains
 the total cap, split approximately evenly by shard; small caps stay single-shard
 so exact LRU behavior is preserved.
+
+Both factories validate their policy immediately. `window` must be positive,
+and `requests + burst` must fit in `unsigned`; invalid policy construction
+throws `std::invalid_argument` instead of silently weakening enforcement.

@@ -190,7 +190,7 @@ on a real machine:
 ```sh
 scripts/compile_time_bench.py \
   --source . \
-  --build build/compile-time-bench-header \
+  --build /tmp/conflux/compile-time-bench-header \
   --interface-mode HEADER_INTERFACE \
   --feature-set http-minimal \
   --incremental \

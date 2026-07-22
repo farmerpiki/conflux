@@ -643,9 +643,24 @@ void dispatch_stream(
 	for (auto const &[k, v]: s.headers) {
 		hdrs_view.emplace_back(k, v);
 	}
+	auto const target = conflux::http::split_path_query(s.path);
+	conflux::http::HttpFieldsView query;
+	conflux::http::parse_urlencoded(target.query, query);
 	std::string const remote = addr_to_string(reinterpret_cast<sockaddr const *>(&c->remote_addr));
-	conflux::http::RequestView const
-		req{s.method, s.path, "HTTP/3", remote, true, {}, std::move(hdrs_view), {}, {}, {}, {}, s.body};
+	conflux::http::RequestView const req{
+		s.method,
+		target.path,
+		target.query,
+		"HTTP/3",
+		remote,
+		true,
+		{},
+		std::move(hdrs_view),
+		std::move(query),
+		{},
+		{},
+		{},
+		s.body};
 	conflux::http::Response response;
 	if (c->router == nullptr) {
 		response = conflux::http::Response::internal_error("no router");
@@ -672,9 +687,24 @@ bool h3_try_start_upload_request(
 	for (auto const &[k, v]: s.headers) {
 		hdrs_view.emplace_back(k, v);
 	}
+	auto const target = conflux::http::split_path_query(s.path);
+	conflux::http::HttpFieldsView query;
+	conflux::http::parse_urlencoded(target.query, query);
 	std::string const remote = addr_to_string(reinterpret_cast<sockaddr const *>(&c->remote_addr));
-	conflux::http::RequestView const
-		req{s.method, s.path, "HTTP/3", remote, true, {}, std::move(hdrs_view), {}, {}, {}, {}, {}};
+	conflux::http::RequestView const req{
+		s.method,
+		target.path,
+		target.query,
+		"HTTP/3",
+		remote,
+		true,
+		{},
+		std::move(hdrs_view),
+		std::move(query),
+		{},
+		{},
+		{},
+		{}};
 	auto upload_body = std::make_shared<conflux::http::detail::UploadBodyState>(
 		s.seen_content_length ? std::optional<std::uint64_t>{s.expected_body_size} : std::nullopt,
 		c->upload_stream_queue_capacity);

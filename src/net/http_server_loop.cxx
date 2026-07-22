@@ -38,7 +38,7 @@ import conflux.net.config;
 import conflux.net.http1_parser;
 import conflux.net.http_server_helpers;
 import conflux.net.http_server_config;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 import conflux.uring;
 import conflux.uring.completion;
 import conflux.uring.handle;

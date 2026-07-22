@@ -13,17 +13,33 @@ struct ForwardedOptions {
 	std::vector<std::string> trusted_proxies;
 
 	// Header to read the real client IP from (checked in order).
-	// X-Forwarded-For may contain a comma-separated chain; first entry is used.
 	bool use_x_forwarded_for{true};
 	bool use_x_real_ip{true};
 };
 namespace forwarded_detail {
 
-// Extract the first (leftmost) IP from a comma-separated X-Forwarded-For value.
-std::string_view xff_first(
-	std::string_view value) noexcept {
-	auto comma = value.find(',');
-	return conflux::utils::trim((comma == std::string_view::npos) ? value : std::string_view{value.data(), comma});
+[[nodiscard]] std::optional<std::string> xff_nearest_untrusted(
+	std::string_view value,
+	std::span<conflux::utils::IpCidr const> trusted_proxies) {
+	while (!value.empty()) {
+		auto const comma = value.rfind(',');
+		auto const token = conflux::utils::trim(comma == std::string_view::npos ? value : value.substr(comma + 1));
+		auto parsed = conflux::utils::parse_ip(token);
+		if (!parsed) {
+			return std::nullopt;
+		}
+		bool const trusted = std::ranges::any_of(trusted_proxies, [&](conflux::utils::IpCidr const &cidr) {
+			return conflux::utils::cidr_match(cidr, *parsed);
+		});
+		if (!trusted) {
+			return conflux::utils::ip_to_string(*parsed);
+		}
+		if (comma == std::string_view::npos) {
+			break;
+		}
+		value = value.substr(0, comma);
+	}
+	return std::nullopt;
 }
 
 } // namespace forwarded_detail
@@ -53,13 +69,17 @@ Router::Middleware forwarded_middleware(
 		}
 
 		std::string real_ip;
+		bool xff_present = false;
 		if (opts.use_x_forwarded_for) {
 			auto xff = req.headers["x-forwarded-for"];
 			if (!xff.empty()) {
-				real_ip = std::string{forwarded_detail::xff_first(xff)};
+				xff_present = true;
+				if (auto selected = forwarded_detail::xff_nearest_untrusted(xff, cidrs)) {
+					real_ip = std::move(*selected);
+				}
 			}
 		}
-		if (real_ip.empty() && opts.use_x_real_ip) {
+		if (real_ip.empty() && !xff_present && opts.use_x_real_ip) {
 			auto xri = req.headers["x-real-ip"];
 			if (!xri.empty()) {
 				real_ip = std::string{conflux::utils::trim(xri)};
@@ -72,9 +92,11 @@ Router::Middleware forwarded_middleware(
 
 		// Normalize to canonical form so downstream modules (rate limiter,
 		// ip_filter) key on the same std::string regardless of proxy notation.
-		if (auto parsed = conflux::utils::parse_ip(real_ip)) {
-			real_ip = conflux::utils::ip_to_string(*parsed);
+		auto parsed = conflux::utils::parse_ip(real_ip);
+		if (!parsed) {
+			return next(req);
 		}
+		real_ip = conflux::utils::ip_to_string(*parsed);
 
 		auto enriched = req.to_owned();
 		enriched.remote_addr = std::move(real_ip);

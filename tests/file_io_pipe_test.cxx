@@ -136,7 +136,7 @@ TEST_CASE(
 
 	std::size_t const delivered = conflux::file_io::block_on(
 		fx->reader,
-		fx->reader.splice_to_fd(handle, 0, content.size(), sink_pipe[1], std::move(*pipe)),
+		fx->reader.splice_to_fd(handle, 0, content.size() + 1, sink_pipe[1], std::move(*pipe)),
 		std::chrono::seconds{5});
 	CHECK(delivered == content.size());
 
@@ -153,6 +153,32 @@ TEST_CASE(
 	::close(sink_pipe[1]);
 	CHECK(off == content.size());
 	CHECK(drained == content);
+}
+
+TEST_CASE(
+	"file_io: splice_to_fd leaves the SQ unchanged without room for its pair",
+	"[file_io][uring]") {
+	auto fx = RingFixture::make(4);
+	if (!fx) {
+		SKIP("io_uring init failed");
+	}
+
+	conflux::file_io::PipePool pipes{1};
+	auto pipe = pipes.try_acquire();
+	REQUIRE(pipe.has_value());
+	auto tf = TempFile::create("payload");
+	int const file_fd = ::dup(tf.fd);
+	REQUIRE(file_fd >= 0);
+	FileHandle const handle = FileHandle::from_fd(file_fd);
+
+	while (::io_uring_sq_space_left(&fx->ring) > 1) {
+		auto *sqe = ::io_uring_get_sqe(&fx->ring);
+		REQUIRE(sqe != nullptr);
+		::io_uring_prep_nop(sqe);
+	}
+	auto const ready_before = ::io_uring_sq_ready(&fx->ring);
+	[[maybe_unused]] auto task = fx->reader.splice_to_fd(handle, 0, 7, STDOUT_FILENO, std::move(*pipe));
+	CHECK(::io_uring_sq_ready(&fx->ring) == ready_before);
 }
 TEST_CASE(
 	"file_io: PipePool acquire/release recycles pairs",

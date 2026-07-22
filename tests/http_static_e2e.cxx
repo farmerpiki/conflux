@@ -659,3 +659,24 @@ TEST_CASE(
 	::unlink((std::string{tmpdir} + "/data.txt").c_str());
 	::rmdir(tmpdir);
 }
+
+TEST_CASE(
+	"static file: ranges against an empty file return 416") {
+	char tmpdir[] = "/tmp/conflux_empty_range_XXXXXX";
+	REQUIRE(::mkdtemp(tmpdir) != nullptr);
+	write_file(tmpdir, "empty.txt", "");
+
+	conflux::http::Router router;
+	router.serve_static("/f", std::string{tmpdir});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	for (auto const range: {"bytes=0-0", "bytes=0-", "bytes=-1"}) {
+		auto resp = get_with_extra_header(srv.port(), "/f/empty.txt", std::format("Range: {}\r\n", range));
+		REQUIRE(resp.starts_with("HTTP/1.1 416"));
+		REQUIRE(resp.find("Content-Range: bytes */0") != std::string::npos);
+		REQUIRE(response_body(resp).empty());
+	}
+
+	srv.stop();
+	::unlink((std::string{tmpdir} + "/empty.txt").c_str());
+	::rmdir(tmpdir);
+}

@@ -129,6 +129,40 @@ void ensure_redirect_servers() {
 	});
 }
 
+chttp::ClientResult blocking_raw_response(
+	std::string response) {
+	int const listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (listener < 0) {
+		throw std::system_error{errno, std::system_category(), "socket"};
+	}
+	int yes = 1;
+	::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+		throw std::system_error{errno, std::system_category(), "bind"};
+	}
+	socklen_t address_size = sizeof(address);
+	::getsockname(listener, reinterpret_cast<sockaddr *>(&address), &address_size);
+	::listen(listener, 1);
+	auto server = std::thread([listener, response = std::move(response)] {
+		int const client = ::accept(listener, nullptr, nullptr);
+		if (client < 0) {
+			return;
+		}
+		std::array<char, 4096> request{};
+		(void)::recv(client, request.data(), request.size(), 0);
+		(void)::send(client, response.data(), response.size(), MSG_NOSIGNAL);
+		::close(client);
+	});
+	auto result = HttpClient{}.blocking_send(
+		chttp::ClientRequest::get(std::format("http://127.0.0.1:{}/", ntohs(address.sin_port))));
+	server.join();
+	::close(listener);
+	return result;
+}
+
 } // namespace
 
 TEST_CASE(
@@ -178,6 +212,47 @@ TEST_CASE(
 	CHECK(parsed->http_1_1);
 	CHECK(parsed->connection_close);
 	CHECK_FALSE(parsed->connection_keep_alive);
+}
+
+TEST_CASE(
+	"http client: response parser rejects malformed framing syntax") {
+	for (auto const head:
+		 {"garbage 200 OK\r\nContent-Length: 0",
+		  "HTTP/1.1 200junk OK\r\nContent-Length: 0",
+		  "HTTP/1.1 200 OK\r\nMalformed",
+		  "HTTP/1.1 200 OK\r\nBad Header: value",
+		  "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip",
+		  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip"}) {
+		INFO(head);
+		CHECK_FALSE(chttp::client_wire::parse_http1_response_head(head, 1024));
+	}
+}
+
+TEST_CASE(
+	"http client: skips informational responses and suppresses bodyless statuses") {
+	auto informational = blocking_raw_response(
+		"HTTP/1.1 100 Continue\r\n\r\n"
+		"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+		"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+	REQUIRE(informational);
+	CHECK(informational->head.status == 200);
+	CHECK(informational->body == "ok");
+
+	for (auto const status: {204, 304}) {
+		auto response = blocking_raw_response(std::format("HTTP/1.1 {} Status\r\nConnection: close\r\n\r\n", status));
+		REQUIRE(response);
+		CHECK(response->head.status == status);
+		CHECK(response->body.empty());
+	}
+
+	std::string excessive;
+	for (int i = 0; i < 17; ++i) {
+		excessive += "HTTP/1.1 103 Early Hints\r\n\r\n";
+	}
+	excessive += "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+	auto too_many = blocking_raw_response(std::move(excessive));
+	REQUIRE_FALSE(too_many);
+	CHECK(too_many.error().kind == chttp::HttpErrorKind::protocol);
 }
 
 TEST_CASE(

@@ -24,6 +24,13 @@ constexpr std::uint64_t pack_ud(
 	std::uint32_t gen) noexcept {
 	return (static_cast<std::uint64_t>(gen) << 32U) | slot;
 }
+
+TEST_CASE(
+	"db: pool rejects contradictory capacity settings",
+	"[db]") {
+	CHECK_THROWS_AS(Pool::create(PoolConfig{.min_connections = 0, .max_connections = 0}), std::invalid_argument);
+	CHECK_THROWS_AS(Pool::create(PoolConfig{.min_connections = 2, .max_connections = 1}), std::invalid_argument);
+}
 struct RingFixture {
 	::io_uring ring{};
 	CompletionTable completions{};

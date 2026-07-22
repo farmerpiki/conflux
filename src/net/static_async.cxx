@@ -250,13 +250,17 @@ struct StaticRangeSelection {
 [[nodiscard]] StaticRangeParseResult parse_static_range_request(
 	std::string_view range_header,
 	std::size_t file_size) noexcept {
-	StaticRangeParseResult result{.start = 0, .end = file_size - 1};
+	StaticRangeParseResult result{.start = 0, .end = file_size == 0 ? 0 : file_size - 1};
 	if (range_header.empty() || !range_header.starts_with("bytes=")) {
 		return result;
 	}
 	auto const spec = range_header.substr(6);
 	auto const dash = spec.find('-');
 	if (dash == std::string_view::npos) {
+		return result;
+	}
+	if (file_size == 0) {
+		result.unsatisfiable = true;
 		return result;
 	}
 
@@ -499,7 +503,7 @@ void add_static_file_headers(
 	std::string_view content_encoding,
 	std::size_t file_size,
 	std::optional<conflux::http::Response> &early_response) {
-	StaticRangeSelection selection{.start = 0, .end = file_size - 1};
+	StaticRangeSelection selection{.start = 0, .end = file_size == 0 ? 0 : file_size - 1};
 	if (!content_encoding.empty()) {
 		return selection;
 	}
@@ -1014,6 +1018,11 @@ conflux::http::Response handle_static_get(
 		}
 
 		if (file_size == 0) {
+			std::optional<conflux::http::Response> range_response;
+			(void)select_static_range(r, content_encoding, file_size, range_response);
+			if (range_response) {
+				return std::move(*range_response);
+			}
 			return make_static_file_response(
 				kHttpOk,
 				"OK",

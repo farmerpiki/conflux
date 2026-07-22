@@ -119,7 +119,7 @@ Recommended starting components: `json`, `json_file`, `http`, and `umbrella`.
 | `net_cancel` | `conflux::net_cancel` | `conflux.net.cancel` | explicit-only | `docs/execution-model.md`, `tests/socket_task_ring_test.cxx` |
 | `net_tls` | `conflux::net_tls` | `conflux.net.tls` | complete | `tests/tls_external.cxx` |
 | `net_io_buffer` | `conflux::net_io_buffer` | `conflux.net.io_buffer` | explicit-only | `tests/http_core_test.cxx` |
-| `crypto` | `conflux::crypto` | `conflux.crypto` | complete | `examples/advanced/crypto_sealing.cxx`, `tests/crypto_test.cxx` |
+| `crypto` | `conflux::crypto` | `conflux.crypto` | complete | `docs/crypto-api.md`, `examples/advanced/crypto_sealing.cxx`, `tests/crypto_test.cxx` |
 | `json_boundary` | `conflux::json_boundary` | `conflux.json.boundary` | extended | `docs/json-boundary-guide.md` |
 | `json` | `conflux::json` | `conflux.json` | curated | `docs/json-api.md`, `docs/json-cookbook.md`, `examples/advanced/json.cxx` |
 | `json_native_provider` | `conflux::json_native_provider` | `conflux.json.native_provider` | extended | `docs/json-boundary-guide.md` |
@@ -133,15 +133,15 @@ Recommended starting components: `json`, `json_file`, `http`, and `umbrella`.
 | `file_io_sync` | `conflux::file_io_sync` | `conflux.file_io_sync` | complete | `examples/advanced/file_io.cxx`, `tests/file_io_sync_test.cxx` |
 | `file_map` | `conflux::file_map` | `conflux.file_map` | complete | `tests/file_io_sync_test.cxx` |
 | `file_io` | `conflux::file_io` | `conflux.file_io` umbrella plus `conflux.file_io.buffers`, `conflux.file_io.pipe_pool`, `conflux.file_io.reader`, `conflux.file_io.iopoll`, `conflux.file_io.driver` leaf modules | complete | `docs/file-io-api.md`, `examples/advanced/file_io.cxx`, `tests/file_io_test.cxx` |
-| `file_watch` | `conflux::file_watch` | `conflux.file_watch` | complete | `src/file_watch.cxx` |
-| `template` | `conflux::template` | `conflux.templates` | complete | `examples/advanced/template_pages.cxx`, `tests/template_test.cxx` |
+| `file_watch` | `conflux::file_watch` | `conflux.file_watch` | complete | `docs/file-watch-api.md`, `src/file_watch.cxx` |
+| `template` | `conflux::template` | `conflux.templates` | complete | `docs/template-api.md`, `examples/advanced/template_pages.cxx`, `tests/template_test.cxx` |
 | `template_watch` | `conflux::template_watch` | `conflux.templates.watch` | complete | `examples/advanced/template_pages.cxx` |
 | `socket_io` | `conflux::socket_io` | `conflux.socket_io`, `conflux.socket_io.coro`, `conflux.socket_io.blocking` | complete | `tests/socket_task_ring_test.cxx`, `tests/tcp_listener_test.cxx` |
 | `dns` | `conflux::dns` | `conflux.net.dns` | complete | `docs/dns-api.md`, `tests/dns_codec_test.cxx`, `tests/dns_resolver_test.cxx` |
 | `dns_bridge` | `conflux::dns_bridge` | `conflux.dns_bridge` HTTP-client DNS bridge provider | complete | `examples/advanced/http_client_builder.cxx` |
 | `process` | `conflux::process` | `conflux.process` | complete | `docs/process-api.md`, `examples/advanced/process_run.cxx`, `tests/process_test.cxx` |
 | `pg` | `conflux::pg` | `conflux.pg` PostgreSQL API | complete | `docs/db-api.md`, `examples/advanced/db_basic.cxx`, `examples/advanced/db_pool.cxx` |
-| `smtp` | `conflux::smtp` | `conflux.net.smtp` | complete | `tests/smtp_test.cxx` |
+| `smtp` | `conflux::smtp` | `conflux.net.smtp` | complete | `docs/smtp-api.md`, `tests/smtp_test.cxx` |
 | `umbrella` | `conflux::umbrella` | `conflux` | selected | `README.md` |
 
 
@@ -157,6 +157,14 @@ Only registry entries with `REQUESTABLE` kind are available through
 `ADVANCED`. `EXPLICIT` and `EXPERIMENTAL` targets may be exported when their
 feature gates build them, but they stay out of the normal requestable package
 component list.
+
+`docs/api-surface-manifest.json` freezes both the complete requestable-component
+allowlist and the exact transitive module closure for curated, extended, and
+complete profiles. The API-surface guard rejects any unclassified addition;
+`utils`, cancellation/I/O buffers, HTTP core/response/config/protocol/server/App
+decomposition, HTTP/1 and HTTP/2 implementation targets, and the separate async
+client target are dependency-only or explicit components rather than normal
+`find_package` requests.
 
 ## HTTP component map
 
@@ -190,7 +198,7 @@ component list.
 | `http_openapi` | `conflux::http_openapi` | `conflux.net.openapi` | extended | `examples/advanced/vhost_openapi.cxx` |
 | `http_vhost` | `conflux::http_vhost` | `conflux.net.vhost` | extended | `examples/advanced/vhost_openapi.cxx` |
 | `http_async_client` | `conflux::http_async_client` | `conflux.net.async_client` (`async_blocking_send`, `async_send`) | complete | `docs/conflux-http-client-api.md`, `examples/advanced/http_client_builder.cxx` |
-| `http_proxy` | `conflux::http_proxy` | `conflux.net.proxy` | complete | `tests/http_e2e.cxx` |
+| `http_proxy` | `conflux::http_proxy` | `conflux.net.proxy` | complete | `tests/http_proxy_e2e.cxx` |
 | `http1` | `conflux::http1` | `conflux.net.http1_parser` | complete | `docs/http-security-corpus.md`, `fuzz/fuzz_http1_parser.cxx` |
 | `http2` | `conflux::http2` | `conflux.net.http2` | complete | `tests/h2_external.cxx` |
 | `http3` | `conflux::http3` | `conflux.net.http3` | complete | `examples/advanced/h3_server.cxx`, `examples/advanced/h3_probe.cxx` |

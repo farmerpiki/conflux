@@ -869,6 +869,7 @@ public:
 			std::uint64_t file_off;
 			std::size_t remaining;
 			std::size_t delivered{0};
+			bool input_eof{};
 			std::shared_ptr<root::TaskSource<std::size_t>> src;
 		};
 		auto [task, raw_src] = root::make_task_source<std::size_t>(root::SubmitOptions{.enable_cancellation = false});
@@ -884,6 +885,7 @@ public:
 					  .file_off = off,
 					  .remaining = len,
 					  .delivered = 0,
+					  .input_eof = false,
 					  .src = std::shared_ptr<root::TaskSource<std::size_t>>{
 					new root::TaskSource<std::size_t>(std::move(raw_src))}}
         };
@@ -1326,6 +1328,10 @@ private:
 			return;
 		}
 		std::size_t const chunk = std::min(st->remaining, st->pipe.capacity());
+		if (io_uring_sq_space_left(st->ring) < 2) {
+			auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{ENOSPC, "file_io: splice SQ full"}));
+			return;
+		}
 		auto *sqe_in = io_uring_get_sqe(st->ring);
 		auto *sqe_out = io_uring_get_sqe(st->ring);
 		if (sqe_in == nullptr || sqe_out == nullptr) {
@@ -1345,10 +1351,12 @@ private:
 			-1,
 			static_cast<unsigned>(chunk),
 			conflux::uring::SpliceFlags{SPLICE_F_MOVE | SPLICE_F_MORE});
-		sqe_in_view.add_flags(conflux::uring::sqe_flags::io_link);
-		auto [slot_in, gen_in] = st->completions->reserve([st](IoResult r) mutable {
+		sqe_in_view.add_flags(conflux::uring::sqe_flags::io_hardlink);
+		auto [slot_in, gen_in] = st->completions->reserve([st, chunk](IoResult r) mutable {
 			if (r.res < 0 && r.res != -ECANCELED) {
 				auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: splice in"}));
+			} else if (r.res >= 0 && static_cast<std::size_t>(r.res) < chunk) {
+				st->input_eof = true;
 			}
 		});
 		io_uring_sqe_set_data64(sqe_in, st->encode_ud(slot_in, gen_in));
@@ -1364,19 +1372,31 @@ private:
 			},
 			-1,
 			static_cast<unsigned>(chunk),
-			conflux::uring::SpliceFlags{SPLICE_F_MOVE | SPLICE_F_MORE});
+			conflux::uring::SpliceFlags{SPLICE_F_MOVE | SPLICE_F_MORE | SPLICE_F_NONBLOCK});
 		if (st->dst_fixed) {
 			sqe_out_view.fixed_file(true);
 		}
 		auto [slot_out, gen_out] = st->completions->reserve([st](IoResult r) mutable {
 			if (r.res < 0) {
+				if ((r.res == -ECANCELED || r.res == -EAGAIN) && st->input_eof) {
+					auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
+					return;
+				}
 				auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: splice out"}));
 				return;
 			}
 			auto const n = static_cast<std::size_t>(r.res);
+			if (n == 0) {
+				auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
+				return;
+			}
 			st->delivered += n;
 			st->file_off += n;
 			st->remaining = st->remaining > n ? st->remaining - n : 0;
+			if (st->input_eof) {
+				auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
+				return;
+			}
 			step_splice(st);
 		});
 		io_uring_sqe_set_data64(sqe_out, st->encode_ud(slot_out, gen_out));

@@ -116,6 +116,18 @@ TEST_CASE(
 	CHECK(p.result_format() == 0);
 }
 TEST_CASE(
+	"db: Params null C string binds SQL NULL",
+	"[db]") {
+	Params params;
+	char const *value = nullptr;
+	params.add(value).add("");
+	auto const *values = params.values();
+	REQUIRE(values != nullptr);
+	CHECK(values[0] == nullptr);
+	REQUIRE(values[1] != nullptr);
+	CHECK(std::string_view{values[1]}.empty());
+}
+TEST_CASE(
 	"db: Params bool/double/json",
 	"[db][unit]") {
 	Params p;

@@ -293,6 +293,22 @@ TEST_CASE(
 	CHECK(drop_oldest->send("1234"));
 	CHECK(drop_oldest->send("5"));
 	CHECK(drop_oldest->pressure_metrics().dropped_oldest == 1);
+	CHECK_FALSE(drop_oldest->send("12345"));
+	CHECK(drop_oldest->drain().empty());
+	CHECK(drop_oldest->pressure_metrics().dropped_newest == 1);
+
+	conflux::http::SseChannel event_channel;
+	CHECK(event_channel.send_event("message", "first\r\nsecond\nthird"));
+	CHECK(event_channel.drain() == "event: message\ndata: first\ndata: second\ndata: third\n\n");
+	CHECK_THROWS_AS(event_channel.send_event("bad\nevent", "data"), std::invalid_argument);
+
+	conflux::http::SseBroadcaster broadcaster;
+	auto subscriber = broadcaster.subscribe();
+	broadcaster.broadcast("message", "first\nsecond");
+	CHECK(subscriber->drain() == "event: message\ndata: first\ndata: second\n\n");
+	CHECK_THROWS_AS(broadcaster.broadcast("bad\revent", "data"), std::invalid_argument);
+	broadcaster.broadcast_data("first\rsecond");
+	CHECK(subscriber->drain() == "data: first\ndata: second\n\n");
 
 	auto disconnect = std::make_shared<conflux::http::SseChannel>(
 		4,

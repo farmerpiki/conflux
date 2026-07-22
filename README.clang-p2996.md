@@ -18,7 +18,8 @@ Then configure and build normally:
 ```sh
 cmake --preset debug-p2996-clang
 cmake --build --preset debug-p2996-clang --target conflux_json_reflect_tests
-./scripts/run-ctest.sh --test-dir /tmp/gcc-16/debug-p2996-clang -R '^conflux_json_reflect_tests$' --output-on-failure
+BUILD_DIR="$(python3 scripts/cmake-preset-build-dir.py "$PWD" debug-p2996-clang)"
+./scripts/run-ctest.sh --test-dir "$BUILD_DIR" -R '^conflux_json_reflect_tests$' --output-on-failure
 ```
 
 Quick checks:

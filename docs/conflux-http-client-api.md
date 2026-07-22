@@ -7,7 +7,9 @@ transport on a temporary socket ring, and `async_send` — coroutine-based async
 transport backed by caller-owned `SocketTaskRing`. HTTP and HTTPS (via
 `TcpTlsStream`). Happy Eyeballs (RFC 8305) staggered connect.
 
-Status: **Blocking and async transports stable.** New connection per request (no pool, no keep-alive).
+Status: **Blocking and async transports stable.** The blocking transport uses a
+bounded HTTP/1.1 idle-connection pool by default. Async requests remain
+one-shot and do not share connections across ring owners.
 
 ## Module imports
 
@@ -171,15 +173,15 @@ body and safely repeat the request.
 ```cpp
 struct HttpTelemetry {
     std::chrono::nanoseconds dns, connect, tls, ttfb, body;
-    std::optional<std::chrono::nanoseconds> pool_wait;   // Phase 2
+    std::optional<std::chrono::nanoseconds> pool_wait;   // blocking pool lookup
 
     u64  bytes_sent, bytes_received;                     // wire bytes incl. headers
-    bool reused_connection{false};                       // Phase 2 — always false now
+    bool reused_connection{false};                       // blocking pool checkout
     std::string negotiated_protocol;                     // "https/1.1" or empty
     std::string tls_cipher, tls_version;
     bool tls_verified{false};                            // true iff verify_peer && handshake passed
     std::string peer_addr;                               // "ip:port" or "[ip6]:port"
-    std::optional<std::string> decoded_encoding;         // Phase 2
+    std::optional<std::string> decoded_encoding;         // reserved; no auto-decode yet
 };
 ```
 
@@ -353,13 +355,13 @@ Sequence:
 2. **Connect** — non-blocking + `poll(POLLOUT)` honoring `timeouts.connect`. Records `peer_addr` in telemetry.
 3. **TLS handshake** (https only) — `SSL_connect` honoring `timeouts.tls`. SNI from `.server_name()` else URL host. Hostname verification on when `verify_peer && opts.verify_peer`. Builds a fresh `TlsContext` per new connection — no session cache.
 4. **Send** — request line + merged headers (`opts.default_headers` first, then request, request wins). Skips any caller-supplied hop-by-hop headers and any `Host` (regenerated from URL unless caller explicitly set one — that's what `proxy.cxx` uses for `preserve_host`). Emits `Connection: keep-alive` when the blocking pool is enabled and `Connection: close` otherwise, plus `Content-Length` if `body` is non-empty. No `Transfer-Encoding: chunked` is sent.
-5. **Receive headers** — read until `\r\n\r\n`, capped at `opts.max_header_bytes + 4096`. Records `ttfb`.
-6. **Parse status + headers** — drops hop-by-hop, separates `Set-Cookie`, captures `Content-Length` / `Transfer-Encoding`.
+5. **Receive headers** — read until `\r\n\r\n`, capped at `opts.max_header_bytes + 4096`. Records `ttfb`. Informational `100`, `102`, and `103` responses are consumed until a final response arrives; `101` remains the protocol-switch response.
+6. **Parse status + headers** — requires HTTP/1.0 or HTTP/1.1, an exact three-digit status, valid header syntax, and a supported transfer coding. The client decodes only a single final `chunked` transfer coding and rejects other codings or ordering. It drops hop-by-hop fields, separates `Set-Cookie`, and captures `Content-Length` / `Transfer-Encoding`.
 7. **Receive body** — chunked → de-chunk; `Content-Length` → read exact; otherwise → read to EOF. Capped at `opts.max_body_bytes` regardless of mode; async receive also enforces `timeouts.between_bytes` as one body deadline after headers.
 8. **Settle the connection** — return an eligible self-delimited HTTP/1.1 connection to the bounded idle pool; otherwise close it.
 
 Method-specific:
-- `HEAD` skips body recv; final `body` is empty.
+- `HEAD`, `1xx`, `204`, and `304` skip body receive; final `body` is empty.
 
 The blocking pool is shared by copies of one `HttpClient` and synchronized for
 concurrent callers. Its key contains scheme, host, port, effective TLS server
@@ -570,8 +572,8 @@ represents context/deferred route probing, not an awaitable async operation.
 
 Blocking and async surfaces stable. Both support HTTP and HTTPS.
 
-Still not in any transport:
-- pooled connections / keep-alive (`pool_wait` / `reused_connection` always false)
+Remaining transport gaps:
+- async pooled connections / keep-alive across caller-owned ring contexts
 - content-coding decode (gzip/br/zstd bodies arrive raw)
 - JSON document request-body helpers are free functions in `conflux.net.http.json`; there is intentionally no `body_json(NodeRef)` member on `ClientRequest::Builder`. The helpers are provider-boundary based, so framework-facing code should not call `Document::dump()` directly.
 

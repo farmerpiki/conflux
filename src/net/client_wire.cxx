@@ -412,7 +412,11 @@ void accumulate_telemetry(
 	auto const code_sv = (sp2 != std::string_view::npos) ? rest.substr(0, sp2) : rest;
 	int status = 0;
 	auto const [ptr, ec] = std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), status);
-	if (ec != std::errc{} || status < 100 || status > 999) {
+	if (code_sv.size() != 3
+		|| ec != std::errc{}
+		|| ptr != code_sv.data() + code_sv.size()
+		|| status < 100
+		|| status > 999) {
 		return std::unexpected(
 			HttpError{.kind = HttpErrorKind::protocol, .message = std::format("invalid status code '{}'", code_sv)});
 	}
@@ -425,33 +429,52 @@ void accumulate_telemetry(
 		auto const end = headers_str.find("\r\n", pos);
 		auto const hdr = (end != std::string_view::npos) ? headers_str.substr(pos, end - pos) : headers_str.substr(pos);
 		auto const colon = hdr.find(':');
-		if (colon != std::string_view::npos) {
-			auto k = hdr.substr(0, colon);
-			auto v = hdr.substr(colon + 1);
-			while (!v.empty() && (v[0] == ' ' || v[0] == '\t')) {
-				v.remove_prefix(1);
+		if (colon == std::string_view::npos) {
+			return std::unexpected(HttpError{.kind = HttpErrorKind::protocol, .message = "malformed response header"});
+		}
+		auto k = hdr.substr(0, colon);
+		auto v = hdr.substr(colon + 1);
+		if (!client_wire_detail::valid_token(k) || !client_wire_detail::valid_field_value(v)) {
+			return std::unexpected(HttpError{.kind = HttpErrorKind::protocol, .message = "invalid response header"});
+		}
+		while (!v.empty() && (v[0] == ' ' || v[0] == '\t')) {
+			v.remove_prefix(1);
+		}
+		if (ascii_iequals(k, "content-length")) {
+			auto parsed_content_length = client_wire_detail::parse_content_length(v, max_body_bytes);
+			if (!parsed_content_length) {
+				return std::unexpected(std::move(parsed_content_length).error());
 			}
-			if (ascii_iequals(k, "content-length")) {
-				auto parsed_content_length = client_wire_detail::parse_content_length(v, max_body_bytes);
-				if (!parsed_content_length) {
-					return std::unexpected(std::move(parsed_content_length).error());
-				}
-				if (parsed.has_content_length && parsed.content_length != *parsed_content_length) {
-					return std::unexpected(
-						HttpError{.kind = HttpErrorKind::protocol, .message = "conflicting Content-Length headers"});
-				}
-				parsed.content_length = *parsed_content_length;
-				parsed.has_content_length = true;
-			} else if (ascii_iequals(k, "transfer-encoding") && header_token_contains(v, "chunked")) {
-				parsed.chunked = true;
-			} else if (ascii_iequals(k, "connection")) {
-				parsed.connection_close = header_token_contains(v, "close");
-				parsed.connection_keep_alive = header_token_contains(v, "keep-alive");
-			} else if (ascii_iequals(k, "set-cookie")) {
-				parsed.set_cookies.push_back(std::string{v});
-			} else if (!conflux::http::is_hop_by_hop_header(k)) {
-				parsed.headers.set(std::string{k}, std::string{v});
+			if (parsed.has_content_length && parsed.content_length != *parsed_content_length) {
+				return std::unexpected(
+					HttpError{.kind = HttpErrorKind::protocol, .message = "conflicting Content-Length headers"});
 			}
+			parsed.content_length = *parsed_content_length;
+			parsed.has_content_length = true;
+		} else if (ascii_iequals(k, "transfer-encoding")) {
+			auto coding = v;
+			while (!coding.empty() && (coding.front() == ' ' || coding.front() == '\t')) {
+				coding.remove_prefix(1);
+			}
+			while (!coding.empty() && (coding.back() == ' ' || coding.back() == '\t')) {
+				coding.remove_suffix(1);
+			}
+			if (!ascii_iequals(coding, "chunked")) {
+				return std::unexpected(
+					HttpError{.kind = HttpErrorKind::protocol, .message = "unsupported Transfer-Encoding"});
+			}
+			if (parsed.chunked) {
+				return std::unexpected(
+					HttpError{.kind = HttpErrorKind::protocol, .message = "duplicate Transfer-Encoding"});
+			}
+			parsed.chunked = true;
+		} else if (ascii_iequals(k, "connection")) {
+			parsed.connection_close = header_token_contains(v, "close");
+			parsed.connection_keep_alive = header_token_contains(v, "keep-alive");
+		} else if (ascii_iequals(k, "set-cookie")) {
+			parsed.set_cookies.push_back(std::string{v});
+		} else if (!conflux::http::is_hop_by_hop_header(k)) {
+			parsed.headers.set(std::string{k}, std::string{v});
 		}
 		pos = (end != std::string_view::npos) ? end + 2 : headers_str.size();
 	}

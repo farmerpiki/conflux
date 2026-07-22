@@ -2,7 +2,6 @@
 #include <catch2/catch_test_macros.hpp>
 
 import std;
-import conflux.small_function;
 import conflux.work.root;
 import conflux.work.carrier;
 import conflux.work.race;
@@ -674,7 +673,7 @@ TEST_CASE(
 	auto [owned, owned_src] = root::make_task_source<int>();
 	auto owned_control = owned.control();
 	auto [shared, shared_src] = root::make_task_source<int>();
-	(void)shared.control().try_set_on_ready(::conflux::detail::small_move_only_function<void()>{[]() noexcept {}});
+	shared.control().set_on_ready_or_run([]() noexcept {});
 
 	auto raced = race::race<int>(
 		race::race_options{},

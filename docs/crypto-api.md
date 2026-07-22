@@ -1,0 +1,64 @@
+# Crypto API
+
+Import `conflux.crypto` and link `conflux::crypto`. All names below live in
+`conflux::crypto`.
+
+## Base64
+
+`base64_encode` emits padded RFC 4648 Base64. `base64url_encode` uses the URL
+alphabet and omits padding. Both accept `std::span<unsigned char const>`;
+`to_unsigned_span(string_view)` provides a non-owning byte view for strings.
+
+Decoding has result-bearing and compatibility forms:
+
+```cpp
+std::expected<std::string, Base64DecodeError>
+try_base64_decode(std::string_view);
+
+std::expected<std::string, Base64DecodeError>
+try_base64url_decode(std::string_view);
+```
+
+The `try_` functions distinguish valid empty input from malformed input and
+reject invalid alphabets, padding, lengths, and non-canonical trailing bits.
+`base64_decode` and `base64url_decode` remain convenience functions that return
+an empty string for either valid empty input or an error. Use the result-bearing
+forms at authentication, protocol, and persistence boundaries.
+
+## Hash and authentication helpers
+
+```cpp
+std::array<unsigned char, 20> sha1(std::span<unsigned char const>);
+std::array<unsigned char, 32> sha256(std::span<unsigned char const>);
+std::array<unsigned char, 20> hmac_sha1(
+    std::span<unsigned char const> key,
+    std::span<unsigned char const> message);
+std::array<unsigned char, 32> hmac_sha256(
+    std::span<unsigned char const> key,
+    std::span<unsigned char const> message);
+
+HmacSha256Key hmac_sha256_key(std::span<unsigned char const> key);
+std::array<unsigned char, 32>
+hmac_sha256_precomputed(
+    HmacSha256Key const&,
+    std::span<unsigned char const> first,
+    std::span<unsigned char const> second = {});
+```
+
+The precomputed SHA-256 key form is useful when one key authenticates many
+messages. `constant_time_eq` has byte-span and string-view overloads for
+comparing authentication values without content-dependent early exit. SHA-1 is
+provided for protocol compatibility; do not select it for new security designs.
+
+## AES-256-GCM
+
+`aes_gcm_encrypt` and `aes_gcm_decrypt` return
+`std::expected<std::vector<unsigned char>, std::string>`. They require a 32-byte
+key and 12-byte IV. Encryption appends the 16-byte authentication tag;
+decryption expects ciphertext and tag together and rejects inputs shorter than
+the tag or with failed authentication.
+
+The caller owns IV generation and must never reuse an IV with the same key.
+Additional authenticated data may be empty but must match for decryption. The
+current implementation requires its accelerated AES-GCM backend and reports an
+error when that backend is unavailable.

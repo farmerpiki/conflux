@@ -214,9 +214,12 @@ wroot::Task<std::string> async_recv_until(
 	T &t,
 	std::string_view delim,
 	std::size_t max_size,
-	TP deadline) {
-	std::string buf;
-	buf.reserve(std::min<std::size_t>(4096, max_size));
+	TP deadline,
+	std::string buf = {}) {
+	buf.reserve(std::max(buf.size(), std::min<std::size_t>(4096, max_size)));
+	if (buf.find(delim) != std::string::npos) {
+		co_return buf;
+	}
 	std::size_t search_from = 0;
 	std::array<std::uint8_t, 4096> tmp{};
 	while (buf.size() < max_size) {
@@ -362,7 +365,7 @@ wroot::Task<void> write_http1_request(
 }
 
 struct BodyReceiveContext {
-	std::string_view method;
+	bool no_body{};
 	bool chunked{};
 	bool has_content_length{};
 	std::size_t content_length{};
@@ -383,7 +386,7 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 	HttpTelemetry &tel,
 	BodyReceiveContext ctx,
 	TP body_deadline) {
-	if (ctx.method == "HEAD") {
+	if (ctx.no_body) {
 		response.body.clear();
 	} else if (ctx.chunked) {
 		std::string decoded;
@@ -494,6 +497,10 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 	auto const content_length = parsed_head->content_length;
 	auto const has_content_length = parsed_head->has_content_length;
 	auto const chunked = parsed_head->chunked;
+	auto const no_body = method == "HEAD"
+					  || (parsed_head->status >= 100 && parsed_head->status < 200)
+					  || parsed_head->status == 204
+					  || parsed_head->status == 304;
 	ClientResponse response;
 	response.head.status = parsed_head->status;
 	response.head.status_text = std::move(parsed_head->status_text);
@@ -512,7 +519,7 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 		.response = std::move(response),
 		.body_ctx =
 			BodyReceiveContext{
-							   .method = method,
+							   .no_body = no_body,
 							   .chunked = chunked,
 							   .has_content_length = has_content_length,
 							   .content_length = content_length,
@@ -527,9 +534,15 @@ template<typename T>
 wroot::Task<std::expected<std::string, HttpError>> receive_http1_response_head(
 	T &stream,
 	std::size_t max_header_bytes,
-	TP first_byte_deadline) {
+	TP first_byte_deadline,
+	std::string initial = {}) {
 	try {
-		co_return co_await async_recv_until(stream, "\r\n\r\n", max_header_bytes + 4096, first_byte_deadline);
+		co_return co_await async_recv_until(
+			stream,
+			"\r\n\r\n",
+			max_header_bytes + 4096,
+			first_byte_deadline,
+			std::move(initial));
 	} catch (wroot::CancelledError const &) { throw; } catch (IoError const &e) {
 		co_return std::unexpected(
 			HttpError{
@@ -725,15 +738,16 @@ wroot::Task<std::expected<std::string, HttpError>> receive_async_client_head(
 	std::chrono::milliseconds between_bytes,
 	std::chrono::milliseconds write_timeout,
 	std::size_t max_hdr,
-	TP first_byte_deadline) {
+	TP first_byte_deadline,
+	std::string initial = {}) {
 #if CONFLUX_HAS_TLS
 	if (tls_stream) {
 		TlsStreamRef tr{*tls_stream, between_bytes, write_timeout};
-		co_return co_await receive_http1_response_head(tr, max_hdr, first_byte_deadline);
+		co_return co_await receive_http1_response_head(tr, max_hdr, first_byte_deadline, std::move(initial));
 	}
 #endif
 	PlainStreamRef pr{stream, cancel, between_bytes, write_timeout};
-	co_return co_await receive_http1_response_head(pr, max_hdr, first_byte_deadline);
+	co_return co_await receive_http1_response_head(pr, max_hdr, first_byte_deadline, std::move(initial));
 }
 
 wroot::Task<std::optional<HttpError>> receive_async_client_body(
@@ -864,6 +878,42 @@ wroot::Task<ClientResult> do_async_request(
 		co_return std::unexpected(std::move(received_head).error());
 	}
 	std::string raw = std::move(*received_head);
+	std::size_t informational_count = 0;
+	for (;;) {
+		auto const header_end = raw.find("\r\n\r\n");
+		if (header_end == std::string::npos || header_end > max_hdr) {
+			break;
+		}
+		auto parsed_head =
+			client_wire::parse_http1_response_head(std::string_view{raw}.substr(0, header_end), max_body_sz);
+		if (!parsed_head) {
+			co_return std::unexpected(std::move(parsed_head).error());
+		}
+		if (parsed_head->status < 100 || parsed_head->status >= 200 || parsed_head->status == 101) {
+			break;
+		}
+		if (++informational_count > 16) {
+			co_return std::unexpected(
+				HttpError{.kind = HttpErrorKind::protocol, .message = "too many informational responses"});
+		}
+		tel.bytes_received += header_end + 4;
+		raw.erase(0, header_end + 4);
+		auto next_head = co_await receive_async_client_head(
+			stream,
+#if CONFLUX_HAS_TLS
+			tls_stream,
+#endif
+			cancel,
+			timeouts.between_bytes,
+			timeouts.write,
+			max_hdr,
+			first_byte_dl,
+			std::move(raw));
+		if (!next_head) {
+			co_return std::unexpected(std::move(next_head).error());
+		}
+		raw = std::move(*next_head);
+	}
 	tel.bytes_received += raw.size();
 	auto parsed_response = parse_http1_response_start(std::move(raw), req.method(), max_hdr, max_body_sz, max_buf);
 	if (!parsed_response) {

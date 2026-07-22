@@ -294,6 +294,7 @@ The first-contact server namespace exposes the canonical request and response vo
 struct Request {
     std::string method;
     std::string path;
+    std::string query_string;
     std::string version;
     std::string remote_addr;
     bool        is_tls;
@@ -309,6 +310,7 @@ struct Request {
 struct RequestView {
     std::string_view method;
     std::string_view path;
+    std::string_view query_string;
     std::string_view version;
     std::string_view remote_addr;
     bool             is_tls;
@@ -340,6 +342,11 @@ struct UploadedFile {
 `data` and `filename` borrow from the request body. They are valid only for the handler's lifetime. Call `to_owned()` if you need them beyond the handler return.
 
 ### Query string and path parameters
+
+`path` excludes the query. `query_string` preserves the raw query bytes without
+the leading `?`, including ordering, duplicate keys, percent encoding, empty
+values, and plus signs; `query` is the parsed convenience view. Reverse proxy
+routes forward `query_string` unchanged.
 
 Fixed-string app routes can parse path captures directly into handler
 arguments by capture order:
@@ -836,6 +843,11 @@ public:
 `on_close` callbacks run once when the SSE channel closes. Middleware can attach
 them to an SSE response returned through the facade path:
 
+Event names reject CR and LF. Event data is encoded one `data:` field per
+logical line for both direct channels and broadcasters. If one encoded frame is
+larger than `max_queue_bytes`, `DropNewest` and `DropOldest` both drop that new
+frame; neither policy permits the queue to exceed its configured hard cap.
+
 ```cpp
 app.use([](http::RequestView const& req, auto const& next) {
     auto response = next(req);
@@ -944,6 +956,9 @@ app.serve_static("/assets", "./public", conflux::http::StaticOptions{
 ```
 
 Precompressed serving: if `Accept-Encoding: gzip` is present and `file.gz` exists next to `file`, the `.gz` sidecar is served directly with `Content-Encoding: gzip`. Same for `.br`. No runtime compression.
+
+Every byte-range request against an empty representation returns `416 Range
+Not Satisfiable` with `Content-Range: bytes */0` and an empty body.
 
 `allow_put` / `allow_delete` enable write operations on the served directory. Off by default.
 

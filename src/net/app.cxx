@@ -423,6 +423,12 @@ public:
 		RouteRef &rate_limit(
 			std::string_view value,
 			AppRateLimitOptions options) {
+			if (options.window <= std::chrono::seconds::zero()) {
+				throw std::invalid_argument{"rate limit window must be positive"};
+			}
+			if (options.requests > std::numeric_limits<unsigned>::max() - options.burst) {
+				throw std::invalid_argument{"rate limit capacity overflows"};
+			}
 			auto &policy = *metadata().rate_limit;
 			policy.name = std::string{value};
 			policy.options = options;

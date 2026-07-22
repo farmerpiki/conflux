@@ -1743,6 +1743,7 @@ struct HttpRequestFieldAccessors {
 struct OwnedRequest : HttpRequestFieldAccessors {
 	std::string method;
 	std::string path; // path only, no query std::string
+	std::string query_string;
 	std::string version;
 	std::string remote_addr; // peer IP address (best-effort with multishot accept)
 	bool is_tls = false; // true when request arrived over a TLS connection
@@ -1758,6 +1759,7 @@ struct OwnedRequest : HttpRequestFieldAccessors {
 struct RequestView : HttpRequestFieldAccessors {
 	std::string_view method;
 	std::string_view path;
+	std::string_view query_string;
 	std::string_view version;
 	std::string_view remote_addr;
 	bool is_tls = false;
@@ -1771,6 +1773,7 @@ struct RequestView : HttpRequestFieldAccessors {
 	RequestView(
 		std::string_view method_,
 		std::string_view path_,
+		std::string_view query_string_,
 		std::string_view version_,
 		std::string_view remote_addr_,
 		bool is_tls_,
@@ -1783,6 +1786,7 @@ struct RequestView : HttpRequestFieldAccessors {
 		std::string_view body_)
 		: method(method_)
 		, path(path_)
+		, query_string(query_string_)
 		, version(version_)
 		, remote_addr(remote_addr_)
 		, is_tls(is_tls_)
@@ -1797,6 +1801,7 @@ struct RequestView : HttpRequestFieldAccessors {
 		OwnedRequest const &req)
 		: method(req.method)
 		, path(req.path)
+		, query_string(req.query_string)
 		, version(req.version)
 		, remote_addr(req.remote_addr)
 		, is_tls(req.is_tls)
@@ -1811,6 +1816,7 @@ struct RequestView : HttpRequestFieldAccessors {
 		OwnedRequest owned;
 		owned.method = std::string{method};
 		owned.path = std::string{path};
+		owned.query_string = std::string{query_string};
 		owned.version = std::string{version};
 		owned.remote_addr = std::string{remote_addr};
 		owned.is_tls = is_tls;

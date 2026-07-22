@@ -13,7 +13,6 @@ CORE_PUBLIC_HEADERS = {
     'conflux/types.hxx',
     'conflux/types/api.hxx',
     'conflux/utils.hxx',
-    'conflux/small_function.hxx',
     'conflux/config.hxx',
     'conflux/json.hxx',
     'conflux/json/api.hxx',

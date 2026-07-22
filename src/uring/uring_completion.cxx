@@ -6,7 +6,7 @@ export module conflux.uring.completion;
 
 import std;
 import conflux.types;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 export import conflux.uring.sqe;
 
 export namespace conflux::uring {

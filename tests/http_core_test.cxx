@@ -237,6 +237,7 @@ TEST_CASE(
 	conflux::http::RequestView req{
 		"GET",
 		"/items/42",
+		{},
 		"HTTP/1.1",
 		"127.0.0.1",
 		false,

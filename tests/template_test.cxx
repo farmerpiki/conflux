@@ -407,6 +407,24 @@ TEST_CASE(
 	dir.rm("main.html");
 }
 TEST_CASE(
+	"template: html expressions escape by default",
+	"[template]") {
+	TmplDir dir;
+	dir.write("main.html", "{{ value }}|{{ value | escape }}|{{ value | raw }}");
+	dir.write("main.txt", "{{ value }}");
+
+	auto env = dir.make();
+	env.load_all();
+	auto const context = R"({"value":"<script>&\"'"})";
+	CHECK(
+		env.render("main.html", context)
+		== "&lt;script&gt;&amp;&quot;&#39;|&lt;script&gt;&amp;&quot;&#39;|<script>&\"'");
+	CHECK(env.render("main.txt", context) == "<script>&\"'");
+
+	dir.rm("main.html");
+	dir.rm("main.txt");
+}
+TEST_CASE(
 	"template: missing include fails checked load before publication",
 	"[template]") {
 	TmplDir dir;

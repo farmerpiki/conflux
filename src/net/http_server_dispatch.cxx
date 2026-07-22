@@ -530,6 +530,7 @@ void install_response_state(
 	conflux::http::RequestView const upload_req{
 		method,
 		path,
+		target.query,
 		version,
 		conn.remote_addr,
 		conn.is_tls,
@@ -835,6 +836,7 @@ void dispatch_request(
 	conflux::http::RequestView const req{
 		method,
 		path,
+		target.query,
 		version,
 		conn.remote_addr,
 		conn.is_tls,
@@ -850,6 +852,7 @@ void dispatch_request(
 	conflux::http::RequestView const upload_req{
 		method,
 		path,
+		target.query,
 		version,
 		conn.remote_addr,
 		conn.is_tls,

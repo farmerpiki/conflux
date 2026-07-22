@@ -26,6 +26,14 @@ export module conflux.crypto;
 import std;
 import conflux.types;
 import std.compat;
+
+export namespace conflux::crypto {
+
+enum class Base64DecodeError : std::uint8_t {
+	invalid_input,
+};
+
+} // namespace conflux::crypto
 namespace {
 
 constexpr std::string_view kB64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -70,27 +78,27 @@ std::string b64_encode_impl(
 	}
 	return out;
 }
-std::string b64_decode_impl(
+std::expected<std::string, conflux::crypto::Base64DecodeError> b64_decode_impl(
 	std::string_view encoded,
 	std::span<std::int8_t const, 256> table) {
 	if (encoded.size() % 4U == 1U) {
-		return {};
+		return std::unexpected(conflux::crypto::Base64DecodeError::invalid_input);
 	}
 	auto const pad_pos = encoded.find('=');
 	std::size_t const payload_size = pad_pos == std::string_view::npos ? encoded.size() : pad_pos;
 	if (pad_pos != std::string_view::npos) {
 		std::size_t const padding = encoded.size() - pad_pos;
 		if (padding > 2U || encoded.size() % 4U != 0U) {
-			return {};
+			return std::unexpected(conflux::crypto::Base64DecodeError::invalid_input);
 		}
 		for (std::size_t i = pad_pos; i < encoded.size(); ++i) {
 			if (encoded[i] != '=') {
-				return {};
+				return std::unexpected(conflux::crypto::Base64DecodeError::invalid_input);
 			}
 		}
 	}
 	if (payload_size % 4U == 1U) {
-		return {};
+		return std::unexpected(conflux::crypto::Base64DecodeError::invalid_input);
 	}
 	std::string out;
 	out.reserve(((payload_size * 3) / 4) + 1);
@@ -100,7 +108,7 @@ std::string b64_decode_impl(
 		auto c = static_cast<unsigned char>(raw);
 		std::int8_t const d = table[c];
 		if (d < 0) {
-			return {};
+			return std::unexpected(conflux::crypto::Base64DecodeError::invalid_input);
 		}
 		val = (val << 6U) | static_cast<std::uint32_t>(d);
 		bits += 6;
@@ -110,7 +118,7 @@ std::string b64_decode_impl(
 		}
 	}
 	if (bits > 0 && (val & ((std::uint32_t{1} << static_cast<unsigned>(bits)) - 1U)) != 0U) {
-		return {};
+		return std::unexpected(conflux::crypto::Base64DecodeError::invalid_input);
 	}
 	return out;
 }
@@ -129,17 +137,25 @@ std::string base64_encode(
 	std::span<unsigned char const> in) {
 	return b64_encode_impl(in, kB64Alphabet, true);
 }
-std::string base64_decode(
+std::expected<std::string, Base64DecodeError> try_base64_decode(
 	std::string_view encoded) {
 	return b64_decode_impl(encoded, kB64Table);
+}
+std::string base64_decode(
+	std::string_view encoded) {
+	return try_base64_decode(encoded).value_or(std::string{});
 }
 std::string base64url_encode(
 	std::span<unsigned char const> in) {
 	return b64_encode_impl(in, kB64UrlAlphabet, false);
 }
-std::string base64url_decode(
+std::expected<std::string, Base64DecodeError> try_base64url_decode(
 	std::string_view encoded) {
 	return b64_decode_impl(encoded, kB64UrlTable);
+}
+std::string base64url_decode(
+	std::string_view encoded) {
+	return try_base64url_decode(encoded).value_or(std::string{});
 }
 
 } // namespace conflux::crypto

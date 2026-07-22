@@ -42,9 +42,11 @@ export class FileWatcher {
 		std::function<void(std::exception_ptr)> on_error{};
 		std::atomic_flag started{};
 		std::atomic_flag stopped{};
+		std::mutex fd_mtx{};
 		std::mutex callback_mtx{};
 		std::mutex watches_mtx{};
 		~Impl() {
+			std::scoped_lock const lk{fd_mtx};
 			if (fd >= 0) {
 				::close(fd);
 				fd = -1;
@@ -106,7 +108,14 @@ export class FileWatcher {
 		void drain_ready() {
 			std::array<char, 16 * 1024> buf{};
 			for (;;) {
-				ssize_t const n = ::read(fd, buf.data(), buf.size());
+				ssize_t n = 0;
+				{
+					std::scoped_lock const lk{fd_mtx};
+					if (fd < 0) {
+						break;
+					}
+					n = ::read(fd, buf.data(), buf.size());
+				}
 				if (n < 0) {
 					if (errno == EAGAIN) {
 						break;
@@ -125,6 +134,10 @@ export class FileWatcher {
 					std::size_t const step = sizeof(inotify_event) + ev->len;
 					if (off + step > static_cast<std::size_t>(n)) {
 						break;
+					}
+					if ((ev->mask & IN_IGNORED) != 0U) {
+						std::scoped_lock const lk{watches_mtx};
+						watches.erase(ev->wd);
 					}
 					if (auto kind = kind_from_mask(ev->mask)) {
 						std::string path = root_for(ev->wd);
@@ -175,14 +188,16 @@ public:
 	void watch_directory(
 		std::string path,
 		WatchOptions options = {}) {
+		std::scoped_lock const fd_lk{impl_->fd_mtx};
+		if (impl_->fd < 0) {
+			throw std::logic_error{"FileWatcher is stopped"};
+		}
 		int const wd = ::inotify_add_watch(impl_->fd, path.c_str(), options.mask);
 		if (wd < 0) {
 			throw std::system_error{errno, std::system_category(), "inotify_add_watch"};
 		}
-		{
-			std::scoped_lock const lk{impl_->watches_mtx};
-			impl_->watches.emplace(wd, std::move(path));
-		}
+		std::scoped_lock const watches_lk{impl_->watches_mtx};
+		impl_->watches.insert_or_assign(wd, std::move(path));
 	}
 	void start() {
 		if (impl_->started.test_and_set()) {
@@ -194,6 +209,11 @@ public:
 			throw std::logic_error{"FileWatcher::start requires an active conflux.file_io ring context"};
 		}
 		auto weak = std::weak_ptr<Impl>{impl_};
+		std::scoped_lock const fd_lk{impl_->fd_mtx};
+		if (impl_->fd < 0) {
+			impl_->started.clear();
+			throw std::logic_error{"FileWatcher is stopped"};
+		}
 		bool const ok = reader->poll_add_multi(impl_->fd, POLLIN, [weak](IoResult r) mutable {
 			auto self = weak.lock();
 			if (!self || self->stopped.test(std::memory_order_acquire)) {
@@ -221,6 +241,7 @@ public:
 		if (!impl_ || impl_->stopped.test_and_set()) {
 			return;
 		}
+		std::scoped_lock const lk{impl_->fd_mtx};
 		if (impl_->fd >= 0) {
 			::close(impl_->fd);
 			impl_->fd = -1;

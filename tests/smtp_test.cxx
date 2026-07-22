@@ -131,7 +131,7 @@ TEST_CASE(
 	REQUIRE(cli.auth_plain("alice", "s3cret"));
 	REQUIRE(cli.mail_from("alice@example.com"));
 	REQUIRE(cli.rcpt_to("bob@example.com"));
-	REQUIRE(cli.data("Subject: hi\r\n\r\n.leading dot\r\nnormal line\r\n"));
+	REQUIRE(cli.data("Subject: hi\r\n\r\n.leading dot\r\n.\r\nnormal line\r\n"));
 	REQUIRE(cli.quit());
 
 	srv.join();
@@ -149,7 +149,20 @@ TEST_CASE(
 
 	// Dot-stuffing: leading "." on a line must be doubled on the wire.
 	REQUIRE(received_body.find("..leading dot\r\n") != std::string::npos);
+	REQUIRE(received_body.find("\r\n..\r\n") != std::string::npos);
 	REQUIRE(received_body.ends_with(".\r\n"));
+}
+
+TEST_CASE(
+	"SMTP command arguments reject command injection before writing",
+	"[smtp][security]") {
+	conflux::smtp::SmtpClient client;
+	CHECK_FALSE(client.ehlo("safe\r\nMAIL FROM:<attacker>").has_value());
+	CHECK_FALSE(client.helo("safe\nNOOP").has_value());
+	CHECK_FALSE(client.mail_from("victim>\r\nRCPT TO:<attacker"));
+	auto const nul_address = std::string_view{"victim@example.com\0ignored", 26};
+	CHECK_FALSE(client.rcpt_to(nul_address));
+	CHECK_FALSE(client.mail_from("name with spaces@example.com"));
 }
 TEST_CASE(
 	"SMTP AUTH LOGIN base64 challenge/response",

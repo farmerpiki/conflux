@@ -75,6 +75,19 @@ TEST_CASE(
 	CHECK(conflux::crypto::base64_decode("TWE=A").empty());
 	CHECK(conflux::crypto::base64_decode("TR==").empty());
 }
+TEST_CASE(
+	"crypto: result-bearing base64 decode distinguishes empty from invalid",
+	"[crypto]") {
+	auto empty = conflux::crypto::try_base64_decode("");
+	REQUIRE(empty);
+	CHECK(empty->empty());
+	CHECK_FALSE(conflux::crypto::try_base64_decode("A"));
+	CHECK_FALSE(conflux::crypto::try_base64_decode("T=WE"));
+	CHECK(
+		conflux::crypto::try_base64_decode("TWFu")
+		== std::expected<std::string, conflux::crypto::Base64DecodeError>{"Man"});
+	CHECK_FALSE(conflux::crypto::try_base64url_decode("Zh"));
+}
 // ---------------------------------------------------------------------------
 // base64url
 // ---------------------------------------------------------------------------

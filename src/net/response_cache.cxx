@@ -40,7 +40,8 @@ public:
 		std::size_t max_bytes)
 		: max_(max_entries)
 		, max_bytes_(max_bytes)
-		, entries_(std::max<std::size_t>(max_entries, 1)) {}
+		, entries_(std::max<std::size_t>(max_entries, 1))
+		, path_vary_(std::max<std::size_t>(max_entries, 1)) {}
 	// Returns pointer to cached entry (nullptr if absent or expired).
 	RespCacheEntry const *get(
 		std::string_view key) {
@@ -55,15 +56,15 @@ public:
 		(void)entries_.erase(key);
 		return nullptr;
 	}
-	void put(
+	[[nodiscard]] bool put(
 		std::string_view key,
 		RespCacheEntry entry) {
 		if (max_ == 0) {
-			return;
+			return false;
 		}
 		std::size_t const entry_bytes = entry.resp.text_body().size();
 		if (max_bytes_ > 0 && entry_bytes > max_bytes_) {
-			return;
+			return false;
 		}
 		if (auto *existing = entries_.find(key); existing != nullptr) {
 			total_bytes_ -= existing->resp.text_body().size();
@@ -72,21 +73,21 @@ public:
 		while ((max_bytes_ > 0 && total_bytes_ + entry_bytes > max_bytes_) || entries_.size() >= max_) {
 			if (!entries_.evict_lru(
 					[this](std::string_view, RespCacheEntry &old) { total_bytes_ -= old.resp.text_body().size(); })) {
-				return;
+				return false;
 			}
 		}
 		total_bytes_ += entry_bytes;
 		(void)entries_.insert_or_assign(key, std::move(entry));
+		return true;
 	}
 	[[nodiscard]] std::vector<std::string> const *vary_for(
-		std::string_view path) const {
-		auto it = path_vary_.find(path);
-		return it == path_vary_.end() ? nullptr : &it->second;
+		std::string_view path) {
+		return path_vary_.find(path);
 	}
 	void set_vary(
 		std::string_view path,
 		std::vector<std::string> headers) {
-		path_vary_[std::string{path}] = std::move(headers);
+		auto _ = path_vary_.insert_or_assign(path, std::move(headers));
 	}
 
 private:
@@ -94,7 +95,7 @@ private:
 	std::size_t max_bytes_;
 	std::size_t total_bytes_{0};
 	conflux::support::StringLruMap<RespCacheEntry> entries_;
-	conflux::support::TransparentStringMap<std::vector<std::string>> path_vary_;
+	conflux::support::StringLruMap<std::vector<std::string>> path_vary_;
 };
 namespace response_cache_detail {
 
@@ -206,6 +207,17 @@ Router::Middleware response_cache_middleware(
 		if (req.method != "GET" && !is_head) {
 			return next(req);
 		}
+		auto const request_cache_control = req.headers["cache-control"];
+		bool const request_max_age_zero =
+			response_cache_detail::cache_control_directive_contains(request_cache_control, "max-age")
+			&& response_cache_detail::parse_max_age(request_cache_control).count() == 0;
+		bool const bypass = !req.headers["authorization"].empty()
+						 || !req.headers["cookie"].empty()
+						 || response_cache_detail::cache_control_directive_contains(request_cache_control, "no-cache")
+						 || request_max_age_zero;
+		if (bypass) {
+			return next(req);
+		}
 
 		std::string_view const path{req.path};
 
@@ -265,11 +277,10 @@ Router::Middleware response_cache_middleware(
 
 		{
 			std::scoped_lock const lk{*mtx};
-			if (!vary_list.empty()) {
+			auto store_key = response_cache_detail::build_cache_key(path, req.query, vary_list, req.headers);
+			if (cache->put(store_key, {.resp = resp, .expires = std::chrono::steady_clock::now() + ttl})) {
 				cache->set_vary(path, vary_list);
 			}
-			auto store_key = response_cache_detail::build_cache_key(path, req.query, vary_list, req.headers);
-			cache->put(store_key, {.resp = resp, .expires = std::chrono::steady_clock::now() + ttl});
 		}
 		return resp;
 	};

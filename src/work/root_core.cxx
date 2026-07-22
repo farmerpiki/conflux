@@ -48,7 +48,7 @@ module;
 export module conflux.work.root:core;
 
 import conflux.types;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 
 #ifndef CONFLUX_WORK_ALLOC_STATS
 	#define CONFLUX_WORK_ALLOC_STATS 0

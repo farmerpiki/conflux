@@ -170,6 +170,7 @@ struct Template {
 };
 struct EnvironmentOptions {
 	std::vector<std::string> extensions{".html", ".htm", ".txt"};
+	bool autoescape_html = true;
 };
 struct TmplValue;
 enum class TemplateDiagnosticSeverity : std::uint8_t {
@@ -419,6 +420,7 @@ struct Environment::Impl {
 		std::unordered_map<std::string, Template> const &active_cache,
 		std::unordered_map<std::string, NodeList> const *blocks,
 		std::unordered_map<std::string, MacroBinding> *macros,
+		bool autoescape,
 		int depth) const;
 	std::string render_block_node(
 		BlockNode const &node,
@@ -426,6 +428,7 @@ struct Environment::Impl {
 		std::unordered_map<std::string, Template> const &active_cache,
 		std::unordered_map<std::string, NodeList> const *blocks,
 		std::unordered_map<std::string, MacroBinding> *macros,
+		bool autoescape,
 		int depth) const;
 	std::string render_include_node(
 		IncludeNode const &node,
@@ -440,6 +443,7 @@ struct Environment::Impl {
 		std::unordered_map<std::string, Template> const &active_cache,
 		std::unordered_map<std::string, NodeList> const *blocks,
 		std::unordered_map<std::string, MacroBinding> *macros,
+		bool autoescape,
 		int depth) const;
 	std::string render_if_node(
 		IfNode const &node,
@@ -447,6 +451,7 @@ struct Environment::Impl {
 		std::unordered_map<std::string, Template> const &active_cache,
 		std::unordered_map<std::string, NodeList> const *blocks,
 		std::unordered_map<std::string, MacroBinding> *macros,
+		bool autoescape,
 		int depth) const;
 	static void register_macro_node(MacroNode const &node, std::unordered_map<std::string, MacroBinding> &macros);
 	static void import_macro_node(
@@ -459,6 +464,7 @@ struct Environment::Impl {
 		std::unordered_map<std::string, Template> const &active_cache,
 		std::unordered_map<std::string, NodeList> const *blocks,
 		std::unordered_map<std::string, MacroBinding> *macros,
+		bool autoescape,
 		int depth = 0) const;
 	std::string render_template(
 		Template const &tmpl,

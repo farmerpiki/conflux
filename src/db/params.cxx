@@ -179,7 +179,7 @@ public:
 	}
 	Params &add(
 		char const *v) {
-		return add(std::string_view{v != nullptr ? v : ""});
+		return v != nullptr ? add(std::string_view{v}) : add_null();
 	}
 	Params &add(
 		std::int64_t v) {

@@ -5,6 +5,12 @@ namespace conflux::http {
 
 Router::Middleware rate_limit_middleware(
 	RateLimitOptions opts) {
+	if (opts.window <= std::chrono::seconds::zero()) {
+		throw std::invalid_argument{"rate limit window must be positive"};
+	}
+	if (opts.requests > std::numeric_limits<unsigned>::max() - opts.burst) {
+		throw std::invalid_argument{"rate limit capacity overflows"};
+	}
 	struct State {
 		conflux::http::detail::ShardedRateLimitStore<Bucket> store;
 		explicit State(

@@ -225,11 +225,8 @@ TmplValue apply_attr_filter(
 	}
 	return {};
 }
-template<class ValueToString>
-TmplValue apply_escape_filter(
-	TmplValue const &val,
-	ValueToString value_to_string_fn) {
-	auto s = value_to_string_fn(val);
+std::string html_escape(
+	std::string_view s) {
 	std::string result;
 	result.reserve(s.size());
 	for (char const c: s) {
@@ -242,7 +239,13 @@ TmplValue apply_escape_filter(
 		default  : result += c;
 		}
 	}
-	return TmplValue{std::move(result)};
+	return result;
+}
+template<class ValueToString>
+TmplValue apply_escape_filter(
+	TmplValue const &val,
+	ValueToString value_to_string_fn) {
+	return TmplValue{html_escape(value_to_string_fn(val))};
 }
 
 TmplValue Environment::Impl::apply_filter(
@@ -312,6 +315,9 @@ TmplValue Environment::Impl::apply_filter(
 	}
 	if (name == "e" || name == "escape") {
 		return apply_escape_filter(val, value_to_string_fn);
+	}
+	if (name == "raw" || name == "safe") {
+		return val;
 	}
 	return val;
 }

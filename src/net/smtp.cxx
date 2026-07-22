@@ -164,6 +164,12 @@ inline std::string dot_stuff(
 	return out;
 }
 
+[[nodiscard]] bool valid_command_argument(
+	std::string_view value) noexcept {
+	return !value.empty()
+		&& std::ranges::all_of(value, [](unsigned char c) { return c >= 0x21U && c <= 0x7eU && c != '<' && c != '>'; });
+}
+
 } // namespace smtp_detail
 
 export namespace conflux::smtp {
@@ -255,6 +261,9 @@ public:
 	// EHLO / HELO. Returns parsed multi-line reply.
 	std::optional<SmtpReply> ehlo(
 		std::string_view domain) {
+		if (!smtp_detail::valid_command_argument(domain)) {
+			return std::nullopt;
+		}
 		if (!write_line(std::format("EHLO {}\r\n", domain))) {
 			return std::nullopt;
 		}
@@ -266,6 +275,9 @@ public:
 	}
 	std::optional<SmtpReply> helo(
 		std::string_view domain) {
+		if (!smtp_detail::valid_command_argument(domain)) {
+			return std::nullopt;
+		}
 		if (!write_line(std::format("HELO {}\r\n", domain))) {
 			return std::nullopt;
 		}
@@ -336,6 +348,9 @@ public:
 	}
 	bool mail_from(
 		std::string_view addr) {
+		if (!smtp_detail::valid_command_argument(addr)) {
+			return false;
+		}
 		if (!write_line(std::format("MAIL FROM:<{}>\r\n", addr))) {
 			return false;
 		}
@@ -344,6 +359,9 @@ public:
 	}
 	bool rcpt_to(
 		std::string_view addr) {
+		if (!smtp_detail::valid_command_argument(addr)) {
+			return false;
+		}
 		if (!write_line(std::format("RCPT TO:<{}>\r\n", addr))) {
 			return false;
 		}

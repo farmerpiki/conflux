@@ -112,6 +112,11 @@ void ensure_resp_cache_server() {
 			int n = ++g_resp_cache_count;
 			return conflux::http::Response::text(std::format("{} value={}", n, req.query["value"]));
 		});
+		router.get("/identity", [](conflux::http::OwnedRequest const &req) {
+			int const n = ++g_resp_cache_count;
+			return conflux::http::Response::text(
+				std::format("{}|{}|{}", req.headers["authorization"], req.headers["cookie"], n));
+		});
 		g_resp_cache_port = start_mw_server(mw_config(), std::move(router));
 	});
 }
@@ -138,6 +143,30 @@ TEST_CASE(
 	auto resp = http_post_on(g_resp_cache_port, "/counted", "application/x-www-form-urlencoded", "");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(g_resp_cache_count.load() == before + 1);
+}
+
+TEST_CASE(
+	"response_cache: authentication, cookies, and request no-cache bypass shared entries",
+	"[security]") {
+	ensure_resp_cache_server();
+	int const before = g_resp_cache_count.load();
+	auto public_first = http_get_on(g_resp_cache_port, "/identity");
+	auto public_cached = http_get_on(g_resp_cache_port, "/identity");
+	auto alice = http_get_on(g_resp_cache_port, "/identity", "Authorization: Bearer alice\r\n");
+	auto bob = http_get_on(g_resp_cache_port, "/identity", "Authorization: Bearer bob\r\n");
+	auto cookie = http_get_on(g_resp_cache_port, "/identity", "Cookie: session=carol\r\n");
+	auto revalidated = http_get_on(g_resp_cache_port, "/identity", "Cache-Control: no-cache\r\n");
+	auto max_age_zero = http_get_on(g_resp_cache_port, "/identity", "Cache-Control: max-age=0\r\n");
+	auto public_still_cached = http_get_on(g_resp_cache_port, "/identity");
+
+	CHECK(extract_body(public_first) == extract_body(public_cached));
+	CHECK(extract_body(public_first) == extract_body(public_still_cached));
+	CHECK(extract_body(alice).starts_with("Bearer alice||"));
+	CHECK(extract_body(bob).starts_with("Bearer bob||"));
+	CHECK(extract_body(cookie).starts_with("|session=carol|"));
+	CHECK(extract_body(revalidated) != extract_body(public_first));
+	CHECK(extract_body(max_age_zero) != extract_body(public_first));
+	CHECK(g_resp_cache_count.load() == before + 6);
 }
 
 TEST_CASE(

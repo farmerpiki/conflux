@@ -240,6 +240,9 @@ TEST_CASE(
 		upstream.get("/api_v2/users", [](conflux::http::OwnedRequest const &) {
 			return conflux::http::Response::text("/api_v2/users");
 		});
+		upstream.get("/query", [](conflux::http::OwnedRequest const &req) {
+			return conflux::http::Response::text(req.query_string);
+		});
 		s_upstream = std::make_shared<ScopedTestServer>(cfg, std::move(upstream));
 		conflux::http::Router front;
 		auto popts = conflux::http::ProxyOptions{
@@ -268,6 +271,13 @@ TEST_CASE(
 				-> conflux::work::root::Task<conflux::http::Response> {
 				co_return co_await conflux::http::async_proxy(req, popts, ctx.ring);
 			});
+		front.add_context(
+			"GET",
+			"/api/query",
+			[popts](conflux::http::RequestView const &req, chttp::RequestContext const &ctx)
+				-> conflux::work::root::Task<conflux::http::Response> {
+				co_return co_await conflux::http::async_proxy(req, popts, ctx.ring);
+			});
 		s_front = std::make_shared<ScopedTestServer>(cfg, std::move(front));
 	});
 	auto resp = http_get_on(s_front->port(), "/api");
@@ -279,10 +289,13 @@ TEST_CASE(
 	resp = http_get_on(s_front->port(), "/api_v2/users");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(extract_body(resp) == "/api_v2/users");
+	resp = http_get_on(s_front->port(), "/api/query?a=1&a=%2F&empty=&plus=+");
+	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
+	REQUIRE(extract_body(resp) == "a=1&a=%2F&empty=&plus=+");
 }
 
 TEST_CASE(
-	"proxy: appends to existing X-Forwarded-For header") {
+	"proxy: overwrites untrusted X-Forwarded-For input") {
 	static std::shared_ptr<ScopedTestServer> s_upstream;
 	static std::shared_ptr<ScopedTestServer> s_front;
 	static std::once_flag flag;
@@ -310,7 +323,5 @@ TEST_CASE(
 	auto resp = http_get_on(s_front->port(), "/xff", "X-Forwarded-For: 1.2.3.4\r\n");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	auto body = extract_body(resp);
-	REQUIRE(body.find("1.2.3.4") != std::string::npos);
-	REQUIRE(body.find("127.0.0.1") != std::string::npos);
-	REQUIRE(body.find("1.2.3.4, 127.0.0.1") != std::string::npos);
+	REQUIRE(body == "127.0.0.1");
 }

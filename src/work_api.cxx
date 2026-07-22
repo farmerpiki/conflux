@@ -15,7 +15,7 @@ export module conflux.work:api;
 
 import std;
 import conflux.types;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 export import conflux.work.root;
 import conflux.work.race;
 

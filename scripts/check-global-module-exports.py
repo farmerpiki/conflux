@@ -8,23 +8,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 EXTRA_MODULE_INPUTS = (ROOT / "cmake" / "conflux_features.cxx.in",)
-EXPORTED_DETAIL_MAXIMUMS = {
-    "src/net/app_extractor_helpers.cxx": 1,
-    "src/net/app_json_helpers.cxx": 1,
-    "src/net/app_metadata_helpers.cxx": 1,
-    "src/net/app_openapi.cxx": 2,
-    "src/net/app_policies.cxx": 1,
-    "src/net/app_route_helpers.cxx": 1,
-    "src/net/app_traits.cxx": 1,
-    "src/net/cancel.cxx": 1,
-    "src/net/direct_slot_pool.cxx": 1,
-    "src/net/http2.cxx": 1,
-    "src/net/http3.cxx": 2,
-    "src/net/http_json_string.cxx": 1,
-    "src/net/http_server_config.cxx": 1,
-    "src/net/path.cxx": 1,
-    "src/net/static_core.cxx": 1,
-    "src/small_function.cxx": 1,
+EXPORTED_DETAIL_EXCEPTIONS = {
+    "src/net/app_extractor_helpers.cxx": ["conflux::http::detail"],
+    "src/net/app_json_helpers.cxx": ["conflux::http::detail"],
+    "src/net/app_metadata_helpers.cxx": ["conflux::http::detail"],
+    "src/net/app_openapi.cxx": ["conflux::http::detail", "conflux::http::detail"],
+    "src/net/app_policies.cxx": ["conflux::http::detail"],
+    "src/net/app_route_helpers.cxx": ["conflux::http::detail"],
+    "src/net/app_traits.cxx": ["conflux::http::detail"],
+    "src/net/cancel.cxx": ["conflux::net::detail"],
+    "src/net/direct_slot_pool.cxx": ["conflux::net::detail"],
+    "src/net/http2.cxx": ["conflux::http::detail"],
+    "src/net/http3.cxx": ["conflux::http::detail", "conflux::http::detail"],
+    "src/net/http_json_string.cxx": ["conflux::http::detail"],
+    "src/net/http_server_config.cxx": ["conflux::http::detail"],
+    "src/net/path.cxx": ["conflux::http::detail"],
+    "src/net/static_core.cxx": ["conflux::http::detail"],
+    "src/small_function.cxx": ["conflux::detail"],
 }
 
 EXPORT_RE = re.compile(r"^\s*export\b")
@@ -127,15 +127,20 @@ def check_file(path: Path) -> list[str]:
     return failures
 
 
-def exported_detail_count(path: Path) -> int:
-    count = 0
+def exported_detail_names(path: Path) -> list[str]:
+    names: list[str] = []
     in_block_comment = False
     for raw in path.read_text(encoding="utf-8").splitlines():
         line, in_block_comment = scrub(raw, in_block_comment)
         stripped = line.strip()
         if stripped.startswith("export namespace ") and re.search(r"\bdetail\b", stripped):
-            count += 1
-    return count
+            match = re.match(r"export namespace\s+([A-Za-z_][\w:]*)", stripped)
+            if match is not None:
+                name = match.group(1)
+                if not name.endswith("::detail") and re.search(r"\bnamespace\s+detail\b", stripped):
+                    name += "::detail"
+                names.append(name)
+    return names
 
 
 def main() -> int:
@@ -144,11 +149,11 @@ def main() -> int:
     for path in source_paths:
         failures.extend(check_file(path))
         relative = str(path.relative_to(ROOT))
-        count = exported_detail_count(path)
-        maximum = EXPORTED_DETAIL_MAXIMUMS.get(relative, 0)
-        if count > maximum:
+        names = exported_detail_names(path)
+        expected = EXPORTED_DETAIL_EXCEPTIONS.get(relative, [])
+        if names != expected:
             failures.append(
-                f"{relative}: exported detail namespace count grew from the allowed {maximum} to {count}"
+                f"{relative}: exported detail namespaces {names!r} do not match explicit exceptions {expected!r}"
             )
     for path in EXTRA_MODULE_INPUTS:
         if path.exists():

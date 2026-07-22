@@ -4,7 +4,7 @@ export module conflux.net.io_buffer;
 
 import std;
 import conflux.types;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 import conflux.work.root;
 
 export namespace conflux::net {

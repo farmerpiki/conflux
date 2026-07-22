@@ -45,6 +45,12 @@ exits are the negative signal number.
 Other `SpawnOptions`, including the working directory, environment, standard
 input, descriptor mappings, and the pre-exec hook, still apply.
 
+`SpawnOptions::fd_map` is applied before the default inherited-descriptor
+cleanup. Every mapped destination remains open when `close_other_fds` is true,
+including mappings above standard input/output/error. Mapping cycles are
+supported. Sources and destinations must be non-negative, and destinations
+must be unique; invalid mappings fail the spawn operation before `exec`.
+
 ## Manual lifecycle
 
 Use `spawn` when the caller needs to own standard streams, signals, waiting, or

@@ -119,6 +119,16 @@ overload; use `cancel_inflight(...)` when an active stream must be cancelled.
 
 ## Parameters (`Params`)
 
+`Params::add(char const*)` binds a null pointer as SQL `NULL`. A non-null empty
+C string remains the distinct empty SQL string. `add_null()` is the explicit
+spelling when nullability is already known by the caller.
+
+## Pool configuration
+
+`Pool::create` rejects `max_connections == 0` and
+`min_connections > max_connections` with `std::invalid_argument`. A lazy pool
+uses `min_connections == 0` with a positive maximum.
+
 ```cpp
 namespace conflux::pg::oids {
 inline constexpr Oid bool_ = 16;

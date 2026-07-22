@@ -41,11 +41,13 @@ public:
 	void on_cqe(
 		io_uring_cqe const *cqe) noexcept {
 		check_thread_();
+		read_submitted_ = false;
 		if (cqe->res < 0) {
 			if (cqe->res == -ECANCELED) {
 				return;
 			}
 			root::emit_carrier_diagnostic("TimerService: timerfd read CQE error");
+			submit_read_();
 			return;
 		}
 		fire_expired_();
@@ -75,6 +77,8 @@ private:
 	std::thread::id owner_{};
 	int tfd_ = -1;
 	std::uint64_t read_buf_{};
+	bool read_submitted_ = false;
+	bool read_prepared_ = false;
 	std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap_;
 	std::uint64_t tombstone_count_ = 0;
 	std::uint64_t cancel_count_ = 0;
@@ -89,6 +93,7 @@ private:
 		if (was_empty || is_new_min) {
 			rearm_();
 		}
+		submit_read_();
 		maybe_compact_();
 		return gen;
 	}
@@ -171,15 +176,28 @@ private:
 		cancel_count_ = 0;
 	}
 	void submit_read_() noexcept {
-		io_uring_sqe *sqe = io_uring_get_sqe(ring_);
-		if (sqe == nullptr) {
-			root::emit_carrier_diagnostic("TimerService: io_uring_get_sqe failed — timerfd read not resubmitted");
+		if (read_submitted_) {
 			return;
 		}
-		conflux::uring::Sqe{sqe}
-			.prep_read(conflux::uring::SqeFd{tfd_}, &read_buf_, sizeof(read_buf_), 0)
-			.user_data(conflux::uring::UserData{cqe_tag_});
-		io_uring_submit(ring_);
+		if (!read_prepared_) {
+			io_uring_sqe *sqe = io_uring_get_sqe(ring_);
+			if (sqe == nullptr) {
+				io_uring_submit(ring_);
+				sqe = io_uring_get_sqe(ring_);
+				if (sqe == nullptr) {
+					root::emit_carrier_diagnostic("TimerService: io_uring_get_sqe failed — timerfd read pending retry");
+					return;
+				}
+			}
+			conflux::uring::Sqe{sqe}
+				.prep_read(conflux::uring::SqeFd{tfd_}, &read_buf_, sizeof(read_buf_), 0)
+				.user_data(conflux::uring::UserData{cqe_tag_});
+			read_prepared_ = true;
+		}
+		if (io_uring_submit(ring_) >= 0) {
+			read_submitted_ = true;
+			read_prepared_ = false;
+		}
 	}
 	void check_thread_() noexcept {
 #ifdef CONFLUX_WORK_CHECKED_BUILD

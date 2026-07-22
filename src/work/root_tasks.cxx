@@ -7,7 +7,7 @@ export module conflux.work.root:tasks;
 
 import std;
 import conflux.types;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 import :core;
 
 namespace conflux::work::root::detail {
@@ -46,11 +46,12 @@ struct TaskAwaiter {
 	bool ready_callback_already_installed_{false};
 	bool ready_callback_installed_{false};
 	TaskAwaiter() = default;
+	// HACK: GCC 15 emits an undefined `.Lsrc_locN` when a current() default is
+	// expanded in a templated await operator.
 	explicit TaskAwaiter(
-		std::shared_ptr<ControlBlockInterface<T>> state,
-		std::source_location loc = std::source_location::current()) noexcept
+		std::shared_ptr<ControlBlockInterface<T>> state) noexcept
 		: state_{std::move(state)}
-		, loc_{loc} {}
+		, loc_{state_ ? state_->spawn_location() : std::source_location{}} {}
 	TaskAwaiter(
 		TaskAwaiter &&other) noexcept
 		: state_{std::move(other.state_)}
@@ -124,10 +125,9 @@ struct OutcomeAwaiter {
 	bool ready_callback_installed_{false};
 	OutcomeAwaiter() = default;
 	explicit OutcomeAwaiter(
-		std::shared_ptr<ControlBlockInterface<T>> state,
-		std::source_location loc = std::source_location::current()) noexcept
+		std::shared_ptr<ControlBlockInterface<T>> state) noexcept
 		: state_{std::move(state)}
-		, loc_{loc} {}
+		, loc_{state_ ? state_->spawn_location() : std::source_location{}} {}
 	OutcomeAwaiter(
 		OutcomeAwaiter &&other) noexcept
 		: state_{std::move(other.state_)}

@@ -29,6 +29,12 @@ one small service.
   covered by the runtime timeout policy for this deployment.
 - [ ] Static file mounts reject path traversal and symlink policy is intentional.
 - [ ] Trusted proxy headers are enabled only for known proxy source addresses.
+- [ ] `X-Forwarded-For` trust lists cover every trusted hop. The middleware
+  scans right-to-left and selects the nearest untrusted address; an existing
+  invalid/all-trusted chain does not fall back to `X-Real-IP`.
+- [ ] Shared response caches bypass lookup and storage for requests carrying
+  `Authorization`, `Cookie`, `Cache-Control: no-cache`, or `max-age=0` unless
+  the deployment has a separate private-cache policy.
 - [ ] Structured logs redact `Authorization`, `Proxy-Authorization`, `Cookie`,
   `Set-Cookie`, `X-Api-Key`, `X-Api-Token`, `X-Auth-Token`, and `X-CSRF-Token`.
 

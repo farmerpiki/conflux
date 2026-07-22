@@ -233,6 +233,12 @@ auto with_transaction(
 
 std::shared_ptr<Pool> Pool::create(
 	PoolConfig cfg) {
+	if (cfg.max_connections == 0) {
+		throw std::invalid_argument{"conflux.pg: max_connections must be positive"};
+	}
+	if (cfg.min_connections > cfg.max_connections) {
+		throw std::invalid_argument{"conflux.pg: min_connections exceeds max_connections"};
+	}
 	if (cfg.conn.cancel_pool == nullptr) {
 		cfg.conn.cancel_pool = std::make_shared<WorkPool>(WorkPoolOptions{.threads = 1});
 	}

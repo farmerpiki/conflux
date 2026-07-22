@@ -66,6 +66,23 @@ TEST_CASE(
 	REQUIRE(fired);
 }
 TEST_CASE(
+	"TimerService: construction recovers from a full submission queue",
+	"[carrier][timer]") {
+	Ring r{4};
+	while (auto *sqe = io_uring_get_sqe(&r.ring)) {
+		io_uring_prep_nop(sqe);
+	}
+	conflux::work::carrier::TimerService svc{&r.ring, TIMER_TAG};
+	bool fired = false;
+	conflux::work::carrier::LaneTimerScope<> const scope{
+		svc,
+		std::chrono::steady_clock::now() + std::chrono::milliseconds{20},
+		[&fired] { fired = true; }};
+
+	run_until(r, svc, [&fired] { return fired; });
+	REQUIRE(fired);
+}
+TEST_CASE(
 	"TimerService: cancel before deadline — no callback",
 	"[carrier][timer]") {
 	Ring r;

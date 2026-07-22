@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPONENT_MAP = ROOT / "docs" / "component-map.md"
 PROFILE_DOC = ROOT / "docs" / "api-surface-profiles.md"
 PROFILE_MANIFEST = ROOT / "docs" / "api-surface-manifest.json"
+COMPONENT_REGISTRY = ROOT / "cmake" / "ConfluxComponentRegistry.cmake"
 PROFILE_SOURCES = {
     "curated": ROOT / "src" / "facade" / "conflux_curated.cxx",
     "extended": ROOT / "src" / "facade" / "conflux_extended.cxx",
@@ -83,18 +84,34 @@ def manifest_exports() -> dict[str, set[str]]:
     return out
 
 
-def manifest_exclusions() -> dict[str, set[str]]:
+def manifest_transitive() -> dict[str, set[str]]:
     data = json.loads(PROFILE_MANIFEST.read_text(encoding="utf-8"))
-    exclusions = data.get("exclusions")
-    if not isinstance(exclusions, dict):
-        raise ValueError("api-surface manifest must contain object key `exclusions`")
+    transitive = data.get("transitive")
+    if not isinstance(transitive, dict):
+        raise ValueError("api-surface manifest must contain object key `transitive`")
     out: dict[str, set[str]] = {}
     for profile in PROFILE_SOURCES:
-        modules = exclusions.get(profile)
+        modules = transitive.get(profile)
         if not isinstance(modules, list) or not all(isinstance(item, str) for item in modules):
-            raise ValueError(f"api-surface manifest exclusion `{profile}` must be a list of module names")
+            raise ValueError(f"api-surface manifest transitive `{profile}` must be a list of module names")
         out[profile] = set(modules)
     return out
+
+
+def manifest_requestable() -> set[str]:
+    data = json.loads(PROFILE_MANIFEST.read_text(encoding="utf-8"))
+    requestable = data.get("requestable_components")
+    if not isinstance(requestable, list) or not all(isinstance(item, str) for item in requestable):
+        raise ValueError("api-surface manifest must contain string list `requestable_components`")
+    return set(requestable)
+
+
+def registry_requestable() -> set[str]:
+    entries = re.findall(
+        r'"[^|]+\|([^|]+)\|REQUESTABLE\|[^\"]+"',
+        COMPONENT_REGISTRY.read_text(encoding="utf-8"),
+    )
+    return set(entries)
 
 
 def module_export_graph() -> dict[str, set[str]]:
@@ -136,9 +153,16 @@ def main() -> int:
     surfaces = documented_surfaces()
     exports = profile_exports()
     manifest = manifest_exports()
-    exclusions = manifest_exclusions()
+    transitive = manifest_transitive()
+    allowed_requestable = manifest_requestable()
     graph = module_export_graph()
     documented_profiles = documented_profile_modules()
+
+    actual_requestable = registry_requestable()
+    for component in sorted(allowed_requestable - actual_requestable):
+        failures.append(f"component registry no longer exposes allowed requestable component `{component}`")
+    for component in sorted(actual_requestable - allowed_requestable):
+        failures.append(f"component registry exposes unclassified requestable component `{component}`")
 
     for profile, modules in exports.items():
         expected = manifest[profile]
@@ -168,10 +192,15 @@ def main() -> int:
                     f"from `{profile}`, but component-map classifies it as `{surface}`"
                 )
 
-        leaked = export_closure(modules, graph) & exclusions[profile]
-        for module in sorted(leaked):
+        actual_transitive = export_closure(modules, graph)
+        allowed_transitive = transitive[profile]
+        for module in sorted(allowed_transitive - actual_transitive):
             failures.append(
-                f"{PROFILE_SOURCES[profile].relative_to(ROOT)} transitively exports excluded module `{module}`"
+                f"{PROFILE_SOURCES[profile].relative_to(ROOT)} no longer transitively exports allowed module `{module}`"
+            )
+        for module in sorted(actual_transitive - allowed_transitive):
+            failures.append(
+                f"{PROFILE_SOURCES[profile].relative_to(ROOT)} transitively exports unclassified module `{module}`"
             )
 
     for profile, modules in manifest.items():

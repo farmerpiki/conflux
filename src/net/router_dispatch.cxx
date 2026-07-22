@@ -4,7 +4,7 @@ export module conflux.net.router_dispatch;
 
 import std;
 import conflux.types;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 import conflux.net.http.types;
 import conflux.net.http.server_types;
 import conflux.net.http.realtime;
@@ -165,6 +165,7 @@ export conflux::http::Response router_defer_http_task(
 	return conflux::http::RequestView{
 		effective_method,
 		req.path,
+		req.query_string,
 		req.version,
 		req.remote_addr,
 		req.is_tls,

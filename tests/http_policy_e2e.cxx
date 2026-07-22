@@ -221,12 +221,29 @@ TEST_CASE(
 	REQUIRE(resp.substr(hdr_end + 4) == "198.51.100.7");
 }
 TEST_CASE(
-	"forwarded: X-Forwarded-For chain uses leftmost entry") {
+	"forwarded: X-Forwarded-For selects the nearest untrusted entry") {
 	ensure_forwarded_server();
 	auto resp = http_get_on(g_fwd_port, "/addr", "X-Forwarded-For: 10.0.0.1, 172.16.0.1\r\n");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	auto hdr_end = resp.find("\r\n\r\n");
-	REQUIRE(resp.substr(hdr_end + 4) == "10.0.0.1");
+	REQUIRE(resp.substr(hdr_end + 4) == "172.16.0.1");
+}
+TEST_CASE(
+	"forwarded: X-Forwarded-For skips trusted hops from right to left") {
+	ScopedTestServer srv{mw_config(), [] {
+							 conflux::http::Router router;
+							 router.use(
+								 conflux::http::forwarded_middleware({
+									 .trusted_proxies = {"127.0.0.1/32", "172.16.0.0/16"}
+                             }));
+							 router.get("/addr", [](conflux::http::OwnedRequest const &req) {
+								 return conflux::http::Response::text(req.remote_addr);
+							 });
+							 return router;
+						 }()};
+	auto resp = http_get_on(srv.port(), "/addr", "X-Forwarded-For: 10.0.0.1, 172.16.0.1\r\n");
+	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
+	REQUIRE(extract_body(resp) == "10.0.0.1");
 }
 TEST_CASE(
 	"forwarded: no forwarding header keeps original remote_addr") {

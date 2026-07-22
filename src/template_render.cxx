@@ -9,6 +9,8 @@ import conflux.file_io_sync;
 
 namespace conflux::templates {
 
+std::string html_escape(std::string_view s);
+
 // ---------------------------------------------------------------------------
 // Renderer
 // ---------------------------------------------------------------------------
@@ -19,6 +21,7 @@ std::string Environment::Impl::render_expr_node(
 	std::unordered_map<std::string, Template> const &active_cache,
 	std::unordered_map<std::string, NodeList> const *blocks,
 	std::unordered_map<std::string, MacroBinding> *macros,
+	bool autoescape,
 	int depth) const {
 	if (node.compiled.macro_call && macros) {
 		auto const &call = *node.compiled.macro_call;
@@ -47,12 +50,21 @@ std::string Environment::Impl::render_expr_node(
 					context.set(params[i], TmplValue{});
 				}
 			}
-			auto rendered = render_nodes(body, context, active_cache, blocks, macros, depth + 1);
+			auto rendered = render_nodes(body, context, active_cache, blocks, macros, autoescape, depth + 1);
 			restore_scope(context, saved);
 			return rendered;
 		}
 	}
-	return value_to_string(eval_expr(node.compiled, context));
+	auto rendered = value_to_string(eval_expr(node.compiled, context));
+	if (!autoescape) {
+		return rendered;
+	}
+	for (auto const &filter: node.compiled.filters) {
+		if (filter.name == "e" || filter.name == "escape" || filter.name == "raw" || filter.name == "safe") {
+			return rendered;
+		}
+	}
+	return html_escape(rendered);
 }
 
 std::string Environment::Impl::render_block_node(
@@ -61,14 +73,15 @@ std::string Environment::Impl::render_block_node(
 	std::unordered_map<std::string, Template> const &active_cache,
 	std::unordered_map<std::string, NodeList> const *blocks,
 	std::unordered_map<std::string, MacroBinding> *macros,
+	bool autoescape,
 	int depth) const {
 	if (blocks) {
 		auto it = blocks->find(node.name);
 		if (it != blocks->end()) {
-			return render_nodes(it->second, std::move(context), active_cache, blocks, macros, depth + 1);
+			return render_nodes(it->second, std::move(context), active_cache, blocks, macros, autoescape, depth + 1);
 		}
 	}
-	return render_nodes(node.body, std::move(context), active_cache, blocks, macros, depth + 1);
+	return render_nodes(node.body, std::move(context), active_cache, blocks, macros, autoescape, depth + 1);
 }
 
 std::string Environment::Impl::render_include_node(
@@ -99,6 +112,7 @@ std::string Environment::Impl::render_for_node(
 	std::unordered_map<std::string, Template> const &active_cache,
 	std::unordered_map<std::string, NodeList> const *blocks,
 	std::unordered_map<std::string, MacroBinding> *macros,
+	bool autoescape,
 	int depth) const {
 	auto iter_val = eval_expr(node.compiled_iter, context);
 	if (!iter_val.is_array()) {
@@ -129,7 +143,7 @@ std::string Environment::Impl::render_for_node(
 		loop_obj.set("last", TmplValue{i == arr.size() - 1});
 		loop_obj.set("length", TmplValue{static_cast<std::int64_t>(arr.size())});
 		context.set("loop", std::move(loop_obj));
-		out += render_nodes(node.body, context, active_cache, blocks, macros, depth + 1);
+		out += render_nodes(node.body, context, active_cache, blocks, macros, autoescape, depth + 1);
 	}
 	restore_scope(context, saved);
 	if (saved_loop) {
@@ -146,13 +160,14 @@ std::string Environment::Impl::render_if_node(
 	std::unordered_map<std::string, Template> const &active_cache,
 	std::unordered_map<std::string, NodeList> const *blocks,
 	std::unordered_map<std::string, MacroBinding> *macros,
+	bool autoescape,
 	int depth) const {
 	for (auto &branch: node.branches) {
 		if (branch.condition.empty()) {
-			return render_nodes(branch.body, std::move(context), active_cache, blocks, macros, depth + 1);
+			return render_nodes(branch.body, std::move(context), active_cache, blocks, macros, autoescape, depth + 1);
 		}
 		if (is_truthy(eval_expr(branch.compiled_condition, context))) {
-			return render_nodes(branch.body, std::move(context), active_cache, blocks, macros, depth + 1);
+			return render_nodes(branch.body, std::move(context), active_cache, blocks, macros, autoescape, depth + 1);
 		}
 	}
 	return {};
@@ -198,6 +213,7 @@ std::string Environment::Impl::render_nodes(
 	std::unordered_map<std::string, Template> const &active_cache,
 	std::unordered_map<std::string, NodeList> const *blocks,
 	std::unordered_map<std::string, MacroBinding> *macros,
+	bool autoescape,
 	int depth) const {
 	if (depth > kMaxTemplateDepth) {
 		throw std::runtime_error{"template render recursion depth exceeded"};
@@ -216,18 +232,18 @@ std::string Environment::Impl::render_nodes(
 				if constexpr (std::is_same_v<T, TextNode>) {
 					out += n.text;
 				} else if constexpr (std::is_same_v<T, ExprNode>) {
-					out += render_expr_node(n, context, active_cache, blocks, macros, depth);
+					out += render_expr_node(n, context, active_cache, blocks, macros, autoescape, depth);
 				} else if constexpr (std::is_same_v<T, BlockNode>) {
-					out += render_block_node(n, context, active_cache, blocks, macros, depth);
+					out += render_block_node(n, context, active_cache, blocks, macros, autoescape, depth);
 				} else if constexpr (std::is_same_v<T, ExtendsNode>) {
 				} else if constexpr (std::is_same_v<T, IncludeNode>) {
 					out += render_include_node(n, context, active_cache, blocks, depth);
 				} else if constexpr (std::is_same_v<T, SetNode>) {
 					render_set_node(n, context);
 				} else if constexpr (std::is_same_v<T, ForNode>) {
-					out += render_for_node(n, context, active_cache, blocks, macros, depth);
+					out += render_for_node(n, context, active_cache, blocks, macros, autoescape, depth);
 				} else if constexpr (std::is_same_v<T, IfNode>) {
-					out += render_if_node(n, context, active_cache, blocks, macros, depth);
+					out += render_if_node(n, context, active_cache, blocks, macros, autoescape, depth);
 				} else if constexpr (std::is_same_v<T, MacroNode>) {
 					register_macro_node(n, *macros);
 				} else if constexpr (std::is_same_v<T, FromImportNode>) {
@@ -281,7 +297,9 @@ std::string Environment::Impl::render_template(
 		return render_template(it->second, std::move(context), active_cache, &merged, depth + 1);
 	}
 
-	return render_nodes(tmpl.nodes, std::move(context), active_cache, child_blocks, nullptr, depth);
+	auto extension = std::filesystem::path{tmpl.name}.extension().string();
+	auto autoescape = options.autoescape_html && (extension == ".html" || extension == ".htm");
+	return render_nodes(tmpl.nodes, std::move(context), active_cache, child_blocks, nullptr, autoescape, depth);
 }
 
 } // namespace conflux::templates

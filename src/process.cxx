@@ -241,6 +241,12 @@ struct PreparedSpawnImage {
 	std::vector<char *> envp_ptrs{};
 };
 
+struct ChildFdMapPlan {
+	std::vector<std::pair<int, int>> entries{};
+	std::vector<int> preserved{};
+	std::error_code error{};
+};
+
 [[nodiscard]] PreparedSpawnImage prepare_spawn_image(
 	std::filesystem::path const &exe,
 	std::vector<std::string_view> const &args,
@@ -380,20 +386,96 @@ constexpr int kExecFailed = 127;
 }
 
 void apply_child_fd_map(
-	std::vector<std::pair<int, int>> const &fd_map,
+	ChildFdMapPlan const &fd_map,
 	int dup3_flags,
 	int exec_err_fd) noexcept {
-	for (auto const &[src, dst]: fd_map) {
-		if (src == dst) {
-			if (::fcntl(dst, F_SETFD, (dup3_flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0) < 0) {
-				child_exit_with_errno(exec_err_fd, errno);
-			}
-			continue;
-		}
+	for (auto const &[src, dst]: fd_map.entries) {
 		if (::dup3(src, dst, dup3_flags) < 0) {
 			child_exit_with_errno(exec_err_fd, errno);
 		}
 	}
+}
+
+void close_unpreserved_fds(
+	std::span<int const> preserved,
+	int exec_err_fd) noexcept {
+	auto close_range_checked = [&](unsigned first, unsigned last) {
+		if (first <= last && ::syscall(SYS_close_range, first, last, 0UL) < 0) {
+			child_exit_with_errno(exec_err_fd, errno);
+		}
+	};
+	unsigned next = 3;
+	for (int const fd: preserved) {
+		if (fd < 3) {
+			continue;
+		}
+		auto const keep = static_cast<unsigned>(fd);
+		if (keep > next) {
+			close_range_checked(next, keep - 1U);
+		}
+		if (keep >= next) {
+			next = keep + 1U;
+		}
+	}
+	close_range_checked(next, ~0U);
+}
+
+void close_fd_map_sources(
+	ChildFdMapPlan const &plan) noexcept {
+	for (auto const &[src, _]: plan.entries) {
+		if (src >= 0) {
+			::close(src);
+		}
+	}
+}
+
+[[nodiscard]] ChildFdMapPlan prepare_child_fd_map(
+	SpawnOptions const &opts,
+	SpawnStdioPlan const &stdio,
+	PipeFds &exec_err_pipe) {
+	ChildFdMapPlan plan;
+	std::vector<int> destinations;
+	destinations.reserve(opts.fd_map.size());
+	int highest_fd = std::max(exec_err_pipe[0], exec_err_pipe[1]);
+	for (auto const &[src, dst]: opts.fd_map) {
+		if (src < 0 || dst < 0 || std::ranges::find(destinations, dst) != destinations.end()) {
+			plan.error = std::make_error_code(std::errc::invalid_argument);
+			return plan;
+		}
+		destinations.push_back(dst);
+		highest_fd = std::max({highest_fd, src, dst});
+	}
+	for (int const fd: {stdio.child_in, stdio.child_out, stdio.child_err}) {
+		highest_fd = std::max(highest_fd, fd);
+	}
+	if (std::ranges::find(destinations, exec_err_pipe[1]) != destinations.end()) {
+		int const relocated = ::fcntl(exec_err_pipe[1], F_DUPFD_CLOEXEC, highest_fd + 1);
+		if (relocated < 0) {
+			plan.error = std::error_code{errno, std::system_category()};
+			return plan;
+		}
+		::close(exec_err_pipe[1]);
+		exec_err_pipe[1] = relocated;
+		highest_fd = relocated;
+	}
+	plan.entries.reserve(opts.fd_map.size());
+	for (auto const &[src, dst]: opts.fd_map) {
+		int const copy = ::fcntl(src, F_DUPFD_CLOEXEC, highest_fd + 1);
+		if (copy < 0) {
+			plan.error = std::error_code{errno, std::system_category()};
+			close_fd_map_sources(plan);
+			plan.entries.clear();
+			return plan;
+		}
+		highest_fd = copy;
+		plan.entries.emplace_back(copy, dst);
+	}
+	plan.preserved = std::move(destinations);
+	plan.preserved.push_back(exec_err_pipe[1]);
+	std::ranges::sort(plan.preserved);
+	auto const duplicates = std::ranges::unique(plan.preserved);
+	plan.preserved.erase(duplicates.begin(), duplicates.end());
+	return plan;
 }
 
 void close_parent_stdio_fds(
@@ -457,7 +539,8 @@ std::expected<Process, std::error_code> finish_parent_spawn(
 	int child_in,
 	int child_out,
 	int child_err,
-	PipeFds const &exec_err_pipe) {
+	PipeFds const &exec_err_pipe,
+	ChildFdMapPlan const &fd_map) {
 	if (opts.new_session) {
 		if (::setsid() < 0) {
 			child_exit_with_errno(exec_err_pipe[1], errno);
@@ -476,16 +559,10 @@ std::expected<Process, std::error_code> finish_parent_spawn(
 		child_exit_with_errno(exec_err_pipe[1], errno);
 	}
 
-	apply_child_fd_map(opts.fd_map, opts.dup3_flags, exec_err_pipe[1]);
+	apply_child_fd_map(fd_map, opts.dup3_flags, exec_err_pipe[1]);
 
 	if (opts.close_other_fds) {
-		auto const ep = static_cast<unsigned long>(exec_err_pipe[1]);
-		// NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,hicpp-vararg)
-		if (ep > 3UL) {
-			::syscall(SYS_close_range, 3UL, ep - 1UL, 0UL);
-		}
-		::syscall(SYS_close_range, ep + 1UL, ~0U, 0UL);
-		// NOLINTEND(cppcoreguidelines-pro-type-vararg,hicpp-vararg)
+		close_unpreserved_fds(fd_map.preserved, exec_err_pipe[1]);
 	}
 
 	if (opts.pre_exec_fn != nullptr) {
@@ -522,6 +599,13 @@ export std::expected<Process, std::error_code> spawn_clone(
 			std::error_code{errno, std::system_category()}
         };
 	}
+	auto fd_map = prepare_child_fd_map(opts, stdio, exec_err_pipe);
+	if (fd_map.error) {
+		close_stdio_pipes(stdio.in_pipe, stdio.out_pipe, stdio.err_pipe);
+		::close(exec_err_pipe[0]);
+		::close(exec_err_pipe[1]);
+		return std::unexpected{fd_map.error};
+	}
 
 	// Fork.
 	auto const clone_bits = static_cast<unsigned long>(SIGCHLD) | static_cast<unsigned long>(clone_flags);
@@ -534,6 +618,7 @@ export std::expected<Process, std::error_code> spawn_clone(
 		close_stdio_pipes(stdio.in_pipe, stdio.out_pipe, stdio.err_pipe);
 		::close(exec_err_pipe[0]);
 		::close(exec_err_pipe[1]);
+		close_fd_map_sources(fd_map);
 		return std::unexpected{
 			std::error_code{err, std::system_category()}
         };
@@ -548,10 +633,12 @@ export std::expected<Process, std::error_code> spawn_clone(
 			stdio.child_in,
 			stdio.child_out,
 			stdio.child_err,
-			exec_err_pipe);
+			exec_err_pipe,
+			fd_map);
 	}
 
 	// ---- PARENT ----
+	close_fd_map_sources(fd_map);
 	return finish_parent_spawn(
 		pid,
 		stdio.in_pipe,

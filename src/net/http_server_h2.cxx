@@ -554,6 +554,7 @@ ssize_t Ring::h2_read_cb(
 	conflux::http::RequestView const upload_req{
 		method,
 		path,
+		target.query,
 		version,
 		conn.remote_addr,
 		true,
@@ -795,6 +796,7 @@ int Ring::h2_on_frame_recv_cb(
 	conflux::http::RequestView const req{
 		method,
 		path,
+		target.query,
 		version,
 		conn.remote_addr,
 		true,
@@ -810,6 +812,7 @@ int Ring::h2_on_frame_recv_cb(
 	conflux::http::RequestView const upload_req{
 		method,
 		path,
+		target.query,
 		version,
 		conn.remote_addr,
 		true,

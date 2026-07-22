@@ -562,9 +562,14 @@ RecvUntilResult recv_until(
 	Connection &conn,
 	std::string_view delim,
 	int timeout_sec,
-	std::size_t max_size) {
+	std::size_t max_size,
+	std::string initial = {}) {
 	RecvUntilResult result;
-	result.bytes.reserve(std::min<std::size_t>(4096, max_size));
+	result.bytes = std::move(initial);
+	result.bytes.reserve(std::max(result.bytes.size(), std::min<std::size_t>(4096, max_size)));
+	if (result.bytes.find(delim) != std::string::npos) {
+		return result;
+	}
 	std::size_t search_from = 0;
 	while (result.bytes.size() < max_size) {
 		bool closed = false;
@@ -1138,42 +1143,54 @@ void settle_blocking_connection(
 	HttpTelemetry &tel) {
 	auto t_ttfb = std::chrono::steady_clock::now();
 	auto received_head = recv_until(conn, "\r\n\r\n", first_byte_timeout_sec, max_header_bytes + 4096);
-	auto raw = std::move(received_head.bytes);
-	auto const header_end = raw.find("\r\n\r\n");
-	if (header_end == std::string::npos) {
-		if (received_head.timed_out) {
+	std::size_t informational_count = 0;
+	for (;;) {
+		auto raw = std::move(received_head.bytes);
+		auto const header_end = raw.find("\r\n\r\n");
+		if (header_end == std::string::npos) {
+			if (received_head.timed_out) {
+				return std::unexpected(
+					HttpError{
+						.kind = HttpErrorKind::timeout,
+						.phase = HttpPhase::first_byte,
+						.message = "timed out waiting for response headers"});
+			}
+			if (raw.size() >= max_header_bytes) {
+				return std::unexpected(
+					HttpError{
+						.kind = HttpErrorKind::header_too_large,
+						.message = std::format("response headers exceed {} bytes", max_header_bytes)});
+			}
 			return std::unexpected(
-				HttpError{
-					.kind = HttpErrorKind::timeout,
-					.phase = HttpPhase::first_byte,
-					.message = "timed out waiting for response headers"});
+				HttpError{.kind = HttpErrorKind::protocol, .message = "response headers missing CRLFCRLF"});
 		}
-		if (raw.size() >= max_header_bytes) {
+		if (header_end > max_header_bytes) {
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::header_too_large,
 					.message = std::format("response headers exceed {} bytes", max_header_bytes)});
 		}
-		return std::unexpected(
-			HttpError{.kind = HttpErrorKind::protocol, .message = "response headers missing CRLFCRLF"});
+		tel.ttfb = std::chrono::steady_clock::now() - t_ttfb;
+		auto const headers_str = std::string_view{raw}.substr(0, header_end);
+		auto parsed_head = client_wire::parse_http1_response_head(headers_str, max_body_bytes);
+		if (!parsed_head) {
+			return std::unexpected(std::move(parsed_head).error());
+		}
+		if (parsed_head->status < 100 || parsed_head->status >= 200 || parsed_head->status == 101) {
+			return BlockingResponseHeadRead{
+				.raw = std::move(raw),
+				.header_end = header_end,
+				.parsed = std::move(*parsed_head),
+			};
+		}
+		if (++informational_count > 16) {
+			return std::unexpected(
+				HttpError{.kind = HttpErrorKind::protocol, .message = "too many informational responses"});
+		}
+		tel.bytes_received += header_end + 4;
+		raw.erase(0, header_end + 4);
+		received_head = recv_until(conn, "\r\n\r\n", first_byte_timeout_sec, max_header_bytes + 4096, std::move(raw));
 	}
-	if (header_end > max_header_bytes) {
-		return std::unexpected(
-			HttpError{
-				.kind = HttpErrorKind::header_too_large,
-				.message = std::format("response headers exceed {} bytes", max_header_bytes)});
-	}
-	tel.ttfb = std::chrono::steady_clock::now() - t_ttfb;
-	auto const headers_str = std::string_view{raw}.substr(0, header_end);
-	auto parsed_head = client_wire::parse_http1_response_head(headers_str, max_body_bytes);
-	if (!parsed_head) {
-		return std::unexpected(std::move(parsed_head).error());
-	}
-	return BlockingResponseHeadRead{
-		.raw = std::move(raw),
-		.header_end = header_end,
-		.parsed = std::move(*parsed_head),
-	};
 }
 
 struct BlockingRequestStart {

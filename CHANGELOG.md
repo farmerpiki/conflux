@@ -15,6 +15,11 @@ be called out explicitly. Security-relevant behavior changes always belong under
 - Process `run` and `async_run_in` now accept explicit execution-time and
   combined captured-output limits and report one mutually exclusive stop
   reason.
+- Base64 decoding now has result-bearing `try_base64_decode` and
+  `try_base64url_decode` entry points that distinguish malformed input from a
+  valid empty payload.
+- Crypto, file-watch, SMTP, and template components now have focused API
+  references linked from the component and documentation maps.
 
 ### Changed
 
@@ -34,10 +39,44 @@ be called out explicitly. Security-relevant behavior changes always belong under
   helper.
 - App response-builder concepts and mixin types are no longer exported from the
   direct App types module; the public builder methods remain available.
+- Loaded HTML templates now escape expression output by default; `raw` and
+  `safe` remain explicit opt-outs, and non-HTML/inline templates remain raw.
+- HTTP request objects preserve the raw query string separately from the parsed
+  query view, including through reverse-proxy forwarding.
+- Blocking HTTP client connection reuse is documented as the default bounded
+  behavior; async requests remain one-shot per caller-owned ring.
 
 ### Fixed
 
+- HTTP clients now consume informational responses correctly, reject malformed
+  status lines and unsupported transfer-coding chains, and suppress bodies for
+  HEAD, informational, 204, and 304 responses.
+- Empty static representations now return a correct `416` response for every
+  byte-range request.
+- SSE event encoding now rejects line breaks in event names, emits one `data:`
+  field per logical line, and preserves the configured hard queue-byte cap.
+- Process descriptor mappings now validate sources/destinations, support cycles,
+  and preserve mapped destinations when inherited descriptors are closed.
+- File-watch shutdown and registration now synchronize descriptor access and
+  discard kernel-removed watches without racing descriptor reuse.
+- PostgreSQL parameters preserve the distinction between null C strings and
+  empty strings, and invalid pool bounds are rejected at construction.
+- Rate-limit factories reject invalid windows and overflowing request/burst
+  totals instead of weakening enforcement.
+
 ### Security
+
+- SMTP command arguments now reject control characters, whitespace, and
+  caller-supplied envelope delimiters before writing to the socket.
+- Trusted-forwarded-address selection now walks proxy chains from right to left
+  and does not fall back to `X-Real-IP` for invalid or entirely trusted chains.
+- Shared response caches now bypass authenticated, cookie-bearing, and explicit
+  no-cache requests unless an application supplies a separate private-cache
+  policy.
+- HTML template expressions are escaped by default for loaded `.html` and
+  `.htm` templates.
+- HTTP client response parsing now rejects ambiguous or unsupported wire
+  framing instead of accepting it as a normal response.
 
 ### Removed
 

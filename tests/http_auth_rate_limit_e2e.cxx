@@ -402,3 +402,11 @@ TEST_CASE(
 	REQUIRE(r1.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(r2.starts_with("HTTP/1.1 429"));
 }
+
+TEST_CASE(
+	"rate_limit: invalid policy is rejected during construction") {
+	CHECK_THROWS_AS(conflux::http::rate_limit_middleware({.window = std::chrono::seconds{0}}), std::invalid_argument);
+	CHECK_THROWS_AS(
+		conflux::http::rate_limit_middleware({.requests = std::numeric_limits<unsigned>::max(), .burst = 1}),
+		std::invalid_argument);
+}

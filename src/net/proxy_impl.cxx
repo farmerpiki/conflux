@@ -27,6 +27,7 @@ namespace conflux::http::proxy_detail {
 
 [[nodiscard]] static std::string build_upstream_url(
 	std::string_view path,
+	std::string_view query,
 	conflux::http::ProxyOptions const &opts) {
 	std::string up_path{path};
 	if (path_prefix_matches_segment(up_path, opts.path_prefix)) {
@@ -34,6 +35,10 @@ namespace conflux::http::proxy_detail {
 	}
 	if (up_path.empty()) {
 		up_path = "/";
+	}
+	if (!query.empty()) {
+		up_path.push_back('?');
+		up_path.append(query);
 	}
 	std::string_view const scheme = opts.upstream_tls ? "https" : "http";
 	return std::format("{}://{}:{}{}", scheme, opts.upstream_host, opts.upstream_port, up_path);
@@ -60,12 +65,7 @@ namespace conflux::http::proxy_detail {
 		}
 		builder.header(name, value);
 	}
-	auto xff = std::string{req.headers["x-forwarded-for"]};
-	if (xff.empty()) {
-		builder.header("X-Forwarded-For", req.remote_addr);
-	} else {
-		builder.header("X-Forwarded-For", std::format("{}, {}", xff, req.remote_addr));
-	}
+	builder.header("X-Forwarded-For", req.remote_addr);
 	if (opts.preserve_host) {
 		builder.header("Host", req.headers["host"]);
 	}
@@ -95,8 +95,10 @@ namespace conflux::http::proxy_detail {
 	auto co = make_client_opts(opts);
 	co.default_timeouts.write = co.default_timeouts.connect;
 	HttpClient client{std::move(co)};
-	auto builder =
-		apply_headers(http::ClientRequest::method(req.method, build_upstream_url(req.path, opts)), req, opts);
+	auto builder = apply_headers(
+		http::ClientRequest::method(req.method, build_upstream_url(req.path, req.query_string, opts)),
+		req,
+		opts);
 	builder.timeouts(client.options().default_timeouts);
 	auto result = client.blocking_send(std::move(builder).build());
 	if (!result) {
@@ -113,8 +115,10 @@ namespace conflux::http::proxy_detail {
 	auto co = make_client_opts(opts);
 	co.default_timeouts.write = co.default_timeouts.connect;
 	HttpClient client{std::move(co)};
-	auto builder =
-		apply_headers(http::ClientRequest::method(req.method, build_upstream_url(req.path, opts)), req, opts);
+	auto builder = apply_headers(
+		http::ClientRequest::method(req.method, build_upstream_url(req.path, req.query_string, opts)),
+		req,
+		opts);
 	builder.timeouts(client.options().default_timeouts);
 	auto result = co_await http::async_send(client, ring, std::move(builder).build());
 	if (!result) {

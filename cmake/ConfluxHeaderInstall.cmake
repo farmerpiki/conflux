@@ -141,7 +141,6 @@ function(conflux_install_registered_public_headers)
                 conflux/net/tls.hxx
                 conflux/net/tracing.hxx
                 conflux/net/vhost.hxx
-                conflux/small_function.hxx
                 conflux/socket_io.hxx
                 conflux/socket_io/coro.hxx
                 conflux/uring.hxx

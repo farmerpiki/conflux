@@ -38,7 +38,7 @@ import conflux.net.detail.direct_slot_pool;
 import conflux.net.vhost;
 import conflux.net.config;
 import conflux.net.http_server_config;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 import conflux.uring;
 import conflux.uring.completion;
 import conflux.uring.handle;
