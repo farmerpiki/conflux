@@ -248,6 +248,20 @@ struct JsonError {
 	}
 };
 
+namespace detail {
+
+[[nodiscard]] inline JsonError duplicate_member_error(
+	JsonStage stage,
+	std::string_view name) {
+	return JsonError{
+		.stage = stage,
+		.code = JsonIssueCode::duplicate_member,
+		.member_name = std::string{name},
+		.message = std::format("duplicate member: {}", name)};
+}
+
+}
+
 // ---------------------------------------------------------------------------
 // LimitOption / JsonParseOptions
 // ---------------------------------------------------------------------------

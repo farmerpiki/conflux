@@ -35,6 +35,22 @@ using conflux::uring::FileHandle;
 
 namespace {
 
+template<class Fn>
+[[nodiscard]] conflux::http::Response defer_static_work(
+	conflux::work::WorkPool &pool,
+	Fn &&fn) {
+	auto deferred = std::make_shared<conflux::http::DeferredResponse>();
+	bool const enqueued = pool.enqueue([deferred, work = std::decay_t<Fn>(std::forward<Fn>(fn))]() mutable {
+		try {
+			deferred->complete(work());
+		} catch (...) { deferred->complete(conflux::http::Response::internal_error()); }
+	});
+	if (!enqueued) {
+		return conflux::http::Response::internal_error("offload queue full");
+	}
+	return conflux::http::Response::deferred(std::move(deferred));
+}
+
 void append_html_escaped(
 	std::string &out,
 	std::string_view value) {
@@ -819,17 +835,11 @@ conflux::http::Response handle_static_get_request(
 
 		if (sopts.offload_pool) {
 			auto owned_sreq = http_detail::StaticRequestStorage::from(sreq);
-			auto dr = std::make_shared<conflux::http::DeferredResponse>();
-			auto ok = sopts.offload_pool->enqueue(
-				[rd, root_fd, sopts, sreq = std::move(owned_sreq), &static_cache, dr]() mutable {
-					try {
-						dr->complete(handle_static_get(rd, root_fd, sopts, sreq.view(), static_cache));
-					} catch (...) { dr->complete(conflux::http::Response::internal_error()); }
+			return defer_static_work(
+				*sopts.offload_pool,
+				[rd, root_fd, sopts, sreq = std::move(owned_sreq), &static_cache]() mutable {
+					return handle_static_get(rd, root_fd, sopts, sreq.view(), static_cache);
 				});
-			if (!ok) {
-				return conflux::http::Response::internal_error("offload queue full");
-			}
-			return conflux::http::Response::deferred(std::move(dr));
 		}
 
 		return handle_static_get(rd, root_fd, sopts, sreq, static_cache);
@@ -867,31 +877,26 @@ conflux::http::Response handle_static_put(
 		}
 
 		if (sopts.offload_pool) {
-			auto dr = std::make_shared<conflux::http::DeferredResponse>();
 			auto body_owned = std::make_shared<std::string>(req.body);
 			auto rfd = root_fd;
-			auto ok = sopts.offload_pool->enqueue([full_path = std::move(full_path),
-												   rel = std::move(rel),
-												   rfd,
-												   body_owned,
-												   existed,
-												   &static_cache,
-												   dr]() mutable {
-				auto r = conflux::file_io_sync::blocking_write_text_file_atomic_at(
-					rfd,
-					std::string_view{rel},
-					std::string_view{*body_owned});
-				if (!r) {
-					dr->complete(conflux::http::Response::internal_error());
-					return;
-				}
-				static_cache.evict_path_and_sidecars(full_path);
-				dr->complete(static_write_result_response(existed));
-			});
-			if (!ok) {
-				return conflux::http::Response::internal_error("offload queue full");
-			}
-			return conflux::http::Response::deferred(std::move(dr));
+			return defer_static_work(
+				*sopts.offload_pool,
+				[full_path = std::move(full_path),
+				 rel = std::move(rel),
+				 rfd,
+				 body_owned,
+				 existed,
+				 &static_cache]() mutable {
+					auto written = conflux::file_io_sync::blocking_write_text_file_atomic_at(
+						rfd,
+						std::string_view{rel},
+						std::string_view{*body_owned});
+					if (!written) {
+						return conflux::http::Response::internal_error();
+					}
+					static_cache.evict_path_and_sidecars(full_path);
+					return static_write_result_response(existed);
+				});
 		}
 
 		if (!conflux::file_io_sync::blocking_write_text_file_atomic_at(
@@ -937,27 +942,19 @@ conflux::http::Response handle_static_delete(
 		}
 
 		if (sopts.offload_pool) {
-			auto dr = std::make_shared<conflux::http::DeferredResponse>();
 			auto rfd = root_fd;
-			auto ok = sopts.offload_pool->enqueue(
-				[full_path = std::move(full_path), rel = std::move(rel), rfd, &static_cache, dr]() mutable {
-					try {
-						auto unlinked = conflux::file_io_sync::blocking_unlink_file_at(rfd, rel);
-						if (!unlinked) {
-							auto const err = errnum(unlinked);
-							dr->complete(
-								err == ENOENT ? conflux::http::Response::not_found(full_path) :
-												conflux::http::Response::internal_error());
-							return;
-						}
-						static_cache.evict_path_and_sidecars(full_path);
-						dr->complete(conflux::http::Response::no_content());
-					} catch (...) { dr->complete(conflux::http::Response::internal_error()); }
+			return defer_static_work(
+				*sopts.offload_pool,
+				[full_path = std::move(full_path), rel = std::move(rel), rfd, &static_cache]() mutable {
+					auto unlinked = conflux::file_io_sync::blocking_unlink_file_at(rfd, rel);
+					if (!unlinked) {
+						auto const err = errnum(unlinked);
+						return err == ENOENT ? conflux::http::Response::not_found(full_path) :
+											   conflux::http::Response::internal_error();
+					}
+					static_cache.evict_path_and_sidecars(full_path);
+					return conflux::http::Response::no_content();
 				});
-			if (!ok) {
-				return conflux::http::Response::internal_error("offload queue full");
-			}
-			return conflux::http::Response::deferred(std::move(dr));
 		}
 
 		auto unlinked = conflux::file_io_sync::blocking_unlink_file_at(root_fd, rel);

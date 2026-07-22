@@ -197,15 +197,6 @@ template<ParseMode Mode, class Vector>
 	return token.decode_into(std::span<char>{scratch.key_overflow.data(), scratch.key_overflow.size()});
 }
 
-[[nodiscard]] inline JsonError reflect_duplicate_member_error(
-	std::string_view name) {
-	return JsonError{
-		.stage = JsonStage::decode,
-		.code = JsonIssueCode::duplicate_member,
-		.member_name = std::string{name},
-		.message = std::format("duplicate member: {}", name)};
-}
-
 template<class String>
 [[nodiscard]] inline std::expected<void, JsonError> reflect_decode_string_into(
 	String &out,
@@ -730,7 +721,7 @@ template<ParseMode Mode, class T>
 				bool const already_found = found[entry->index];
 				if (already_found && reader.parse_options().duplicate_key == DuplicateKeyPolicy::reject) {
 					ok = false;
-					first_err = reflect_duplicate_member_error(entry->name);
+					first_err = conflux::json::detail::duplicate_member_error(JsonStage::decode, entry->name);
 				} else {
 					auto value = read_reflect_object_value_event<Mode>(reader);
 					if (!value) {
@@ -779,7 +770,7 @@ template<ParseMode Mode, class T>
 						bool const already_found = found[I];
 						if (already_found && reader.parse_options().duplicate_key == DuplicateKeyPolicy::reject) {
 							ok = false;
-							first_err = reflect_duplicate_member_error(field_name);
+							first_err = conflux::json::detail::duplicate_member_error(JsonStage::decode, field_name);
 							return;
 						}
 

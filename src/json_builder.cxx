@@ -466,15 +466,6 @@ static std::expected<void, JsonError> array_active_or_error(
 			.message = frame.committed ? "ArrayBuilder already committed" : "child builder already active"});
 }
 
-static JsonError duplicate_member_error(
-	std::string_view name) {
-	return JsonError{
-		.stage = JsonStage::build,
-		.code = JsonIssueCode::duplicate_member,
-		.member_name = std::string{name},
-		.message = std::format("duplicate member: {}", name)};
-}
-
 static std::expected<void, JsonError> validate_utf8_for_build(
 	std::string_view value) {
 	for (std::size_t i = 0; i < value.size();) {
@@ -640,7 +631,7 @@ static std::expected<std::size_t, JsonError> reserve_owned_member_name(
 	std::string_view name,
 	[[maybe_unused]] std::size_t node_idx) {
 	if (frame.has_member(name)) {
-		return std::unexpected(duplicate_member_error(name));
+		return std::unexpected(detail::duplicate_member_error(JsonStage::build, name));
 	}
 	auto *st = frame.state;
 	std::size_t const name_off = st->built_input.size();
@@ -653,7 +644,7 @@ static std::expected<void, JsonError> reserve_borrowed_member_name(
 	std::string_view name,
 	[[maybe_unused]] std::size_t node_idx) {
 	if (frame.has_member(name)) {
-		return std::unexpected(duplicate_member_error(name));
+		return std::unexpected(detail::duplicate_member_error(JsonStage::build, name));
 	}
 	return {};
 }

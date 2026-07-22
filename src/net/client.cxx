@@ -1176,53 +1176,92 @@ void settle_blocking_connection(
 	};
 }
 
-// Core blocking transport — returns ClientResult.
-ClientResult do_blocking_request(
-	conflux::http::ClientRequest const &req,
-	HttpClientOptions const &opts,
-	BlockingConnectionPool *pool) {
-	auto const timeouts = detail::effective_http_timeouts(req.timeouts(), opts.default_timeouts);
-	HttpTelemetry tel{};
+struct BlockingRequestStart {
+	BlockingConnectionLease lease;
+	BlockingResponseHeadRead response_head;
+	HttpTelemetry telemetry;
+	int between_bytes_timeout_sec{};
+	std::size_t max_body_bytes{};
+	std::size_t max_buffered_bytes{};
+};
 
-	auto acquired = acquire_blocking_connection(req, opts, timeouts, tel, pool);
+[[nodiscard]] std::expected<BlockingRequestStart, HttpError> start_blocking_http1_request(
+	ClientRequest const &request,
+	HttpClientOptions const &options,
+	BlockingConnectionPool *pool) {
+	auto const timeouts = detail::effective_http_timeouts(request.timeouts(), options.default_timeouts);
+	HttpTelemetry telemetry{};
+	auto acquired = acquire_blocking_connection(request, options, timeouts, telemetry, pool);
 	if (!acquired) {
 		return std::unexpected(std::move(acquired).error());
 	}
 	auto lease = std::move(*acquired);
-	auto &conn = lease.connection;
 	bool const keep_alive = pool != nullptr && pool->enabled();
-
-	int const write_sec = to_sec(timeouts.write);
-	if (auto write_error = send_blocking_http1_request(conn, req, opts, write_sec, tel, keep_alive)) {
+	if (auto write_error = send_blocking_http1_request(
+			lease.connection,
+			request,
+			options,
+			to_sec(timeouts.write),
+			telemetry,
+			keep_alive)) {
 		settle_blocking_connection(lease, pool, false);
 		return std::unexpected(std::move(*write_error));
 	}
-
-	// Receive response headers.
-	int const first_byte_sec = to_sec(timeouts.first_byte);
-	int const between_sec = to_sec(timeouts.between_bytes);
-	std::size_t const max_hdr = opts.max_header_bytes;
-	std::size_t const max_body = opts.max_body_bytes;
-	std::size_t const max_buf = opts.max_buffered_bytes;
-
-	auto received_head = receive_blocking_http1_response_head(conn, first_byte_sec, max_hdr, max_body, tel);
-	if (!received_head) {
+	auto response_head = receive_blocking_http1_response_head(
+		lease.connection,
+		to_sec(timeouts.first_byte),
+		options.max_header_bytes,
+		options.max_body_bytes,
+		telemetry);
+	if (!response_head) {
 		settle_blocking_connection(lease, pool, false);
-		return std::unexpected(std::move(received_head).error());
+		return std::unexpected(std::move(response_head).error());
 	}
-	auto raw = std::move(received_head->raw);
-	auto const header_end = received_head->header_end;
-	auto &parsed_head = received_head->parsed;
+	return BlockingRequestStart{
+		.lease = std::move(lease),
+		.response_head = std::move(*response_head),
+		.telemetry = std::move(telemetry),
+		.between_bytes_timeout_sec = to_sec(timeouts.between_bytes),
+		.max_body_bytes = options.max_body_bytes,
+		.max_buffered_bytes = options.max_buffered_bytes,
+	};
+}
+
+[[nodiscard]] ClientResponseHead take_client_response_head(
+	client_wire::ParsedResponseHead &parsed) {
+	return ClientResponseHead{
+		.status = parsed.status,
+		.status_text = std::move(parsed.status_text),
+		.headers = std::move(parsed.headers),
+		.set_cookies = std::move(parsed.set_cookies),
+	};
+}
+
+ClientResult do_blocking_request(
+	conflux::http::ClientRequest const &req,
+	HttpClientOptions const &opts,
+	BlockingConnectionPool *pool) {
+	auto started = start_blocking_http1_request(req, opts, pool);
+	if (!started) {
+		return std::unexpected(std::move(started).error());
+	}
+	auto session = std::move(*started);
+	auto &lease = session.lease;
+	auto &conn = lease.connection;
+	auto &tel = session.telemetry;
+	int const between_sec = session.between_bytes_timeout_sec;
+	std::size_t const max_body = session.max_body_bytes;
+	std::size_t const max_buf = session.max_buffered_bytes;
+	auto raw = std::move(session.response_head.raw);
+	auto const header_end = session.response_head.header_end;
+	auto &parsed_head = session.response_head.parsed;
 	auto const content_length = parsed_head.content_length;
 	auto const has_content_length = parsed_head.has_content_length;
 	auto const chunked = parsed_head.chunked;
 	bool const no_body = response_has_no_body(req, parsed_head);
 	bool reusable = response_allows_reuse(req, parsed_head);
 	ClientResponse response;
-	response.head.status = parsed_head.status;
-	response.head.status_text = std::move(parsed_head.status_text);
-	response.head.headers = std::move(parsed_head.headers);
-	response.head.set_cookies = std::move(parsed_head.set_cookies);
+	response.head = take_client_response_head(parsed_head);
 
 	// Receive body.
 	std::size_t const body_offset = header_end + 4;
@@ -1302,42 +1341,22 @@ ClientStreamResult do_blocking_request_streaming(
 	HttpClientOptions const &opts,
 	ClientBodyChunkSink const &sink,
 	BlockingConnectionPool *pool) {
-	auto const timeouts = detail::effective_http_timeouts(req.timeouts(), opts.default_timeouts);
-	HttpTelemetry tel{};
-
-	auto acquired = acquire_blocking_connection(req, opts, timeouts, tel, pool);
-	if (!acquired) {
-		return std::unexpected(std::move(acquired).error());
+	auto started = start_blocking_http1_request(req, opts, pool);
+	if (!started) {
+		return std::unexpected(std::move(started).error());
 	}
-	auto lease = std::move(*acquired);
+	auto session = std::move(*started);
+	auto &lease = session.lease;
 	auto &conn = lease.connection;
-	bool const keep_alive = pool != nullptr && pool->enabled();
-
-	int const write_sec = to_sec(timeouts.write);
-	if (auto write_error = send_blocking_http1_request(conn, req, opts, write_sec, tel, keep_alive)) {
-		settle_blocking_connection(lease, pool, false);
-		return std::unexpected(std::move(*write_error));
-	}
-
-	int const first_byte_sec = to_sec(timeouts.first_byte);
-	int const between_sec = to_sec(timeouts.between_bytes);
-	std::size_t const max_hdr = opts.max_header_bytes;
-	std::size_t const max_body = opts.max_body_bytes;
-	std::size_t const max_buf = opts.max_buffered_bytes;
-
-	auto received_head = receive_blocking_http1_response_head(conn, first_byte_sec, max_hdr, max_body, tel);
-	if (!received_head) {
-		settle_blocking_connection(lease, pool, false);
-		return std::unexpected(std::move(received_head).error());
-	}
-	auto raw = std::move(received_head->raw);
-	auto const header_end = received_head->header_end;
-	auto &parsed_head = received_head->parsed;
+	auto &tel = session.telemetry;
+	int const between_sec = session.between_bytes_timeout_sec;
+	std::size_t const max_body = session.max_body_bytes;
+	std::size_t const max_buf = session.max_buffered_bytes;
+	auto raw = std::move(session.response_head.raw);
+	auto const header_end = session.response_head.header_end;
+	auto &parsed_head = session.response_head.parsed;
 	ClientStreamResponse response;
-	response.head.status = parsed_head.status;
-	response.head.status_text = std::move(parsed_head.status_text);
-	response.head.headers = std::move(parsed_head.headers);
-	response.head.set_cookies = std::move(parsed_head.set_cookies);
+	response.head = take_client_response_head(parsed_head);
 
 	auto const content_length = parsed_head.content_length;
 	auto const has_content_length = parsed_head.has_content_length;

@@ -1767,15 +1767,6 @@ struct JsonInlinePresenceBits {
 	}
 };
 
-[[nodiscard]] inline JsonError duplicate_member_error(
-	std::string_view name) {
-	return JsonError{
-		.stage = JsonStage::decode,
-		.code = JsonIssueCode::duplicate_member,
-		.member_name = std::string{name},
-		.message = std::format("duplicate member: {}", name)};
-}
-
 template<class String>
 [[nodiscard]] inline std::expected<void, JsonError> decode_string_into(
 	String &out,
@@ -2899,7 +2890,7 @@ std::expected<void, JsonError> decode_known_member_value(
 	DecodeValue &&decode_value) {
 	bool const already_found = presence.test(idx);
 	if (already_found && r.parse_options().duplicate_key == DuplicateKeyPolicy::reject) {
-		return std::unexpected(duplicate_member_error(name));
+		return std::unexpected(duplicate_member_error(JsonStage::decode, name));
 	}
 	if (already_found && r.parse_options().duplicate_key == DuplicateKeyPolicy::first_wins) {
 		if (auto skipped = r.skip_next_object_value_impl<Mode>(); !skipped) {
@@ -2941,7 +2932,7 @@ template<ParseMode Mode, class Map>
 		auto existing = out.find(key);
 		bool const duplicate = existing != out.end();
 		if (duplicate && duplicate_policy == DuplicateKeyPolicy::reject) {
-			return std::unexpected(duplicate_member_error(key));
+			return std::unexpected(duplicate_member_error(JsonStage::decode, key));
 		}
 		if (duplicate && duplicate_policy == DuplicateKeyPolicy::first_wins) {
 			if (auto skipped = r.skip_next_object_value_impl<Mode>(); !skipped) {
@@ -4982,7 +4973,7 @@ template<class T>
 	fastpath::FpError const &fast_error) {
 	std::string_view const name = fast_error.member_name;
 	if (fast_error.code == JsonIssueCode::duplicate_member) {
-		return std::unexpected(detail::duplicate_member_error(name));
+		return std::unexpected(detail::duplicate_member_error(JsonStage::decode, name));
 	}
 	if (fast_error.code == JsonIssueCode::missing_member) {
 		return std::unexpected(
