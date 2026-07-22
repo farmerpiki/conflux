@@ -83,24 +83,13 @@ int contained_static_open(
 	return fd->release();
 }
 
-struct StaticDir {
-	DIR *dir{};
-	StaticDir() noexcept = default;
-	explicit StaticDir(
-		DIR *d) noexcept
-		: dir{d} {}
-	StaticDir(StaticDir const &) = delete;
-	StaticDir &operator =(StaticDir const &) = delete;
-	~StaticDir() noexcept { reset(); }
-	void reset() noexcept {
-		if (dir != nullptr) {
-			::closedir(dir);
-			dir = nullptr;
-		}
+struct DirDeleter {
+	void operator ()(
+		DIR *dir) const noexcept {
+		auto const _ = ::closedir(dir);
 	}
-	[[nodiscard]] DIR *get() const noexcept { return dir; }
-	[[nodiscard]] explicit operator bool() const noexcept { return dir != nullptr; }
 };
+using UniqueDir = std::unique_ptr<DIR, DirDeleter>;
 
 struct StaticAcceptedEncodings {
 	bool br{};
@@ -644,7 +633,7 @@ void add_static_file_headers(
 	if (!dfd) {
 		return std::nullopt;
 	}
-	StaticDir dir{::fdopendir(dfd.fd())};
+	UniqueDir dir{::fdopendir(dfd.fd())};
 	if (!dir) {
 		return std::nullopt;
 	}

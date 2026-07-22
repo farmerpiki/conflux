@@ -47,8 +47,8 @@ struct ZlibNgTraits {
 	}
 
 	static void end(
-		Stream &stream) {
-		zng_deflateEnd(&stream);
+		Stream &stream) noexcept {
+		auto const _ = zng_deflateEnd(&stream);
 	}
 
 	static std::size_t total_out(

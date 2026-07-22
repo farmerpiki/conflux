@@ -77,8 +77,39 @@ namespace client_detail {
 using namespace conflux::http;
 
 constexpr std::size_t kClientMaxChunkCount = 100000;
+class UniqueSocket {
+	int fd_{-1};
+
+public:
+	UniqueSocket() noexcept = default;
+	explicit UniqueSocket(
+		int fd) noexcept
+		: fd_{fd} {}
+	UniqueSocket(UniqueSocket const &) = delete;
+	UniqueSocket &operator =(UniqueSocket const &) = delete;
+	UniqueSocket(
+		UniqueSocket &&other) noexcept
+		: fd_{std::exchange(other.fd_, -1)} {}
+	UniqueSocket &operator =(
+		UniqueSocket &&other) noexcept {
+		if (this != &other) {
+			reset(std::exchange(other.fd_, -1));
+		}
+		return *this;
+	}
+	~UniqueSocket() noexcept { reset(); }
+	void reset(
+		int fd = -1) noexcept {
+		if (fd_ >= 0) {
+			auto const _ = ::close(fd_);
+		}
+		fd_ = fd;
+	}
+	[[nodiscard]] int get() const noexcept { return fd_; }
+	[[nodiscard]] explicit operator bool() const noexcept { return fd_ >= 0; }
+};
 struct Connection {
-	int fd{-1};
+	UniqueSocket fd{};
 	bool use_tls{false};
 	std::string negotiated_protocol{};
 	std::string tls_cipher{};
@@ -105,10 +136,7 @@ void discard_conn(
 	conn.tls_stream.reset();
 	conn.tls_ctx.reset();
 #endif
-	if (conn.fd >= 0) {
-		::close(conn.fd);
-		conn.fd = -1;
-	}
+	conn.fd.reset();
 }
 void close_conn(
 	Connection &conn) noexcept {
@@ -135,7 +163,7 @@ struct IdleConnection {
 [[nodiscard]] bool connection_is_idle(
 	Connection const &connection) noexcept {
 	pollfd pfd{
-		.fd = connection.fd,
+		.fd = connection.fd.get(),
 		.events = static_cast<short>(POLLIN | POLLERR | POLLHUP),
 		.revents = 0,
 	};
@@ -268,33 +296,30 @@ enum class ConnectFailure {
 	dns,
 	connect,
 };
-[[nodiscard]] int try_connect_endpoints(
+[[nodiscard]] UniqueSocket try_connect_endpoints(
 	std::span<client_dns_bridge::Endpoint const> endpoints,
 	std::uint16_t port,
 	int timeout_sec,
 	HttpTelemetry &tel) {
 	constexpr auto kConnectAttemptDelay = std::chrono::milliseconds{250};
 	auto const t1 = std::chrono::steady_clock::now();
-	int fd = -1;
+	UniqueSocket fd{};
 	int prev_family = -1;
 	for (auto const &ep: endpoints) {
-		if (fd != -1) {
-			::close(fd);
-			fd = -1;
-		}
+		fd.reset();
 		int const fam = (ep.family == 4) ? AF_INET : AF_INET6;
 		if (prev_family != -1 && fam != prev_family) {
 			std::this_thread::sleep_for(kConnectAttemptDelay);
 		}
 		prev_family = fam;
-		fd = ::socket(fam, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-		if (fd < 0) {
+		fd.reset(::socket(fam, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
+		if (!fd) {
 			continue;
 		}
 		sockaddr_storage addr{};
 		std::memcpy(&addr, ep.addr, std::min(sizeof(addr), sizeof(ep.addr)));
 		if (connect_with_timeout(
-				fd,
+				fd.get(),
 				reinterpret_cast<sockaddr const *>(&addr),
 				static_cast<socklen_t>(ep.addr_len),
 				timeout_sec)) {
@@ -310,8 +335,7 @@ enum class ConnectFailure {
 			}
 			break;
 		}
-		::close(fd);
-		fd = -1;
+		fd.reset();
 	}
 	tel.connect = std::chrono::steady_clock::now() - t1;
 	return fd;
@@ -327,7 +351,7 @@ bool collect_endpoint(
 		return true;
 	} catch (...) { return false; }
 }
-[[nodiscard]] int resolve_and_connect(
+[[nodiscard]] UniqueSocket resolve_and_connect(
 	std::string_view host,
 	std::uint16_t port,
 	int timeout_sec,
@@ -356,10 +380,10 @@ bool collect_endpoint(
 			failure = ConnectFailure::dns;
 			failure_errno = 0;
 			failure_message = std::format("DNS resolution failed for '{}': {}", host, error_buf.data());
-			return -1;
+			return {};
 		}
-		int const fd = try_connect_endpoints(collector.endpoints, port, timeout_sec, tel);
-		if (fd < 0) {
+		auto fd = try_connect_endpoints(collector.endpoints, port, timeout_sec, tel);
+		if (!fd) {
 			failure = ConnectFailure::connect;
 			failure_errno = errno;
 			failure_message = std::format("failed to connect to '{}:{}'", host, port);
@@ -381,7 +405,7 @@ bool collect_endpoint(
 		failure = ConnectFailure::dns;
 		failure_errno = 0;
 		failure_message = std::format("DNS resolution failed for '{}': {}", host, ::gai_strerror(gai_err));
-		return -1;
+		return {};
 	}
 	struct AddrInfoDeleter {
 		void operator ()(
@@ -391,22 +415,19 @@ bool collect_endpoint(
 	};
 	std::unique_ptr<addrinfo, AddrInfoDeleter> const res{res_raw};
 	auto const t1 = std::chrono::steady_clock::now();
-	int fd = -1;
+	UniqueSocket fd{};
 	int prev_family = -1;
 	for (addrinfo const *ai = res.get(); ai != nullptr; ai = ai->ai_next) {
-		if (fd != -1) {
-			::close(fd);
-			fd = -1;
-		}
+		fd.reset();
 		if (prev_family != -1 && ai->ai_family != prev_family) {
 			std::this_thread::sleep_for(std::chrono::milliseconds{250});
 		}
 		prev_family = ai->ai_family;
-		fd = ::socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-		if (fd < 0) {
+		fd.reset(::socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
+		if (!fd) {
 			continue;
 		}
-		if (connect_with_timeout(fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen), timeout_sec)) {
+		if (connect_with_timeout(fd.get(), ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen), timeout_sec)) {
 			char buf[INET6_ADDRSTRLEN]{};
 			if (ai->ai_family == AF_INET) {
 				auto const *sa4 = reinterpret_cast<sockaddr_in const *>(ai->ai_addr);
@@ -419,11 +440,10 @@ bool collect_endpoint(
 			}
 			break;
 		}
-		::close(fd);
-		fd = -1;
+		fd.reset();
 	}
 	tel.connect = std::chrono::steady_clock::now() - t1;
-	if (fd < 0) {
+	if (!fd) {
 		failure = ConnectFailure::connect;
 		failure_errno = errno;
 		failure_message = std::format("failed to connect to '{}:{}'", host, port);
@@ -441,10 +461,10 @@ bool send_all(
 #endif
 	std::size_t sent = 0;
 	while (sent < data.size()) {
-		if (!wait_fd(conn.fd, POLLOUT, timeout_sec)) {
+		if (!wait_fd(conn.fd.get(), POLLOUT, timeout_sec)) {
 			return false;
 		}
-		auto const n = ::send(conn.fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+		auto const n = ::send(conn.fd.get(), data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
 		if (n <= 0) {
 			return false;
 		}
@@ -459,8 +479,9 @@ bool send_all_plain_iov(
 	std::string_view second,
 	int timeout_sec) {
 	std::array<iovec, 2> iov{
-		iovec{.iov_base = const_cast<char *>(first.data()), .iov_len = first.size()},
-		iovec{.iov_base = const_cast<char *>(second.data()), .iov_len = second.size()}};
+		iovec{ .iov_base = const_cast<char *>(first.data()),  .iov_len = first.size()},
+		iovec{.iov_base = const_cast<char *>(second.data()), .iov_len = second.size()}
+    };
 	int iovcnt = second.empty() ? 1 : 2;
 	while (iovcnt > 0) {
 		if (!wait_fd(fd, POLLOUT, timeout_sec)) {
@@ -501,7 +522,7 @@ bool send_blocking_http1_request_bytes(
 		return body.empty() || send_all(conn, body, write_timeout_sec);
 	}
 #endif
-	return send_all_plain_iov(conn.fd, wire, body, write_timeout_sec);
+	return send_all_plain_iov(conn.fd.get(), wire, body, write_timeout_sec);
 }
 bool recv_some(
 	Connection &conn,
@@ -513,10 +534,10 @@ bool recv_some(
 	}
 #endif
 	std::array<char, 4096> tmp{};
-	if (!wait_fd(conn.fd, POLLIN, timeout_sec)) {
+	if (!wait_fd(conn.fd.get(), POLLIN, timeout_sec)) {
 		return false;
 	}
-	auto const n = ::recv(conn.fd, tmp.data(), tmp.size(), 0);
+	auto const n = ::recv(conn.fd.get(), tmp.data(), tmp.size(), 0);
 	if (n <= 0) {
 		return false;
 	}
@@ -542,10 +563,10 @@ RecvSomeStatus recv_some_status(
 	}
 #endif
 	std::array<char, 4096> tmp{};
-	if (!wait_fd(conn.fd, POLLIN, timeout_sec)) {
+	if (!wait_fd(conn.fd.get(), POLLIN, timeout_sec)) {
 		return RecvSomeStatus::timeout;
 	}
-	auto const n = ::recv(conn.fd, tmp.data(), tmp.size(), 0);
+	auto const n = ::recv(conn.fd.get(), tmp.data(), tmp.size(), 0);
 	if (n <= 0) {
 		return RecvSomeStatus::closed_or_error;
 	}
@@ -961,7 +982,6 @@ struct BlockingTlsSetup {
 	try {
 		setup.ctx.emplace();
 	} catch (conflux::net_tls::TlsError const &e) {
-		::close(fd);
 		return std::unexpected(
 			HttpError{
 				.kind = HttpErrorKind::tls,
@@ -970,14 +990,12 @@ struct BlockingTlsSetup {
 			});
 	}
 	if (auto verified = configure_blocking_tls_verification(*setup.ctx, verify, opts); !verified) {
-		::close(fd);
 		return std::unexpected(std::move(verified).error());
 	}
 
 	try {
 		setup.stream.emplace(*setup.ctx, fd);
 	} catch (conflux::net_tls::TlsError const &e) {
-		::close(fd);
 		return std::unexpected(
 			HttpError{
 				.kind = HttpErrorKind::tls,
@@ -986,11 +1004,9 @@ struct BlockingTlsSetup {
 			});
 	}
 	if (auto configured = configure_blocking_tls_stream(*setup.stream, server_name, verify); !configured) {
-		::close(fd);
 		return std::unexpected(std::move(configured).error());
 	}
 	if (auto handshake = perform_blocking_tls_handshake(*setup.stream, verify, to_sec(timeouts.tls), tel); !handshake) {
-		::close(fd);
 		return std::unexpected(std::move(handshake).error());
 	}
 	return setup;
@@ -1008,7 +1024,7 @@ struct BlockingTlsSetup {
 	ConnectFailure conn_fail{};
 	std::string conn_fail_message{};
 	int conn_fail_errno{0};
-	int const fd = resolve_and_connect(
+	auto fd = resolve_and_connect(
 		url.host,
 		url.port,
 		connect_sec,
@@ -1018,7 +1034,7 @@ struct BlockingTlsSetup {
 		conn_fail_message,
 		conn_fail_errno,
 		opts.resolver);
-	if (fd < 0) {
+	if (!fd) {
 		return std::unexpected(
 			make_blocking_connect_error(url.host, url.port, conn_fail, conn_fail_message, conn_fail_errno));
 	}
@@ -1030,14 +1046,13 @@ struct BlockingTlsSetup {
 
 	if (use_tls) {
 #if CONFLUX_HAS_TLS
-		auto tls_setup = setup_blocking_tls(fd, req, opts, timeouts, url.host, tel);
+		auto tls_setup = setup_blocking_tls(fd.get(), req, opts, timeouts, url.host, tel);
 		if (!tls_setup) {
 			return std::unexpected(std::move(tls_setup).error());
 		}
 		tls_ctx = std::move(tls_setup->ctx);
 		tls_stream = std::move(tls_setup->stream);
 #else
-		::close(fd);
 		return std::unexpected(
 			HttpError{
 				.kind = HttpErrorKind::tls,
@@ -1047,7 +1062,7 @@ struct BlockingTlsSetup {
 	}
 
 	Connection conn;
-	conn.fd = fd;
+	conn.fd = std::move(fd);
 	conn.negotiated_protocol = tel.negotiated_protocol;
 	conn.tls_cipher = tel.tls_cipher;
 	conn.tls_version = tel.tls_version;

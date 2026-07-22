@@ -148,7 +148,7 @@ void Ring::h2_reject_stream(
 
 		if (type == NGHTTP2_PRIORITY) {
 			if (stream_id == 0) {
-				nghttp2_session_terminate_session(conn.h2_session, NGHTTP2_PROTOCOL_ERROR);
+				nghttp2_session_terminate_session(conn.h2_session.get(), NGHTTP2_PROTOCOL_ERROR);
 				return false;
 			}
 			if (length != 5) {
@@ -194,7 +194,7 @@ void Ring::h2_reject_stream(
 		if ((type == NGHTTP2_DATA || type == NGHTTP2_HEADERS) && stream_id != 0) {
 			if (conn.h2_closed_streams.contains(stream_id)) {
 				if (type == NGHTTP2_HEADERS) {
-					nghttp2_session_terminate_session(conn.h2_session, NGHTTP2_STREAM_CLOSED);
+					nghttp2_session_terminate_session(conn.h2_session.get(), NGHTTP2_STREAM_CLOSED);
 				} else {
 					h2_queue_raw_rst_stream(conn, stream_id, NGHTTP2_STREAM_CLOSED);
 				}
@@ -202,7 +202,7 @@ void Ring::h2_reject_stream(
 			}
 			if (type == NGHTTP2_HEADERS && !conn.h2_streams.contains(stream_id)) {
 				if (stream_id < conn.h2_max_client_stream_id) {
-					nghttp2_session_terminate_session(conn.h2_session, NGHTTP2_PROTOCOL_ERROR);
+					nghttp2_session_terminate_session(conn.h2_session.get(), NGHTTP2_PROTOCOL_ERROR);
 					return false;
 				}
 				if ((stream_id & 1) != 0) {
@@ -698,13 +698,13 @@ void Ring::h2_submit_response(
 	}
 
 	nghttp2_submit_response(
-		conn.h2_session,
+		conn.h2_session.get(),
 		stream_id,
 		nva.data(),
 		nva.size(),
 		(stream.response_body.empty() && !is_sse_resp) ? nullptr : &prd);
 	if (cancel_upload) {
-		h2_reject_stream(conn.h2_session, stream, stream_id, NGHTTP2_CANCEL);
+		h2_reject_stream(conn.h2_session.get(), stream, stream_id, NGHTTP2_CANCEL);
 	}
 }
 
@@ -957,14 +957,16 @@ void Ring::h2_do_send(
 			return;
 		}
 	}
-	if (nghttp2_session_want_write(conn.h2_session) == 0) {
+	if (nghttp2_session_want_write(conn.h2_session.get()) == 0) {
 		h2_flush_pending(conn);
-		if (!conn.send_queued && conn.h2_pending_send.empty() && nghttp2_session_want_read(conn.h2_session) == 0) {
+		if (!conn.send_queued
+			&& conn.h2_pending_send.empty()
+			&& nghttp2_session_want_read(conn.h2_session.get()) == 0) {
 			queue_close(conn.fd);
 		}
 		return;
 	}
-	if (nghttp2_session_send(conn.h2_session) != 0) {
+	if (nghttp2_session_send(conn.h2_session.get()) != 0) {
 		queue_close(conn.fd);
 		return;
 	}
@@ -977,25 +979,30 @@ void Ring::h2_do_send(
 // are coalesced into a single TLS record.
 void Ring::h2_setup_conn(
 	Conn &conn) {
-	nghttp2_session_callbacks *cbs = nullptr;
-	nghttp2_session_callbacks_new(&cbs);
-	nghttp2_session_callbacks_set_send_callback(cbs, h2_send_cb);
-	nghttp2_session_callbacks_set_on_begin_headers_callback(cbs, h2_on_begin_headers_cb);
-	nghttp2_session_callbacks_set_on_header_callback(cbs, h2_on_header_cb);
-	nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, h2_on_data_chunk_cb);
-	nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, h2_on_frame_recv_cb);
-	nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(cbs, h2_on_invalid_frame_recv_cb);
-	nghttp2_session_callbacks_set_on_stream_close_callback(cbs, h2_on_stream_close_cb);
-
-	conn.h2_ctx = std::make_unique<H2ConnCtx>(H2ConnCtx{.ring = this, .fd = conn.fd});
-	if (nghttp2_session_server_new(&conn.h2_session, cbs, conn.h2_ctx.get()) != 0) {
-		conn.h2_session = nullptr;
-	}
-	nghttp2_session_callbacks_del(cbs);
-	if (conn.h2_session == nullptr) {
+	nghttp2_session_callbacks *callbacks_raw{};
+	int const callbacks_result = nghttp2_session_callbacks_new(&callbacks_raw);
+	UniqueNghttp2Callbacks callbacks{callbacks_raw};
+	if (callbacks_result != 0 || callbacks == nullptr) {
 		queue_close(conn.fd);
 		return;
 	}
+	nghttp2_session_callbacks_set_send_callback(callbacks.get(), h2_send_cb);
+	nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks.get(), h2_on_begin_headers_cb);
+	nghttp2_session_callbacks_set_on_header_callback(callbacks.get(), h2_on_header_cb);
+	nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks.get(), h2_on_data_chunk_cb);
+	nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks.get(), h2_on_frame_recv_cb);
+	nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(callbacks.get(), h2_on_invalid_frame_recv_cb);
+	nghttp2_session_callbacks_set_on_stream_close_callback(callbacks.get(), h2_on_stream_close_cb);
+
+	conn.h2_ctx = std::make_unique<H2ConnCtx>(H2ConnCtx{.ring = this, .fd = conn.fd});
+	nghttp2_session *session_raw{};
+	int const session_result = nghttp2_session_server_new(&session_raw, callbacks.get(), conn.h2_ctx.get());
+	UniqueNghttp2Session session{session_raw};
+	if (session_result != 0 || session == nullptr) {
+		queue_close(conn.fd);
+		return;
+	}
+	conn.h2_session = std::move(session);
 
 	constexpr std::uint32_t kH2MaxConcurrentStreams = 100;
 	constexpr std::uint32_t kH2InitialWindowSize = 1U << 24;
@@ -1009,7 +1016,7 @@ void Ring::h2_setup_conn(
          {.settings_id = NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, .value = h2_max_header_list_size},
 		 }
     };
-	nghttp2_submit_settings(conn.h2_session, NGHTTP2_FLAG_NONE, iv.data(), iv.size());
+	nghttp2_submit_settings(conn.h2_session.get(), NGHTTP2_FLAG_NONE, iv.data(), iv.size());
 	// Flush deferred to caller's h2_do_send().
 }
 

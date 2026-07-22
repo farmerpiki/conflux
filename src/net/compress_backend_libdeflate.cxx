@@ -8,18 +8,22 @@ export namespace conflux::compress_backends {
 
 std::string libdeflate_gzip_compress(
 	std::string_view input) {
-	struct CompressorHolder {
-		libdeflate_compressor *ptr{libdeflate_alloc_compressor(6)};
-		~CompressorHolder() { libdeflate_free_compressor(ptr); }
+	struct CompressorDeleter {
+		void operator ()(
+			libdeflate_compressor *compressor) const noexcept {
+			libdeflate_free_compressor(compressor);
+		}
 	};
-	thread_local CompressorHolder compressor{};
-	if (compressor.ptr == nullptr) {
+	using UniqueCompressor = std::unique_ptr<libdeflate_compressor, CompressorDeleter>;
+	thread_local UniqueCompressor compressor{libdeflate_alloc_compressor(6)};
+	if (compressor == nullptr) {
 		return {};
 	}
 
-	auto const bound = libdeflate_gzip_compress_bound(compressor.ptr, input.size());
+	auto const bound = libdeflate_gzip_compress_bound(compressor.get(), input.size());
 	std::string out(bound, '\0');
-	auto const produced = libdeflate_gzip_compress(compressor.ptr, input.data(), input.size(), out.data(), out.size());
+	auto const produced =
+		libdeflate_gzip_compress(compressor.get(), input.data(), input.size(), out.data(), out.size());
 	if (produced == 0) {
 		return {};
 	}

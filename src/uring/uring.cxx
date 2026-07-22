@@ -524,6 +524,12 @@ struct IoUringCaps {
 };
 [[nodiscard]] IoUringCaps detect_caps(
 	RingRef ring) noexcept {
+	struct ProbeDeleter {
+		void operator ()(
+			io_uring_probe *probe) const noexcept {
+			io_uring_free_probe(probe);
+		}
+	};
 	IoUringCaps c;
 	c.feat_nodrop = ring.has_feature(IORING_FEAT_NODROP);
 	c.feat_submit_stable = ring.has_feature(IORING_FEAT_SUBMIT_STABLE);
@@ -535,15 +541,14 @@ struct IoUringCaps {
 	c.recvsend_bundle = c.feat_recvsend_bundle;
 	c.resize_rings = c.feat_resize_rings;
 	c.registered_buffer_clone = c.feat_reg_buf_clone;
-	io_uring_probe *probe = io_uring_get_probe_ring(ring.raw());
+	std::unique_ptr<io_uring_probe, ProbeDeleter> probe{io_uring_get_probe_ring(ring.raw())};
 	if (probe != nullptr) {
-		c.op_socket = io_uring_opcode_supported(probe, IORING_OP_SOCKET) != 0;
+		c.op_socket = io_uring_opcode_supported(probe.get(), IORING_OP_SOCKET) != 0;
 		c.accept_direct_supported = c.op_socket;
-		c.op_uring_cmd = io_uring_opcode_supported(probe, IORING_OP_URING_CMD) != 0;
+		c.op_uring_cmd = io_uring_opcode_supported(probe.get(), IORING_OP_URING_CMD) != 0;
 		c.cmd_sock_setsockopt = c.op_uring_cmd;
-		c.send_zc = io_uring_opcode_supported(probe, IORING_OP_SEND_ZC) != 0;
-		c.recv_zc = io_uring_opcode_supported(probe, IORING_OP_RECV_ZC) != 0;
-		io_uring_free_probe(probe);
+		c.send_zc = io_uring_opcode_supported(probe.get(), IORING_OP_SEND_ZC) != 0;
+		c.recv_zc = io_uring_opcode_supported(probe.get(), IORING_OP_RECV_ZC) != 0;
 	}
 	c.zc_rx = c.recv_zc;
 	c.recv_poll_first = true; // present since 5.19, below our kernel floor

@@ -47,8 +47,8 @@ struct ZlibTraits {
 	}
 
 	static void end(
-		Stream &stream) {
-		deflateEnd(&stream);
+		Stream &stream) noexcept {
+		auto const _ = deflateEnd(&stream);
 	}
 
 	static std::size_t total_out(

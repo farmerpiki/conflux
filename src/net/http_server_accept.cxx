@@ -186,10 +186,7 @@ void Ring::reset_connection_protocol_state(
 	conn.tls_wait_peer_shutdown = false;
 #endif
 #if CONFLUX_HAS_HTTP2
-	if (conn.h2_session != nullptr) {
-		nghttp2_session_del(conn.h2_session);
-		conn.h2_session = nullptr;
-	}
+	conn.h2_session.reset();
 	conn.h2_ctx.reset();
 	conn.h2_streams.clear();
 	conn.h2_closed_streams.clear();

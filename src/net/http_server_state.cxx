@@ -6,6 +6,7 @@ module;
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <liburing.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -207,6 +208,20 @@ enum class Http1UploadChunkPhase : std::uint8_t {
 };
 #if CONFLUX_HAS_HTTP2
 struct Ring; // forward-declared so H2ConnCtx can hold Ring* while Conn precedes Ring
+struct Nghttp2SessionDeleter {
+	void operator ()(
+		nghttp2_session *session) const noexcept {
+		nghttp2_session_del(session);
+	}
+};
+struct Nghttp2CallbacksDeleter {
+	void operator ()(
+		nghttp2_session_callbacks *callbacks) const noexcept {
+		nghttp2_session_callbacks_del(callbacks);
+	}
+};
+using UniqueNghttp2Session = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter>;
+using UniqueNghttp2Callbacks = std::unique_ptr<nghttp2_session_callbacks, Nghttp2CallbacksDeleter>;
 struct H2Stream {
 	std::string method{};
 	std::string path{};
@@ -247,6 +262,13 @@ struct H2ConnCtx {
 
 struct Ring;
 struct Conn;
+struct FreeDeleter {
+	void operator ()(
+		std::byte *ptr) const noexcept {
+		::free(ptr);
+	}
+};
+using UniqueAlignedBytes = std::unique_ptr<std::byte[], FreeDeleter>;
 void dispatch_request(
 	Conn &conn,
 	std::string_view raw,
@@ -343,7 +365,7 @@ struct alignas(
 	bool zc_tls_bypass_counted = false;
 #if CONFLUX_HAS_HTTP2
 	bool is_h2{};
-	nghttp2_session *h2_session = nullptr;
+	UniqueNghttp2Session h2_session{};
 	std::unique_ptr<H2ConnCtx> h2_ctx;
 	std::map<std::int32_t, H2Stream> h2_streams{};
 	std::set<std::int32_t> h2_closed_streams{};
@@ -428,7 +450,7 @@ struct Ring {
 	mutable CompletionTable client_ct_{64};
 	mutable std::optional<SocketTaskRing> client_task_ring_{};
 	// Backing memory for the ring when no_mmap = true. Freed on destroy.
-	std::unique_ptr<std::byte[], void (*)(void *)> ring_mem{nullptr, ::free};
+	UniqueAlignedBytes ring_mem{};
 	int listen_fd = -1;
 	sockaddr_in6 client_addr{};
 	socklen_t client_addr_len = sizeof(client_addr);

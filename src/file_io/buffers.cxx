@@ -94,10 +94,17 @@ public:
 	[[nodiscard]] std::size_t size() const noexcept { return view_.size(); }
 };
 export class FixedBufferPool {
+	struct FreeDeleter {
+		void operator ()(
+			std::byte *ptr) const noexcept {
+			::free(ptr);
+		}
+	};
+	using UniqueAlignedBytes = std::unique_ptr<std::byte[], FreeDeleter>;
 	RegisteredBufferTable *table_;
 	unsigned base_;
 	std::size_t slab_bytes_;
-	std::vector<std::unique_ptr<std::byte[], void (*)(void *)>> slabs_{};
+	std::vector<UniqueAlignedBytes> slabs_{};
 	std::vector<unsigned> free_{};
 	bool ok_{false};
 
@@ -133,7 +140,7 @@ public:
 			}
 			::madvise(raw, aligned_bytes, MADV_DONTFORK);
 			::madvise(raw, aligned_bytes, MADV_HUGEPAGE);
-			slabs_.emplace_back(static_cast<std::byte *>(raw), +[](void *p) { ::free(p); });
+			slabs_.emplace_back(static_cast<std::byte *>(raw));
 			iovec const iov{.iov_base = raw, .iov_len = aligned_bytes};
 			if (table_->update(base_ + static_cast<unsigned>(i), iov) < 0) {
 				break;

@@ -483,7 +483,7 @@ void Ring::phase2_build_responses() {
 					continue;
 				}
 				auto n = nghttp2_session_mem_recv(
-					conn.h2_session,
+					conn.h2_session.get(),
 					reinterpret_cast<std::uint8_t const *>(conn.partial.data()),
 					conn.partial.size());
 				conn.partial.clear();

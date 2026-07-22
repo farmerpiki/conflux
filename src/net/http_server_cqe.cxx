@@ -84,7 +84,7 @@ void Ring::handle_sse_poll(
 	// H2 SSE: resume the deferred data stream and drive the nghttp2 send loop.
 	if (conn.is_h2 && conn.h2_sse_stream_id >= 0) {
 		if (conn.h2_session != nullptr) {
-			int const r = nghttp2_session_resume_data(conn.h2_session, conn.h2_sse_stream_id);
+			int const r = nghttp2_session_resume_data(conn.h2_session.get(), conn.h2_sse_stream_id);
 			if (r == 0) {
 				h2_do_send(conn);
 			}

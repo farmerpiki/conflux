@@ -583,8 +583,7 @@ void Connection::start_next_() {
 }
 void Connection::op_done_() {
 	auto const active = active_operation_generation_.exchange(0, std::memory_order_acq_rel);
-	if (active == kCancellingOperationGeneration
-		|| deadline_cancel_holds_.load(std::memory_order_acquire) != 0) {
+	if (active == kCancellingOperationGeneration || deadline_cancel_holds_.load(std::memory_order_acquire) != 0) {
 		waiting_deadline_cancel_ = true;
 		return;
 	}
@@ -613,8 +612,7 @@ root::Task<bool> Connection::cancel_if_active_(
 	try {
 		auto cancel = cancel_inflight(wpool);
 		co_await std::move(cancel);
-	} catch (...) {
-	} // NOLINT(bugprone-empty-catch): deadline cancellation cleanup is best effort.
+	} catch (...) {} // NOLINT(bugprone-empty-catch): deadline cancellation cleanup is best effort.
 	co_await release_deadline_cancel_hold_();
 	co_return true;
 }
@@ -629,8 +627,7 @@ root::Task<void> Connection::release_deadline_cancel_hold_() noexcept {
 	if (reader_ != nullptr) {
 		try {
 			co_await reader_->async_timeout(std::chrono::milliseconds{0});
-		} catch (...) {
-		} // NOLINT(bugprone-empty-catch): fallback below still releases the hold.
+		} catch (...) {} // NOLINT(bugprone-empty-catch): fallback below still releases the hold.
 	}
 	deadline_cancel_done_();
 }
@@ -639,11 +636,8 @@ void Connection::deadline_cancel_done_() noexcept {
 	if (prev <= 1) {
 		deadline_cancel_holds_.store(0, std::memory_order_release);
 		std::uint64_t expected = kCancellingOperationGeneration;
-		active_operation_generation_.compare_exchange_strong(
-			expected,
-			0,
-			std::memory_order_acq_rel,
-			std::memory_order_acquire);
+		active_operation_generation_
+			.compare_exchange_strong(expected, 0, std::memory_order_acq_rel, std::memory_order_acquire);
 		if (waiting_deadline_cancel_) {
 			waiting_deadline_cancel_ = false;
 			start_next_();
@@ -983,9 +977,7 @@ void Connection::drive_consume_loop_(
 		auto status = ::PQresultStatus(next.get());
 		if (status == PGRES_FATAL_ERROR || status == PGRES_BAD_RESPONSE || status == PGRES_NONFATAL_ERROR) {
 			auto err = detail::from_result(next.get(), label);
-			while (PGresult *drain = ::PQgetResult(conn_.get())) {
-				::PQclear(drain);
-			}
+			while (PGResultPtr drain{::PQgetResult(conn_.get())}) {}
 			if (active_operation_generation_.load(std::memory_order_acquire) != kCancellingOperationGeneration) {
 				auto _ = dst->try_set_exception(std::make_exception_ptr(std::move(err)));
 			}
@@ -1104,7 +1096,7 @@ root::Task<Result> Connection::query(
 				  *reader->completions(),
 				  [reader](std::uint32_t slot, std::uint32_t gen) noexcept { return reader->encode_ud(slot, gen); },
 				  deadline))
-				.detach();
+										   .detach();
 		});
 	return std::move(task);
 }

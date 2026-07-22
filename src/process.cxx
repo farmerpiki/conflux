@@ -207,7 +207,60 @@ export struct RunResult {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+namespace detail {
+
+class OwnedFd {
+	int fd_{-1};
+
+public:
+	OwnedFd() noexcept = default;
+	explicit OwnedFd(
+		int fd) noexcept
+		: fd_{fd} {}
+	OwnedFd(OwnedFd const &) = delete;
+	OwnedFd &operator =(OwnedFd const &) = delete;
+	OwnedFd(
+		OwnedFd &&other) noexcept
+		: fd_{std::exchange(other.fd_, -1)} {}
+	OwnedFd &operator =(
+		OwnedFd &&other) noexcept {
+		if (this != &other) {
+			reset(std::exchange(other.fd_, -1));
+		}
+		return *this;
+	}
+	~OwnedFd() noexcept { reset(); }
+
+	[[nodiscard]] int get() const noexcept { return fd_; }
+	[[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
+	[[nodiscard]] explicit operator bool() const noexcept { return fd_ >= 0; }
+	void reset(
+		int fd = -1) noexcept {
+		if (fd_ >= 0) {
+			auto const _ = ::close(fd_);
+		}
+		fd_ = fd;
+	}
+};
+
+struct ChildFdMapEntry {
+	OwnedFd source{};
+	int destination{-1};
+};
+
+struct ChildFdMapPlan {
+	std::vector<ChildFdMapEntry> entries{};
+	std::vector<int> preserved{};
+	std::error_code error{};
+};
+
+} // namespace detail
+
 namespace {
+
+using detail::ChildFdMapEntry;
+using detail::ChildFdMapPlan;
+using detail::OwnedFd;
 
 // Build envp from environ (unless clear_env) + extra_env overrides.
 std::vector<std::string> build_env(
@@ -241,12 +294,6 @@ struct PreparedSpawnImage {
 	std::vector<char *> envp_ptrs{};
 };
 
-struct ChildFdMapPlan {
-	std::vector<std::pair<int, int>> entries{};
-	std::vector<int> preserved{};
-	std::error_code error{};
-};
-
 [[nodiscard]] PreparedSpawnImage prepare_spawn_image(
 	std::filesystem::path const &exe,
 	std::vector<std::string_view> const &args,
@@ -275,12 +322,12 @@ struct ChildFdMapPlan {
 // Prepare stdio fd for child: returns the fd to dup3 into 0/1/2, or -1 for inherit, or -2 for /dev/null.
 // pipe_fds: if kind==Piped, filled with pipe2(); returns pipe_fds[read_end] for stdin, [write_end] for out/err.
 // parent_fd: set to the parent's end of the pipe.
-using PipeFds = std::array<int, 2>;
+using PipeFds = std::array<OwnedFd, 2>;
 
 struct SpawnStdioPlan {
-	PipeFds in_pipe{-1, -1};
-	PipeFds out_pipe{-1, -1};
-	PipeFds err_pipe{-1, -1};
+	PipeFds in_pipe{};
+	PipeFds out_pipe{};
+	PipeFds err_pipe{};
 	int parent_in{-1};
 	int parent_out{-1};
 	int parent_err{-1};
@@ -300,15 +347,18 @@ int setup_stdio(
 	case Stdio::Kind::Null   : return -2;
 	case Stdio::Kind::Fd     : return s.fd;
 	case Stdio::Kind::Piped:
-		if (::pipe2(pipe_fds.data(), O_CLOEXEC) < 0) {
+		std::array<int, 2> raw_pipe{-1, -1};
+		if (::pipe2(raw_pipe.data(), O_CLOEXEC) < 0) {
 			return -3;
 		}
+		pipe_fds[0].reset(raw_pipe[0]);
+		pipe_fds[1].reset(raw_pipe[1]);
 		if (is_stdin) {
-			parent_fd = pipe_fds[1];
-			return pipe_fds[0];
+			parent_fd = pipe_fds[1].get();
+			return pipe_fds[0].get();
 		}
-		parent_fd = pipe_fds[0];
-		return pipe_fds[1];
+		parent_fd = pipe_fds[0].get();
+		return pipe_fds[1].get();
 	}
 	return -1;
 }
@@ -318,10 +368,8 @@ void close_stdio_pipes(
 	PipeFds &out_pipe,
 	PipeFds &err_pipe) noexcept {
 	for (auto *pipe: {&in_pipe, &out_pipe, &err_pipe}) {
-		if (pipe->front() >= 0) {
-			::close(pipe->front());
-			::close(pipe->back());
-		}
+		pipe->front().reset();
+		pipe->back().reset();
 	}
 }
 
@@ -389,8 +437,8 @@ void apply_child_fd_map(
 	ChildFdMapPlan const &fd_map,
 	int dup3_flags,
 	int exec_err_fd) noexcept {
-	for (auto const &[src, dst]: fd_map.entries) {
-		if (::dup3(src, dst, dup3_flags) < 0) {
+	for (auto const &entry: fd_map.entries) {
+		if (::dup3(entry.source.get(), entry.destination, dup3_flags) < 0) {
 			child_exit_with_errno(exec_err_fd, errno);
 		}
 	}
@@ -421,11 +469,9 @@ void close_unpreserved_fds(
 }
 
 void close_fd_map_sources(
-	ChildFdMapPlan const &plan) noexcept {
-	for (auto const &[src, _]: plan.entries) {
-		if (src >= 0) {
-			::close(src);
-		}
+	ChildFdMapPlan &plan) noexcept {
+	for (auto &entry: plan.entries) {
+		entry.source.reset();
 	}
 }
 
@@ -436,7 +482,7 @@ void close_fd_map_sources(
 	ChildFdMapPlan plan;
 	std::vector<int> destinations;
 	destinations.reserve(opts.fd_map.size());
-	int highest_fd = std::max(exec_err_pipe[0], exec_err_pipe[1]);
+	int highest_fd = std::max(exec_err_pipe[0].get(), exec_err_pipe[1].get());
 	for (auto const &[src, dst]: opts.fd_map) {
 		if (src < 0 || dst < 0 || std::ranges::find(destinations, dst) != destinations.end()) {
 			plan.error = std::make_error_code(std::errc::invalid_argument);
@@ -448,14 +494,13 @@ void close_fd_map_sources(
 	for (int const fd: {stdio.child_in, stdio.child_out, stdio.child_err}) {
 		highest_fd = std::max(highest_fd, fd);
 	}
-	if (std::ranges::find(destinations, exec_err_pipe[1]) != destinations.end()) {
-		int const relocated = ::fcntl(exec_err_pipe[1], F_DUPFD_CLOEXEC, highest_fd + 1);
+	if (std::ranges::find(destinations, exec_err_pipe[1].get()) != destinations.end()) {
+		int const relocated = ::fcntl(exec_err_pipe[1].get(), F_DUPFD_CLOEXEC, highest_fd + 1);
 		if (relocated < 0) {
 			plan.error = std::error_code{errno, std::system_category()};
 			return plan;
 		}
-		::close(exec_err_pipe[1]);
-		exec_err_pipe[1] = relocated;
+		exec_err_pipe[1].reset(relocated);
 		highest_fd = relocated;
 	}
 	plan.entries.reserve(opts.fd_map.size());
@@ -468,29 +513,14 @@ void close_fd_map_sources(
 			return plan;
 		}
 		highest_fd = copy;
-		plan.entries.emplace_back(copy, dst);
+		plan.entries.emplace_back(ChildFdMapEntry{.source = OwnedFd{copy}, .destination = dst});
 	}
 	plan.preserved = std::move(destinations);
-	plan.preserved.push_back(exec_err_pipe[1]);
+	plan.preserved.push_back(exec_err_pipe[1].get());
 	std::ranges::sort(plan.preserved);
 	auto const duplicates = std::ranges::unique(plan.preserved);
 	plan.preserved.erase(duplicates.begin(), duplicates.end());
 	return plan;
-}
-
-void close_parent_stdio_fds(
-	int parent_in,
-	int parent_out,
-	int parent_err) noexcept {
-	if (parent_in >= 0) {
-		::close(parent_in);
-	}
-	if (parent_out >= 0) {
-		::close(parent_out);
-	}
-	if (parent_err >= 0) {
-		::close(parent_err);
-	}
 }
 
 std::expected<Process, std::error_code> finish_parent_spawn(
@@ -502,33 +532,30 @@ std::expected<Process, std::error_code> finish_parent_spawn(
 	int parent_in,
 	int parent_out,
 	int parent_err) {
-	if (in_pipe[0] >= 0) {
-		::close(in_pipe[0]);
-	}
-	if (out_pipe[1] >= 0) {
-		::close(out_pipe[1]);
-	}
-	if (err_pipe[1] >= 0) {
-		::close(err_pipe[1]);
-	}
-	::close(exec_err_pipe[1]);
+	in_pipe[0].reset();
+	out_pipe[1].reset();
+	err_pipe[1].reset();
+	exec_err_pipe[1].reset();
 
 	int child_errno = 0;
 	ssize_t n = 0;
 	do {
-		n = ::read(exec_err_pipe[0], reinterpret_cast<char *>(&child_errno), sizeof(int));
+		n = ::read(exec_err_pipe[0].get(), reinterpret_cast<char *>(&child_errno), sizeof(int));
 	} while (n < 0 && errno == EINTR);
-	::close(exec_err_pipe[0]);
+	exec_err_pipe[0].reset();
 
 	if (n == static_cast<ssize_t>(sizeof(int))) {
 		::waitpid(pid, nullptr, 0);
-		close_parent_stdio_fds(parent_in, parent_out, parent_err);
 		return std::unexpected{
 			std::error_code{child_errno, std::system_category()}
         };
 	}
 
-	return Process{pid, parent_in, parent_out, parent_err};
+	return Process{
+		pid,
+		parent_in >= 0 ? in_pipe[1].release() : -1,
+		parent_out >= 0 ? out_pipe[0].release() : -1,
+		parent_err >= 0 ? err_pipe[0].release() : -1};
 }
 
 [[noreturn]] void run_child_spawn_path(
@@ -543,26 +570,26 @@ std::expected<Process, std::error_code> finish_parent_spawn(
 	ChildFdMapPlan const &fd_map) {
 	if (opts.new_session) {
 		if (::setsid() < 0) {
-			child_exit_with_errno(exec_err_pipe[1], errno);
+			child_exit_with_errno(exec_err_pipe[1].get(), errno);
 		}
 	}
 
 	if (!opts.working_dir.empty()) {
 		if (::chdir(opts.working_dir.c_str()) < 0) {
-			child_exit_with_errno(exec_err_pipe[1], errno);
+			child_exit_with_errno(exec_err_pipe[1].get(), errno);
 		}
 	}
 
 	if (!child_setup_fd(child_in, STDIN_FILENO, opts.dup3_flags)
 		|| !child_setup_fd(child_out, STDOUT_FILENO, opts.dup3_flags)
 		|| !child_setup_fd(child_err, STDERR_FILENO, opts.dup3_flags)) {
-		child_exit_with_errno(exec_err_pipe[1], errno);
+		child_exit_with_errno(exec_err_pipe[1].get(), errno);
 	}
 
-	apply_child_fd_map(fd_map, opts.dup3_flags, exec_err_pipe[1]);
+	apply_child_fd_map(fd_map, opts.dup3_flags, exec_err_pipe[1].get());
 
 	if (opts.close_other_fds) {
-		close_unpreserved_fds(fd_map.preserved, exec_err_pipe[1]);
+		close_unpreserved_fds(fd_map.preserved, exec_err_pipe[1].get());
 	}
 
 	if (opts.pre_exec_fn != nullptr) {
@@ -570,7 +597,7 @@ std::expected<Process, std::error_code> finish_parent_spawn(
 	}
 
 	::execvpe(exe.c_str(), argv_ptrs.data(), envp_ptrs.data());
-	child_exit_with_errno(exec_err_pipe[1], errno);
+	child_exit_with_errno(exec_err_pipe[1].get(), errno);
 }
 
 } // namespace
@@ -592,18 +619,19 @@ export std::expected<Process, std::error_code> spawn_clone(
 	}
 
 	// Error-reporting pipe: child writes errno if exec fails; parent detects success via EOF.
-	PipeFds exec_err_pipe{-1, -1};
-	if (::pipe2(exec_err_pipe.data(), O_CLOEXEC) < 0) {
+	PipeFds exec_err_pipe{};
+	std::array<int, 2> raw_exec_err_pipe{-1, -1};
+	if (::pipe2(raw_exec_err_pipe.data(), O_CLOEXEC) < 0) {
 		close_stdio_pipes(stdio.in_pipe, stdio.out_pipe, stdio.err_pipe);
 		return std::unexpected{
 			std::error_code{errno, std::system_category()}
         };
 	}
+	exec_err_pipe[0].reset(raw_exec_err_pipe[0]);
+	exec_err_pipe[1].reset(raw_exec_err_pipe[1]);
 	auto fd_map = prepare_child_fd_map(opts, stdio, exec_err_pipe);
 	if (fd_map.error) {
 		close_stdio_pipes(stdio.in_pipe, stdio.out_pipe, stdio.err_pipe);
-		::close(exec_err_pipe[0]);
-		::close(exec_err_pipe[1]);
 		return std::unexpected{fd_map.error};
 	}
 
@@ -616,8 +644,6 @@ export std::expected<Process, std::error_code> spawn_clone(
 	if (pid < 0) {
 		int const err = errno;
 		close_stdio_pipes(stdio.in_pipe, stdio.out_pipe, stdio.err_pipe);
-		::close(exec_err_pipe[0]);
-		::close(exec_err_pipe[1]);
 		close_fd_map_sources(fd_map);
 		return std::unexpected{
 			std::error_code{err, std::system_category()}
@@ -680,28 +706,6 @@ export template<typename Target>
 // ---------------------------------------------------------------------------
 
 namespace {
-
-class OwnedFd {
-	int fd_{-1};
-
-public:
-	explicit OwnedFd(
-		int fd) noexcept
-		: fd_{fd} {}
-	OwnedFd(OwnedFd const &) = delete;
-	OwnedFd &operator =(OwnedFd const &) = delete;
-	~OwnedFd() { reset(); }
-
-	[[nodiscard]] int get() const noexcept { return fd_; }
-	[[nodiscard]] explicit operator bool() const noexcept { return fd_ >= 0; }
-	void reset() noexcept {
-		if (fd_ >= 0) {
-			auto const ignored = ::close(fd_);
-			(void)ignored;
-			fd_ = -1;
-		}
-	}
-};
 
 [[nodiscard]] std::error_code set_nonblocking(
 	OwnedFd const &fd) noexcept {

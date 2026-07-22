@@ -51,7 +51,7 @@ void Ring::init_uring_queue(
 		if (raw == nullptr) {
 			throw std::bad_alloc{};
 		}
-		ring_mem = std::unique_ptr<std::byte[], void (*)(void *)>{raw, std::free};
+		ring_mem.reset(raw);
 		if (io_uring_queue_init_mem(entries, &ring, &params, raw, static_cast<std::size_t>(sz)) < 0) {
 			throw std::runtime_error{"io_uring_queue_init_mem failed"};
 		}
