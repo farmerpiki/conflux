@@ -58,8 +58,8 @@ binaries do not get mistaken for performance data.
 The default matrix is:
 
 - `debug-clang-libcxx` — ASan + UBSan correctness.
-- `debug-gcc-stdcxx` — GCC module compile/test coverage without sanitizers while
-  the GCC 15 sanitizer/module ICE remains relevant.
+- `debug-gcc-stdcxx` — GCC 15 `import std` module compile/test coverage without
+  sanitizers while the GCC 15 sanitizer/module ICE remains relevant.
 - `tsan-clang-libcxx` — TSan correctness.
 - `tsan-gcc-stdcxx` — TSan correctness.
 

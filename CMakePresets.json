@@ -285,15 +285,14 @@
     },
     {
       "name": "debug-gcc-stdcxx",
-      "displayName": "Debug · g++ · libstdc++ (no sanitizers — GCC 15 ICE)",
+      "displayName": "Debug · g++ · libstdc++ · import std (no sanitizers — GCC 15 ICE)",
       "inherits": "gcc-stdcxx",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CONFLUX_ENABLE_ASAN": "OFF",
         "CONFLUX_ENABLE_UBSAN": "OFF",
         "CONFLUX_BUILD_TESTS": "ON",
-        "CONFLUX_BUILD_BENCHMARKS": "OFF",
-        "CONFLUX_USE_IMPORT_STD": "OFF"
+        "CONFLUX_BUILD_BENCHMARKS": "OFF"
       }
     },
     {
