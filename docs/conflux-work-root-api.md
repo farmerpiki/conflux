@@ -190,9 +190,10 @@ primitive for repeated asynchronous values:
 
 ```cpp
 auto [sender, receiver] = work::make_bounded_channel<Row>(64);
-
-if (sender.try_send(std::move(row)) == work::ChannelSendResult::full) {
-    // Apply producer-specific backpressure; the channel never grows past 64.
+auto outcome = sender.try_send(std::move(row));
+while (outcome == work::ChannelSendResult::full) {
+    co_await sender.async_wait_writable();
+    outcome = sender.try_send(std::move(row));
 }
 
 while (auto row = co_await receiver.next()) {
@@ -207,6 +208,13 @@ backpressure policy. Sender handles are copyable and thread-safe. The receiver
 is move-only and permits exactly one outstanding `next()`; a second concurrent
 receive completes with `ChannelErrorCode::concurrent_receive`.
 
+`async_wait_writable()` completes immediately when queue capacity is available
+and otherwise completes after a consumer removes a queued value. The notification
+does not reserve that slot: multi-producer callers must retry `try_send` and wait
+again if another producer wins admission. Closing the channel fails pending
+writable waits with `ChannelErrorCode::closed`; receiver abandonment fails them
+with `ChannelErrorCode::receiver_gone`.
+
 `close()` ends the whole channel normally. `fail(exception_ptr)` ends it with an
 error. Already-queued values are delivered in FIFO order before EOF or the error.
 `try_send(T&&)` moves from its argument only after admission, so `full`, `closed`,
@@ -216,6 +224,9 @@ drops queued values, cancels its pending receive, and makes future sends return
 `receiver_gone`. A dropped/detached `next()` task still owns that receive slot and
 consumes the next value or terminal signal; consumers must not issue another
 `next()` until the previous task settles.
+
+A dropped writable-wait task similarly owns its next capacity notification.
+Producers should await each writable task before issuing another wait.
 
 Every `next()` uses the normal task control-block allocation. Waiter completion
 and coroutine resumption occur after releasing the channel mutex. `stats()`

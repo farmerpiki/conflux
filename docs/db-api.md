@@ -58,6 +58,12 @@ public:
     root::Task<Result> query(std::shared_ptr<std::string const> sql, Params params = {});
     root::Task<Result> query(std::string_view sql, Params params, QueryOptions opts);
 
+    work::BoundedChannelReceiver<Result> async_query_rows(
+        std::string_view sql, Params params = {}, std::size_t capacity = 64);
+    work::BoundedChannelReceiver<Result> async_query_rows(
+        std::shared_ptr<std::string const> sql, Params params = {},
+        std::size_t capacity = 64);
+
     root::Task<void> prepare(std::string_view name, std::string_view sql,
                              std::span<Oid const> param_types = {});
     root::Task<void> prepare(std::string_view name, std::shared_ptr<std::string const> sql,
@@ -79,13 +85,35 @@ public:
 };
 ```
 
-`connect` and all query/prepare operations are coroutine tasks. They must run
-with a current `FileReader` on the owning ring lane. DB failures complete the
-returned task with a `PgError` exception; they do not return `std::expected`.
+`connect` and the task-returning query/prepare operations are coroutine tasks.
+They must run with a current `FileReader` on the owning ring lane. DB failures
+complete returned tasks with a `PgError` exception; they do not return
+`std::expected`. Single-row stream failures use the channel terminal described
+below.
 Query cancellation is best effort through libpq. Use `cancel_inflight(...)` to
 request cancellation of the connection's active operation; a completed query
 keeps its terminal result, and a late provider outcome must not revive cancelled
 caller state. `QueryOptions::deadline` owns per-query timeout behavior.
+
+### Single-row streaming
+
+`async_query_rows(...)` enables libpq single-row mode and returns the framework
+bounded-channel receiver directly. Each channel value is an owning `Result`
+with status `PGRES_SINGLE_TUPLE` and exactly one row. `Result::ok()` is true for
+single-row results. Keep the `Result` alive while using its `Row` or borrowed
+field views.
+
+The capacity is measured in row results and must be positive. When the channel
+is full, the connection pauses `PQgetResult` consumption until the receiver
+removes a queued result; it does not grow a DB-local queue or busy-poll. Normal
+completion produces channel EOF. PostgreSQL and transport failures are delivered
+after any already-queued rows through the channel's normal failure terminal.
+
+The receiver must be consumed and destroyed on the connection's owner lane.
+Destroying it early stops row delivery; Conflux drains the remaining wire result
+before starting the next queued connection operation. The method is unavailable
+while pipeline mode is active. It accepts one statement and has no deadline
+overload; use `cancel_inflight(...)` when an active stream must be cancelled.
 
 ---
 
@@ -247,6 +275,9 @@ public:
 ```
 
 Built-in `Row::as<T>` specializations: `i32`, `i64`, `double`, `bool`, `std::string`, `std::string_view` (borrows from the result). `as<T>` parse failures throw `PgError`; `as_opt<T>` returns `std::nullopt` for SQL NULL or parse failure.
+
+`Result::ok()` accepts `PGRES_SINGLE_TUPLE`, `PGRES_TUPLES_OK`, and
+`PGRES_COMMAND_OK`.
 
 ---
 

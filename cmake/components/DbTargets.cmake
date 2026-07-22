@@ -13,6 +13,7 @@ if(CONFLUX_HAS_DB STREQUAL "true" AND CONFLUX_WANT_DB_POSTGRES)
     )
     target_sources(conflux_pg
         PRIVATE
+            ${CONFLUX_SRC_ROOT}/db/connection_stream.cxx
             ${CONFLUX_SRC_ROOT}/db/result_impl.cxx
     )
     target_link_libraries(conflux_pg

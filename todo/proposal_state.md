@@ -10,7 +10,7 @@ deleted; durable behavior belongs in API and design documentation.
 
 | Area | Record | Gate |
 |---|---|---|
-| Database | `todo/db_remaining.md` | COPY demand or single-row streaming implementation |
+| Database | `todo/db_remaining.md` | COPY demand |
 | io_uring/socket | `todo/io_uring_remaining.md` | Capability, benchmark, or profiling evidence |
 | JSON | `todo/json_remaining.md` | Benchmark, toolchain, or user demand |
 | HTTP client | `docs/http-client-reactor-plan.md` | Persistent-reactor state-machine review |

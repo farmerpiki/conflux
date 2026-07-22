@@ -71,6 +71,9 @@ static_assert(std::same_as<
 static_assert(std::same_as<
 			  decltype(std::declval<conflux::work::BoundedChannelReceiver<int> &>().next()),
 			  conflux::work::root::Task<std::optional<int>>>);
+static_assert(std::same_as<
+			  decltype(std::declval<conflux::work::BoundedChannelSender<int> &>().async_wait_writable()),
+			  conflux::work::root::Task<void>>);
 static_assert(!std::copy_constructible<conflux::work::BoundedChannelReceiver<int>>);
 static_assert(std::copy_constructible<conflux::work::BoundedChannelSender<int>>);
 

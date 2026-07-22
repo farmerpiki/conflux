@@ -128,6 +128,7 @@ arena, string interning, or writer strategy.
 | File mmap setup | Caller performs setup/syscalls | May block on filesystem metadata/page setup | Yes, if caller is a ring thread | Yes through file/static setup path | Avoid in hot handler path unless cached or explicitly acceptable |
 | Socket send/recv task | Ring/task executor | No ordinary caller blocking | Ring thread progresses I/O events; task code must not block | Yes through async/socket API | Yes for non-blocking socket task operations |
 | `BoundedChannelSender<T>::try_send` | Calling producer | No; returns `full` instead of waiting | No; waiting consumer is completed after releasing the channel mutex | Yes through bounded-channel construction | Yes; producers must handle `full`, `closed`, and `receiver_gone` |
+| `BoundedChannelSender<T>::async_wait_writable` | Producer task | Suspends only while the fixed queue is full | No | Yes | Yes; notification does not reserve capacity, so producers retry `try_send` |
 | `BoundedChannelReceiver<T>::next` | Consumer task | Suspends when empty | No | Yes | Yes; one outstanding receive only, and each call allocates a task control block |
 
 HTTP handlers run on the server's `io_uring` ring threads. The framework does

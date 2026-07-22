@@ -71,6 +71,32 @@ std::shared_ptr<Connection> connect_or_skip(
 	ConnectParams const cp{.conninfo = ci, .connect_deadline = std::chrono::seconds{10}};
 	return conflux::file_io::block_on(fx.reader, Connection::connect(cp), std::chrono::seconds{30});
 }
+struct TempQueryDir {
+	std::filesystem::path path{
+		std::filesystem::temp_directory_path()
+		/ std::format("conflux_db_stream_{}", std::chrono::steady_clock::now().time_since_epoch().count())};
+	TempQueryDir() { std::filesystem::create_directories(path); }
+	~TempQueryDir() {
+		std::error_code error;
+		std::filesystem::remove_all(path, error);
+	}
+	TempQueryDir(TempQueryDir const &) = delete;
+	TempQueryDir &operator =(TempQueryDir const &) = delete;
+	TempQueryDir(TempQueryDir &&) = delete;
+	TempQueryDir &operator =(TempQueryDir &&) = delete;
+	void write(
+		std::string_view name,
+		std::string_view sql) const {
+		std::ofstream output{path / std::format("{}.psql", name)};
+		if (!output) {
+			throw std::runtime_error{"query fixture open failed"};
+		}
+		output << sql;
+		if (!output) {
+			throw std::runtime_error{"query fixture write failed"};
+		}
+	}
+};
 
 } // namespace
 TEST_CASE(
@@ -99,6 +125,48 @@ TEST_CASE(
 	char const *enc = ::PQparameterStatus(conn->raw(), "client_encoding");
 	REQUIRE(enc != nullptr);
 	CHECK(std::string_view{enc} == "UTF8");
+}
+
+TEST_CASE(
+	"db: single-row query streams through bounded channel and leaves connection reusable",
+	"[db][integration]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	auto conn = connect_or_skip(*fx, *ci);
+	TempQueryDir const queries;
+	queries.write("rows", "SELECT generate_series(1, 8)::int8 AS v");
+	queries.write("error", "SELECT * FROM conflux_missing_stream_table");
+	QueryCache const cache{queries.path};
+	auto rows_sql = cache.load_or_throw("rows");
+	auto error_sql = cache.load_or_throw("error");
+
+	auto rows = conn->async_query_rows(rows_sql, {}, 1);
+	std::vector<std::int64_t> values;
+	while (auto result = conflux::file_io::block_on(fx->reader, rows.next(), std::chrono::seconds{30})) {
+		REQUIRE(result->ok());
+		REQUIRE(result->status() == PGRES_SINGLE_TUPLE);
+		REQUIRE(result->rows() == 1);
+		values.push_back((*result)[0].as<std::int64_t>(0));
+	}
+	CHECK(values == std::vector<std::int64_t>{1, 2, 3, 4, 5, 6, 7, 8});
+
+	{
+		auto abandoned = conn->async_query_rows(rows_sql, {}, 1);
+		auto first = conflux::file_io::block_on(fx->reader, abandoned.next(), std::chrono::seconds{30});
+		REQUIRE(first);
+		CHECK((*first)[0].as<std::int64_t>(0) == 1);
+	}
+	auto reused = conflux::file_io::block_on(fx->reader, conn->query(rows_sql), std::chrono::seconds{30});
+	CHECK(reused.rows() == 8);
+
+	auto failed = conn->async_query_rows(error_sql, {}, 1);
+	CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, failed.next(), std::chrono::seconds{30}), PgError);
+	auto reused_after_error = conflux::file_io::block_on(fx->reader, conn->query(rows_sql), std::chrono::seconds{30});
+	CHECK(reused_after_error.rows() == 8);
 }
 
 TEST_CASE(

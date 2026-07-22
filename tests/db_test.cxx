@@ -10,6 +10,10 @@ import conflux.pg;
 using namespace conflux::pg;
 namespace root = conflux::work::root;
 
+static_assert(std::same_as<
+			  decltype(std::declval<Connection &>().async_query_rows(std::declval<std::string_view>())),
+			  conflux::work::BoundedChannelReceiver<Result>>);
+
 namespace {
 
 struct TempDir {

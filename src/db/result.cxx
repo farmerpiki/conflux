@@ -124,7 +124,7 @@ public:
 	}
 	[[nodiscard]] bool ok() const noexcept {
 		auto const s = status();
-		return s == PGRES_TUPLES_OK || s == PGRES_COMMAND_OK;
+		return s == PGRES_SINGLE_TUPLE || s == PGRES_TUPLES_OK || s == PGRES_COMMAND_OK;
 	}
 	[[nodiscard]] int rows() const noexcept { return res_ ? ::PQntuples(res_.get()) : 0; }
 	[[nodiscard]] int cols() const noexcept { return res_ ? ::PQnfields(res_.get()) : 0; }

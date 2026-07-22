@@ -35,6 +35,7 @@ inline constexpr std::uint64_t kCancellingOperationGeneration = std::numeric_lim
 namespace detail {
 
 struct ConnectState;
+struct QueryRowsState;
 inline void rstrip_nl_(
 	std::string_view &s) noexcept {
 	while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
@@ -257,6 +258,10 @@ public:
 
 	root::Task<Result> query(std::string_view sql, Params params = {});
 	root::Task<Result> query(std::shared_ptr<std::string const> sql, Params params = {});
+	[[nodiscard]] conflux::work::BoundedChannelReceiver<Result>
+	async_query_rows(std::string_view sql, Params params = {}, std::size_t capacity = 64);
+	[[nodiscard]] conflux::work::BoundedChannelReceiver<Result>
+	async_query_rows(std::shared_ptr<std::string const> sql, Params params = {}, std::size_t capacity = 64);
 
 	root::Task<void> prepare(std::string_view name, std::string_view sql, std::span<Oid const> param_types = {});
 	root::Task<void>
@@ -296,6 +301,16 @@ private:
 	void start_next_();
 
 	void run_query_(std::string const &sql, Params const &params, std::shared_ptr<root::TaskSource<Result>> const &dst);
+	[[nodiscard]] conflux::work::BoundedChannelReceiver<Result>
+	start_query_rows_(std::shared_ptr<std::string const> sql, Params params, std::size_t capacity);
+	void run_query_rows_(
+		std::string const &sql,
+		Params const &params,
+		std::shared_ptr<detail::QueryRowsState> const &state);
+	void after_stream_send_drive_flush_(std::shared_ptr<detail::QueryRowsState> const &state);
+	void drive_stream_consume_loop_(std::shared_ptr<detail::QueryRowsState> const &state);
+	void wait_for_stream_capacity_(std::shared_ptr<detail::QueryRowsState> const &state);
+	void fail_stream_(std::shared_ptr<detail::QueryRowsState> const &state, std::exception_ptr error) noexcept;
 	void run_prepare_(
 		std::string const &name,
 		std::string const &sql,

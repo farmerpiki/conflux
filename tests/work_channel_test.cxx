@@ -50,6 +50,49 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"bounded channel writable wait resumes after queued value is consumed",
+	"[work][channel]") {
+	auto [sender, receiver] = work::make_bounded_channel<int>(1);
+	REQUIRE(sender.try_send(1) == work::ChannelSendResult::sent);
+	auto writable = sender.async_wait_writable();
+	CHECK_FALSE(writable.control().ready());
+	CHECK(root::value(receiver.next()) == std::optional{1});
+	CHECK(writable.control().ready());
+	CHECK(root::blocking_join(std::move(writable)).is_success());
+	CHECK(sender.try_send(2) == work::ChannelSendResult::sent);
+}
+
+TEST_CASE(
+	"bounded channel writable wait reports receiver abandonment",
+	"[work][channel]") {
+	auto [sender, receiver] = work::make_bounded_channel<int>(1);
+	REQUIRE(sender.try_send(1) == work::ChannelSendResult::sent);
+	auto writable = sender.async_wait_writable();
+	receiver = {};
+	auto outcome = root::blocking_join(std::move(writable));
+	REQUIRE(outcome.is_failure());
+	try {
+		std::rethrow_exception(outcome.failure().error);
+		FAIL("receiver abandonment should fail a writable wait");
+	} catch (work::ChannelError const &error) { CHECK(error.code() == work::ChannelErrorCode::receiver_gone); }
+}
+
+TEST_CASE(
+	"bounded channel writable wait reports channel close",
+	"[work][channel]") {
+	auto [sender, receiver] = work::make_bounded_channel<int>(1);
+	REQUIRE(sender.try_send(1) == work::ChannelSendResult::sent);
+	auto writable = sender.async_wait_writable();
+	sender.close();
+	auto outcome = root::blocking_join(std::move(writable));
+	REQUIRE(outcome.is_failure());
+	try {
+		std::rethrow_exception(outcome.failure().error);
+		FAIL("channel close should fail a writable wait");
+	} catch (work::ChannelError const &error) { CHECK(error.code() == work::ChannelErrorCode::closed); }
+}
+
+TEST_CASE(
 	"bounded channel fulfills a waiting receiver without queueing",
 	"[work][channel]") {
 	auto [sender, receiver] = work::make_bounded_channel<std::string>(1);

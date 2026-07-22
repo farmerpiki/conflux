@@ -17,14 +17,19 @@ enum class ChannelSendResult : std::uint8_t {
 enum class ChannelErrorCode : std::uint8_t {
 	concurrent_receive,
 	receiver_gone,
+	closed,
 };
 
 class ChannelError : public std::runtime_error {
 	ChannelErrorCode code_;
 	[[nodiscard]] static char const *message(
 		ChannelErrorCode code) noexcept {
-		return code == ChannelErrorCode::concurrent_receive ? "channel already has a pending receive" :
-															  "channel receiver is gone";
+		switch (code) {
+		case ChannelErrorCode::closed            : return "channel is closed";
+		case ChannelErrorCode::concurrent_receive: return "channel already has a pending receive";
+		case ChannelErrorCode::receiver_gone     : return "channel receiver is gone";
+		}
+		std::unreachable();
 	}
 
 public:
@@ -64,6 +69,7 @@ template<root::work_value T>
 class State {
 	using next_type = std::optional<T>;
 	using source_type = root::TaskSource<next_type>;
+	using writable_source_type = root::TaskSource<void>;
 
 	mutable std::mutex mutex_{};
 	std::unique_ptr<std::optional<T>[]> queue_{};
@@ -75,11 +81,14 @@ class State {
 	bool terminal_{};
 	std::exception_ptr terminal_error_{};
 	std::optional<source_type> waiter_{};
+	std::deque<writable_source_type> writable_waiters_{};
 	BoundedChannelStats stats_{};
 
 	struct TerminalWake {
 		std::optional<source_type> source{};
 		std::exception_ptr error{};
+		std::deque<writable_source_type> writable{};
+		std::exception_ptr writable_error{};
 	};
 
 	[[nodiscard]] TerminalWake set_terminal_locked(
@@ -89,21 +98,30 @@ class State {
 		}
 		terminal_ = true;
 		terminal_error_ = error;
+		TerminalWake wake{
+			.writable = std::move(writable_waiters_),
+			.writable_error = error ? error : std::make_exception_ptr(ChannelError{ChannelErrorCode::closed}),
+		};
 		if (size_ != 0 || !waiter_) {
-			return {};
+			return wake;
 		}
 		++stats_.terminal_reads;
-		return TerminalWake{.source = std::exchange(waiter_, std::nullopt), .error = terminal_error_};
+		wake.source = std::exchange(waiter_, std::nullopt);
+		wake.error = terminal_error_;
+		return wake;
 	}
 	static void complete_terminal(
 		TerminalWake wake) {
-		if (!wake.source) {
-			return;
+		for (auto &source: wake.writable) {
+			[[maybe_unused]] auto const completed = source.try_set_exception(wake.writable_error);
 		}
-		if (wake.error) {
-			(void)wake.source->try_set_exception(std::move(wake.error));
-		} else {
-			(void)wake.source->try_set_value(root::Success<next_type>{std::nullopt});
+		if (wake.source) {
+			if (wake.error) {
+				[[maybe_unused]] auto const completed = wake.source->try_set_exception(std::move(wake.error));
+			} else {
+				[[maybe_unused]] auto const completed =
+					wake.source->try_set_value(root::Success<next_type>{std::nullopt});
+			}
 		}
 	}
 
@@ -195,6 +213,7 @@ public:
 		std::source_location location) {
 		auto [task, source] = root::make_task_source<next_type>({}, location);
 		std::optional<T> value;
+		std::optional<writable_source_type> writable;
 		std::exception_ptr error;
 		bool eof = false;
 		bool concurrent = false;
@@ -209,6 +228,10 @@ public:
 				head_ = (head_ + 1) % capacity_;
 				--size_;
 				++stats_.received;
+				if (!writable_waiters_.empty()) {
+					writable.emplace(std::move(writable_waiters_.front()));
+					writable_waiters_.pop_front();
+				}
 			} else if (terminal_) {
 				error = terminal_error_;
 				eof = !error;
@@ -231,10 +254,40 @@ public:
 		} else {
 			(void)source.try_set_value(root::Success<next_type>{next_type{std::move(*value)}});
 		}
+		if (writable) {
+			[[maybe_unused]] auto const completed = writable->try_set_value(root::Success<void>{});
+		}
+		return std::move(task);
+	}
+	[[nodiscard]] root::Task<void> async_wait_writable(
+		std::source_location location) {
+		auto [task, source] = root::make_task_source<void>({}, location);
+		std::optional<ChannelErrorCode> error;
+		bool writable = false;
+		{
+			std::lock_guard const lock{mutex_};
+			if (!receiver_alive_) {
+				error = ChannelErrorCode::receiver_gone;
+			} else if (terminal_) {
+				error = ChannelErrorCode::closed;
+			} else if (size_ < capacity_) {
+				writable = true;
+			} else {
+				writable_waiters_.push_back(std::move(source));
+				return std::move(task);
+			}
+		}
+		if (error) {
+			[[maybe_unused]] auto const completed =
+				source.try_set_exception(std::make_exception_ptr(ChannelError{*error}));
+		} else if (writable) {
+			[[maybe_unused]] auto const completed = source.try_set_value(root::Success<void>{});
+		}
 		return std::move(task);
 	}
 	void abandon_receiver() {
 		std::optional<source_type> waiter;
+		std::deque<writable_source_type> writable;
 		{
 			std::lock_guard const lock{mutex_};
 			if (!receiver_alive_) {
@@ -248,10 +301,15 @@ public:
 			head_ = 0;
 			size_ = 0;
 			waiter = std::exchange(waiter_, std::nullopt);
+			writable = std::move(writable_waiters_);
 		}
 		// Destroying the moved TaskSource outside the channel mutex commits the
 		// root task's standard `abandoned` cancellation outcome.
 		waiter.reset();
+		for (auto &source: writable) {
+			[[maybe_unused]] auto const completed =
+				source.try_set_exception(std::make_exception_ptr(ChannelError{ChannelErrorCode::receiver_gone}));
+		}
 	}
 	[[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
 	[[nodiscard]] std::size_t size() const {
@@ -327,6 +385,13 @@ public:
 	[[nodiscard]] ChannelSendResult try_send(
 		T &&value) {
 		return state_ ? state_->try_send(std::move(value)) : ChannelSendResult::closed;
+	}
+	[[nodiscard]] root::Task<void> async_wait_writable(
+		std::source_location location = std::source_location::current()) {
+		if (!state_) {
+			return root::make_error_task<void>(ChannelError{ChannelErrorCode::closed}, {}, location);
+		}
+		return state_->async_wait_writable(location);
 	}
 	void close() {
 		if (state_) {
