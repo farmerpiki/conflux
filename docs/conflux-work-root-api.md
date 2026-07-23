@@ -45,6 +45,18 @@ It provides `try_make_uring_executor(UringExecutorOptions)` and
 `UringExecutor::async_submit(fn)`, where `fn` is invoked on the ring-owner thread
 as `Task<T> fn(UringExecutorContext&)`. The context exposes the owned ring,
 completion table, user-data encoder, and `RingLane` for domain-specific adapters.
+The same module provides `sync_pump_uring_until(...)` and
+`sync_wait_uring_task(...)` for temporary owner-thread wait bridges.
+`sync_wait_uring_task(...)` accepts either `Task<T>` or `JoinTask<T>`.
+`UringTaskWaitOptions::wait_budget` bounds the initial wait. For `JoinTask<T>`,
+budget exhaustion requests cancellation and continues pumping for
+`cleanup_budget` (five seconds by default) until terminal completion is
+observed. The timeout is reported only after the strict task has been consumed.
+If cleanup cannot reach terminal completion within that bound, the process
+terminates rather than returning while kernel I/O may still reference caller
+storage. A task that was already cancelled reports `CancelledError` with its
+original `CancelReason`. Ordinary `Task<T>` retains its documented auto-detach
+behavior on a wait failure.
 Shutdown is cooperative: `stop()`, `join()`, and destruction may wait for
 admitted tasks and providers to observe cancellation and release their completion
 slots. Blocking or CPU-heavy work still belongs on `WorkPool`, not on the ring
@@ -509,6 +521,7 @@ Strict join and dropped-outcome helpers:
 - `require_join(Task<T>&&) -> JoinTask<T>` wraps a task in the strict RAII variant
 - `spawn(fn, loc = current) -> Task<T>` calls a `fn` that returns `Task<T>` and records the spawn location; dropped tasks auto-detach
 - `spawn_strict(fn, loc = current) -> JoinTask<T>` records the spawn location and terminates on dropped live strict task
+- `into_join_handle(JoinTask<T>&&) -> TaskJoinHandle<T>` transfers strict ownership without an auto-detaching intermediate owner
 - `JoinTask<T>::detach_to_task() && -> Task<T>` downgrades strict ownership to auto-detach task ownership
 - `set_dropped_outcome_sink(fn)` installs a process-wide sink called as `fn(std::source_location, OutcomeKind, std::exception_ptr)` for dropped failure/cancelled outcomes
 

@@ -722,6 +722,15 @@ TEST_CASE(
 	CHECK(val11 == 11);
 }
 TEST_CASE(
+	"work.root: strict task transfers directly to join handle",
+	"[work.root]") {
+	auto [task, src] = root::make_task_source<int>();
+	auto strict = root::require_join(std::move(task));
+	auto handle = root::into_join_handle(std::move(strict));
+	REQUIRE(src.try_set_value(root::Success<int>{12}));
+	CHECK(root::value(std::move(handle)) == 12);
+}
+TEST_CASE(
 	"work.root: posted join handle enforces capability",
 	"[work.root]") {
 	OwnerCap owner{};

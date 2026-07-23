@@ -429,6 +429,8 @@ template<work_value T>
 class JoinTask {
 	Task<T> inner_{};
 	std::source_location origin_{};
+	template<work_value U>
+	friend BasicJoinHandle<U, ControlCategory::task> into_join_handle(JoinTask<U> &&) noexcept;
 
 public:
 	using value_type = T;
@@ -982,6 +984,11 @@ template<work_value T, ControlCategory C>
 [[nodiscard]] BasicJoinHandle<T, C> into_join_handle(
 	BasicResult<T, C> &&result) noexcept {
 	return BasicJoinHandle<T, C>::adopt(std::move(result));
+}
+template<work_value T>
+[[nodiscard]] TaskJoinHandle<T> into_join_handle(
+	JoinTask<T> &&task) noexcept {
+	return TaskJoinHandle<T>::adopt(std::move(task.inner_));
 }
 template<progress_capability Owner>
 [[nodiscard]] bool can_join(

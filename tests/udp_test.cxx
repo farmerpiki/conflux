@@ -12,6 +12,7 @@ import conflux.types;
 import conflux.uring.completion;
 import conflux.work;
 import conflux.socket_io;
+import conflux.socket_io.blocking;
 import conflux.socket_io.coro;
 using conflux::IoError;
 using conflux::uring::CompletionTable;
@@ -31,78 +32,6 @@ constexpr std::uint64_t pack_ud(
 	std::uint32_t slot,
 	std::uint32_t gen) noexcept {
 	return (static_cast<std::uint64_t>(gen) << 32U) | slot;
-}
-template<typename T>
-T block_on_ring(
-	::io_uring *ring,
-	CompletionTable &completions,
-	conflux::work::root::Task<T> task,
-	std::chrono::milliseconds budget = std::chrono::seconds{5}) {
-	using namespace conflux::work::root;
-	struct Slot {
-		std::atomic_flag done{};
-		std::exception_ptr err{};
-		[[no_unique_address]] std::conditional_t<std::is_void_v<T>, std::monostate, std::optional<T>> value{};
-	};
-	auto slot = std::make_shared<Slot>();
-	auto jh = std::make_shared<TaskJoinHandle<T>>(into_join_handle(std::move(task)));
-	jh->control().set_on_ready_or_run([slot, jh]() noexcept {
-		try {
-			auto outcome = blocking_join(std::move(*jh));
-			if (outcome.is_failure()) {
-				slot->err = std::move(outcome).failure().error;
-			} else if (outcome.is_cancelled()) {
-				slot->err = make_exception_ptr(std::runtime_error{"task cancelled"});
-			} else if constexpr (!std::is_void_v<T>) {
-				slot->value.emplace(std::move(outcome).success().value);
-			}
-		} catch (...) { slot->err = std::current_exception(); }
-		slot->done.test_and_set(std::memory_order_release);
-	});
-	auto const deadline = std::chrono::steady_clock::now() + budget;
-	while (!slot->done.test(std::memory_order_acquire)) {
-		::io_uring_cqe *cqe = nullptr;
-		__kernel_timespec ts{.tv_sec = 1, .tv_nsec = 0};
-		int const rc = ::io_uring_submit_and_wait_timeout(ring, &cqe, 1, &ts, nullptr);
-		if (rc == -ETIME) {
-			if (std::chrono::steady_clock::now() > deadline) {
-				throw std::runtime_error{"block_on_ring: budget exhausted"};
-			}
-			continue;
-		}
-		if (rc == -EINTR) {
-			continue;
-		}
-		if (rc >= 0 && cqe == nullptr) {
-			continue;
-		}
-		std::array<::io_uring_cqe *, 32> batch{};
-		for (;;) {
-			unsigned const n = ::io_uring_peek_batch_cqe(ring, batch.data(), 32u);
-			if (n == 0) {
-				break;
-			}
-			for (unsigned i = 0; i < n; ++i) {
-				auto const *c = batch[static_cast<std::size_t>(i)];
-				auto ud = c->user_data;
-				completions.dispatch(
-					static_cast<std::uint32_t>(ud & 0xFFFFFFFFU),
-					static_cast<std::uint32_t>(ud >> 32U),
-					c->res,
-					conflux::uring::CqeFlags{c->flags});
-			}
-			::io_uring_cq_advance(ring, n);
-			if (slot->done.test(std::memory_order_acquire)) {
-				break;
-			}
-		}
-	}
-	if (slot->err) {
-		rethrow_exception(slot->err);
-	}
-	if constexpr (!std::is_void_v<T>) {
-		return std::move(*slot->value);
-	}
 }
 struct RingFixture {
 	::io_uring ring{};
@@ -132,17 +61,11 @@ struct RingFixture {
 	RingFixture &operator =(RingFixture const &) = delete;
 	RingFixture(RingFixture &&) = delete;
 	RingFixture &operator =(RingFixture &&) = delete;
-	template<typename T>
-	T run(
-		conflux::work::root::Task<T> task,
+	template<class Task>
+	typename Task::value_type run(
+		Task task,
 		std::chrono::milliseconds budget = std::chrono::seconds{5}) {
-		return block_on_ring(&ring, completions, std::move(task), budget);
-	}
-	template<typename T>
-	T run(
-		conflux::work::root::JoinTask<T> task,
-		std::chrono::milliseconds budget = std::chrono::seconds{5}) {
-		return block_on_ring(&ring, completions, std::move(task).detach_to_task(), budget);
+		return sync_wait_socket_task(task_ring, std::move(task), budget);
 	}
 };
 std::unique_ptr<RingFixture> require_ring_fixture(

@@ -90,65 +90,36 @@ void pump_until(
 	if (driver_detail::tls_blocking_pump_forbidden) {
 		throw std::logic_error{"conflux.file_io: blocking pump is not allowed on this executor thread"};
 	}
-	auto *ring = reader.ring();
-	auto *completions = reader.completions();
-	auto const deadline = budget ? std::make_optional(std::chrono::steady_clock::now() + *budget) : std::nullopt;
-	while (!done.test(std::memory_order_acquire)) {
-		::io_uring_cqe *cqe = nullptr;
-		int rc = 0;
-		if (deadline) {
-			auto const now = std::chrono::steady_clock::now();
-			if (now >= *deadline) {
-				throw PumpTimeout{};
-			}
-			auto const remaining_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - now);
-			auto const wait_ns =
-				std::min(remaining_ns, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds{1}));
-			__kernel_timespec ts{
-				.tv_sec = static_cast<__kernel_time64_t>(wait_ns.count() / 1'000'000'000),
-				.tv_nsec = wait_ns.count() % 1'000'000'000};
-			rc = ::io_uring_submit_and_wait_timeout(ring, &cqe, 1, &ts, nullptr);
-			if (rc == -ETIME) {
-				if (std::chrono::steady_clock::now() >= *deadline) {
-					throw PumpTimeout{};
-				}
-				continue;
-			}
-		} else {
-			rc = ::io_uring_submit_and_wait(ring, 1);
-			if (rc >= 0) {
-				rc = ::io_uring_peek_cqe(ring, &cqe);
-			}
-		}
-		if (rc == -EINTR || rc == -EAGAIN) {
-			continue;
-		}
-		// io_uring_submit_and_wait may report submitted SQEs while no CQE is
-		// immediately visible to peek_cqe yet. Treat as transient and keep
-		// pumping instead of surfacing a hard failure.
-		if (rc >= 0 && cqe == nullptr) {
-			continue;
-		}
-		if (rc < 0 || cqe == nullptr) {
-			throw std::runtime_error{std::format("conflux.file_io: submit_and_wait rc={}", rc)};
-		}
-		std::array<::io_uring_cqe *, 32> batch{};
-		for (;;) {
-			unsigned const n = ::io_uring_peek_batch_cqe(ring, batch.data(), static_cast<unsigned>(batch.size()));
-			if (n == 0) {
-				break;
-			}
-			for (unsigned i = 0; i < n; ++i) {
-				auto const *c = batch[static_cast<std::size_t>(i)];
-				auto [slot, gen] = decode(c->user_data);
-				completions->dispatch(slot, gen, c->res, conflux::uring::CqeFlags{c->flags});
-			}
-			::io_uring_cq_advance(ring, n);
-			if (done.test(std::memory_order_acquire)) {
-				break;
-			}
-		}
+	auto is_done = [&done] noexcept { return done.test(std::memory_order_acquire); };
+	auto result =
+		conflux::work::sync_pump_uring_until(*reader.ring(), *reader.completions(), is_done, budget, std::move(decode));
+	if (result.stop == conflux::work::UringPumpStop::budget_exhausted) {
+		throw PumpTimeout{};
 	}
+	if (result.stop == conflux::work::UringPumpStop::ring_error) {
+		throw std::system_error{
+			std::error_code{-result.rc, std::generic_category()},
+			"conflux.file_io: io_uring pump"
+        };
+	}
+}
+template<typename T, class Task, typename Decode>
+T block_on_impl(
+	FileReader &reader,
+	Task task,
+	std::optional<std::chrono::milliseconds> budget,
+	Decode decode) {
+	if (driver_detail::tls_blocking_pump_forbidden) {
+		throw std::logic_error{"conflux.file_io: blocking pump is not allowed on this executor thread"};
+	}
+	try {
+		return conflux::work::sync_wait_uring_task(
+			*reader.ring(),
+			*reader.completions(),
+			std::move(task),
+			conflux::work::UringTaskWaitOptions{.wait_budget = budget},
+			std::move(decode));
+	} catch (conflux::work::UringTaskWaitTimeout const &) { throw PumpTimeout{}; }
 }
 export template<typename T, typename Decode = DefaultUdDecoder>
 T block_on(
@@ -156,34 +127,7 @@ T block_on(
 	conflux::work::root::Task<T> task,
 	std::optional<std::chrono::milliseconds> budget = std::nullopt,
 	Decode decode = {}) {
-	using namespace conflux::work::root;
-	struct Slot {
-		std::atomic_flag done{};
-		std::exception_ptr err{};
-		[[no_unique_address]] std::conditional_t<std::is_void_v<T>, std::monostate, std::optional<T>> value{};
-	};
-	auto slot = std::make_shared<Slot>();
-	auto jh = std::shared_ptr<TaskJoinHandle<T>>{new TaskJoinHandle<T>(into_join_handle(std::move(task)))};
-	jh->control().set_on_ready_or_run([slot, jh]() noexcept {
-		try {
-			auto outcome = blocking_join(std::move(*jh));
-			if (outcome.is_failure()) {
-				slot->err = std::move(outcome).failure().error;
-			} else if (outcome.is_cancelled()) {
-				slot->err = std::make_exception_ptr(conflux::work::Cancelled{});
-			} else if constexpr (!std::is_void_v<T>) {
-				slot->value.emplace(std::move(outcome).success().value);
-			}
-		} catch (...) { slot->err = std::current_exception(); }
-		slot->done.test_and_set(std::memory_order_release);
-	});
-	pump_until(reader, slot->done, budget, std::move(decode));
-	if (slot->err) {
-		std::rethrow_exception(slot->err);
-	}
-	if constexpr (!std::is_void_v<T>) {
-		return std::move(*slot->value);
-	}
+	return block_on_impl<T>(reader, std::move(task), budget, std::move(decode));
 }
 export template<typename T, typename Decode = DefaultUdDecoder>
 T block_on(
@@ -191,7 +135,7 @@ T block_on(
 	conflux::work::root::JoinTask<T> task,
 	std::optional<std::chrono::milliseconds> budget = std::nullopt,
 	Decode decode = {}) {
-	return block_on(reader, std::move(task).detach_to_task(), budget, std::move(decode));
+	return block_on_impl<T>(reader, std::move(task), budget, std::move(decode));
 }
 template<class T>
 concept file_io_root_task_result = requires {

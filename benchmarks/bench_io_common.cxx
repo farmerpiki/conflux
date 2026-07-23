@@ -9,6 +9,7 @@ export module bench_io_common;
 import std;
 import conflux.types;
 import conflux.work;
+import conflux.work.uring_executor;
 import conflux.file_io;
 import bench_common;
 
@@ -109,9 +110,9 @@ struct BenchJoinSlot {
 	[[no_unique_address]] std::conditional_t<std::is_void_v<T>, std::monostate, std::optional<T>> value{};
 };
 
-export template<typename T>
-void bench_install_join(
-	conflux::work::root::Task<T> task,
+template<typename T, class Task>
+void bench_install_join_impl(
+	Task task,
 	std::shared_ptr<BenchJoinSlot<T>> slot) {
 	namespace root = conflux::work::root;
 	auto handle = std::make_shared<root::TaskJoinHandle<T>>(root::into_join_handle(std::move(task)));
@@ -132,46 +133,27 @@ void bench_install_join(
 
 export template<typename T>
 void bench_install_join(
+	conflux::work::root::Task<T> task,
+	std::shared_ptr<BenchJoinSlot<T>> slot) {
+	bench_install_join_impl<T>(std::move(task), std::move(slot));
+}
+
+export template<typename T>
+void bench_install_join(
 	conflux::work::root::JoinTask<T> task,
 	std::shared_ptr<BenchJoinSlot<T>> slot) {
-	bench_install_join(std::move(task).detach_to_task(), std::move(slot));
+	bench_install_join_impl<T>(std::move(task), std::move(slot));
 }
 
 export inline void bench_pump_until_count(
 	conflux::file_io::FileReader &reader,
 	std::atomic<std::size_t> &done,
 	std::size_t target) {
-	auto *ring = reader.ring();
-	auto *completions = reader.completions();
-	while (done.load(std::memory_order_acquire) < target) {
-		::io_uring_cqe *cqe = nullptr;
-		int rc = ::io_uring_submit_and_wait(ring, 1);
-		if (rc >= 0) {
-			rc = ::io_uring_peek_cqe(ring, &cqe);
-		}
-		if (rc == -EINTR || rc == -EAGAIN || (rc >= 0 && cqe == nullptr)) {
-			continue;
-		}
-		if (rc < 0 || cqe == nullptr) {
-			throw std::runtime_error{std::format("submit_and_wait rc={}", rc)};
-		}
-		std::array<::io_uring_cqe *, 64> batch{};
-		for (;;) {
-			unsigned const n = ::io_uring_peek_batch_cqe(ring, batch.data(), static_cast<unsigned>(batch.size()));
-			if (n == 0) {
-				break;
-			}
-			for (unsigned i = 0; i < n; ++i) {
-				auto const *c = batch[static_cast<std::size_t>(i)];
-				auto const slot = static_cast<std::uint32_t>(c->user_data & 0xFFFFFFFFU);
-				auto const gen = static_cast<std::uint32_t>(c->user_data >> 32U);
-				completions->dispatch(slot, gen, c->res, conflux::uring::CqeFlags{c->flags});
-			}
-			::io_uring_cq_advance(ring, n);
-			if (done.load(std::memory_order_acquire) >= target) {
-				break;
-			}
-		}
+	auto complete = [&done, target] noexcept { return done.load(std::memory_order_acquire) >= target; };
+	auto result =
+		conflux::work::sync_pump_uring_until(*reader.ring(), *reader.completions(), complete, std::chrono::seconds{30});
+	if (result.stop != conflux::work::UringPumpStop::completed) {
+		std::terminate();
 	}
 }
 
@@ -180,33 +162,14 @@ export inline void bench_dispatch_cqes(
 	conflux::uring::CompletionTable &completions,
 	std::size_t expected) {
 	std::size_t completed = 0;
-	while (completed < expected) {
-		::io_uring_cqe *cqe = nullptr;
-		int rc = ::io_uring_submit_and_wait(&ring, 1);
-		if (rc >= 0) {
-			rc = ::io_uring_peek_cqe(&ring, &cqe);
-		}
-		if (rc == -EINTR || rc == -EAGAIN || (rc >= 0 && cqe == nullptr)) {
-			continue;
-		}
-		if (rc < 0 || cqe == nullptr) {
-			throw std::runtime_error{std::format("submit_and_wait rc={}", rc)};
-		}
-		std::array<::io_uring_cqe *, 128> batch{};
-		for (;;) {
-			unsigned const n = ::io_uring_peek_batch_cqe(&ring, batch.data(), static_cast<unsigned>(batch.size()));
-			if (n == 0) {
-				break;
-			}
-			for (unsigned i = 0; i < n; ++i) {
-				auto const *c = batch[static_cast<std::size_t>(i)];
-				auto const slot = static_cast<std::uint32_t>(c->user_data & 0xFFFFFFFFU);
-				auto const gen = static_cast<std::uint32_t>(c->user_data >> 32U);
-				completions.dispatch(slot, gen, c->res, conflux::uring::CqeFlags{c->flags});
-			}
-			::io_uring_cq_advance(&ring, n);
-			completed += n;
-		}
+	auto complete = [&completed, expected] noexcept { return completed >= expected; };
+	auto decode = [&completed](std::uint64_t user_data) noexcept {
+		++completed;
+		return conflux::work::UringCompletionDecoder{}(user_data);
+	};
+	auto result = conflux::work::sync_pump_uring_until(ring, completions, complete, std::chrono::seconds{30}, decode);
+	if (result.stop != conflux::work::UringPumpStop::completed) {
+		std::terminate();
 	}
 }
 
@@ -214,11 +177,23 @@ export inline void bench_drain_raw_cqes(
 	::io_uring &ring,
 	std::size_t expected) {
 	std::size_t completed = 0;
+	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
 	while (completed < expected) {
 		::io_uring_cqe *cqe = nullptr;
-		int rc = ::io_uring_submit_and_wait(&ring, 1);
+		auto const now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			throw std::runtime_error{"raw CQE drain budget exhausted"};
+		}
+		auto const remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+		__kernel_timespec ts{
+			.tv_sec = static_cast<__kernel_time64_t>(remaining.count() / 1'000'000'000),
+			.tv_nsec = remaining.count() % 1'000'000'000};
+		int rc = ::io_uring_submit_and_wait_timeout(&ring, &cqe, 1, &ts, nullptr);
 		if (rc == -EINTR) {
 			continue;
+		}
+		if (rc == -ETIME) {
+			throw std::runtime_error{"raw CQE drain budget exhausted"};
 		}
 		if (rc >= 0) {
 			rc = ::io_uring_peek_cqe(&ring, &cqe);

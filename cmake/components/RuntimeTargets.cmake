@@ -161,6 +161,7 @@ target_link_libraries(conflux_socket_io
     PUBLIC  conflux_types
     PUBLIC  conflux_uring
     PUBLIC  conflux_work
+    PUBLIC  conflux_work_uring_executor
 )
 
 endif() # CONFLUX_WANT_SOCKET_IO

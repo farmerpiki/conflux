@@ -52,3 +52,12 @@ Timeouts are explicit operations such as `async_timeout(...)`,
 `async_link_timeout(...)`, `async_timeout_remove(...)`, and
 `async_timeout_update(...)`, or caller-owned deadline/race logic around the
 returned task. Ordinary file reads do not carry a hidden per-read deadline.
+
+The synchronous file and socket wait bridges preserve strict task ownership.
+When their outer wait budget expires for a `JoinTask`, they request cancellation
+and continue pumping until the task reaches CQE-backed terminal completion.
+Only then do they throw their timeout exception. Cleanup has a fixed five-second
+default bound; failure to establish terminal completion within that bound
+terminates instead of returning while caller storage may still be registered
+with the kernel. Prefer operation-level linked timeouts when timeout is an
+expected application result; the outer budget is a bounded wait watchdog.

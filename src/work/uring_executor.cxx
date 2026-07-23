@@ -33,6 +33,200 @@ export enum class UringExecutorState {
 	failed,
 };
 
+export enum class UringPumpStop {
+	completed,
+	budget_exhausted,
+	ring_error,
+};
+
+export struct UringPumpResult {
+	UringPumpStop stop = UringPumpStop::completed;
+	int rc = 0;
+};
+
+export struct UringTaskWaitOptions {
+	std::optional<std::chrono::milliseconds> wait_budget = std::nullopt;
+	std::chrono::milliseconds cleanup_budget = std::chrono::seconds{5};
+};
+
+export class UringTaskWaitTimeout final : public std::runtime_error {
+public:
+	UringTaskWaitTimeout()
+		: std::runtime_error{"conflux.work.uring_executor: task wait budget exhausted"} {}
+};
+
+export struct UringCompletionDecoder {
+	[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> operator ()(
+		std::uint64_t user_data) const noexcept {
+		return {static_cast<std::uint32_t>(user_data & 0xFFFFFFFFULL), static_cast<std::uint32_t>(user_data >> 32U)};
+	}
+};
+
+namespace uring_wait_detail {
+
+template<class Done, class Decode>
+[[nodiscard]] UringPumpResult pump_until_deadline(
+	::io_uring &ring,
+	conflux::uring::CompletionTable &completions,
+	Done &done,
+	std::optional<std::chrono::steady_clock::time_point> deadline,
+	Decode &decode) {
+	while (!std::invoke(done)) {
+		::io_uring_cqe *cqe = nullptr;
+		int rc = 0;
+		if (deadline) {
+			auto const now = std::chrono::steady_clock::now();
+			if (now >= *deadline) {
+				return {.stop = UringPumpStop::budget_exhausted};
+			}
+			auto const remaining_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - now);
+			auto const wait_ns =
+				std::min(remaining_ns, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds{1}));
+			__kernel_timespec ts{
+				.tv_sec = static_cast<__kernel_time64_t>(wait_ns.count() / 1'000'000'000),
+				.tv_nsec = wait_ns.count() % 1'000'000'000};
+			rc = ::io_uring_submit_and_wait_timeout(&ring, &cqe, 1, &ts, nullptr);
+			if (rc == -ETIME) {
+				continue;
+			}
+		} else {
+			rc = ::io_uring_submit_and_wait(&ring, 1);
+			if (rc >= 0) {
+				rc = ::io_uring_peek_cqe(&ring, &cqe);
+			}
+		}
+		if (rc == -EINTR || rc == -EAGAIN) {
+			continue;
+		}
+		if (rc >= 0 && cqe == nullptr) {
+			continue;
+		}
+		if (rc < 0 || cqe == nullptr) {
+			return {.stop = UringPumpStop::ring_error, .rc = rc};
+		}
+		std::array<::io_uring_cqe *, 32> batch{};
+		for (;;) {
+			unsigned const n = ::io_uring_peek_batch_cqe(&ring, batch.data(), static_cast<unsigned>(batch.size()));
+			if (n == 0) {
+				break;
+			}
+			for (unsigned i = 0; i < n; ++i) {
+				auto const *item = batch[static_cast<std::size_t>(i)];
+				auto [slot, gen] = std::invoke(decode, item->user_data);
+				completions.dispatch(slot, gen, item->res, conflux::uring::CqeFlags{item->flags});
+			}
+			::io_uring_cq_advance(&ring, n);
+			if (std::invoke(done)) {
+				break;
+			}
+		}
+	}
+	return {};
+}
+
+[[noreturn]] inline void raise_pump_failure(
+	UringPumpResult result) {
+	if (result.stop == UringPumpStop::budget_exhausted) {
+		throw UringTaskWaitTimeout{};
+	}
+	throw std::system_error{
+		std::error_code{-result.rc, std::generic_category()},
+		"conflux.work.uring_executor: io_uring task pump"
+    };
+}
+
+template<root::work_value T>
+T unwrap_outcome(
+	root::Outcome<T> outcome) {
+	if (outcome.is_failure()) {
+		std::rethrow_exception(std::move(outcome).failure().error);
+	}
+	if (outcome.is_cancelled()) {
+		throw root::CancelledError{outcome.cancelled().reason};
+	}
+	if constexpr (!std::is_void_v<T>) {
+		return std::move(outcome).success().value;
+	}
+}
+
+template<root::work_value T, class Decode>
+T sync_wait_strict_task(
+	::io_uring &ring,
+	conflux::uring::CompletionTable &completions,
+	root::JoinTask<T> task,
+	UringTaskWaitOptions options,
+	Decode decode) {
+	auto control = task.control();
+	auto done = [&control] noexcept { return control.ready(); };
+	auto result = pump_until_deadline(
+		ring,
+		completions,
+		done,
+		options.wait_budget ? std::make_optional(std::chrono::steady_clock::now() + *options.wait_budget) :
+							  std::nullopt,
+		decode);
+	if (result.stop == UringPumpStop::completed) {
+		return unwrap_outcome(root::blocking_join(root::into_join_handle(std::move(task))));
+	}
+	auto const reason =
+		result.stop == UringPumpStop::budget_exhausted ? root::CancelReason::deadline : root::CancelReason::shutdown;
+	{ auto _ = control.request_cancel(reason); }
+	auto cleanup = pump_until_deadline(
+		ring,
+		completions,
+		done,
+		std::make_optional(std::chrono::steady_clock::now() + options.cleanup_budget),
+		decode);
+	if (cleanup.stop != UringPumpStop::completed) {
+		std::terminate();
+	}
+	{ auto _ = root::blocking_join(root::into_join_handle(std::move(task))); }
+	raise_pump_failure(result);
+}
+
+} // namespace uring_wait_detail
+
+export template<class Done, class Decode = UringCompletionDecoder>
+[[nodiscard]] UringPumpResult sync_pump_uring_until(
+	::io_uring &ring,
+	conflux::uring::CompletionTable &completions,
+	Done done,
+	std::optional<std::chrono::milliseconds> budget = std::nullopt,
+	Decode decode = {}) {
+	return uring_wait_detail::pump_until_deadline(
+		ring,
+		completions,
+		done,
+		budget ? std::make_optional(std::chrono::steady_clock::now() + *budget) : std::nullopt,
+		decode);
+}
+
+export template<root::work_value T, class Decode = UringCompletionDecoder>
+T sync_wait_uring_task(
+	::io_uring &ring,
+	conflux::uring::CompletionTable &completions,
+	root::Task<T> task,
+	UringTaskWaitOptions options = {},
+	Decode decode = {}) {
+	auto control = task.control();
+	auto done = [&control] noexcept { return control.ready(); };
+	auto result = sync_pump_uring_until(ring, completions, done, options.wait_budget, std::move(decode));
+	if (result.stop != UringPumpStop::completed) {
+		uring_wait_detail::raise_pump_failure(result);
+	}
+	return uring_wait_detail::unwrap_outcome(root::blocking_join(std::move(task)));
+}
+
+export template<root::work_value T, class Decode = UringCompletionDecoder>
+T sync_wait_uring_task(
+	::io_uring &ring,
+	conflux::uring::CompletionTable &completions,
+	root::JoinTask<T> task,
+	UringTaskWaitOptions options = {},
+	Decode decode = {}) {
+	return uring_wait_detail::sync_wait_strict_task<T>(ring, completions, std::move(task), options, std::move(decode));
+}
+
 namespace uring_executor_detail {
 
 inline constexpr std::uint32_t kExecutorSlot = std::numeric_limits<std::uint32_t>::max();
