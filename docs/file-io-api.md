@@ -61,3 +61,6 @@ default bound; failure to establish terminal completion within that bound
 terminates instead of returning while caller storage may still be registered
 with the kernel. Prefer operation-level linked timeouts when timeout is an
 expected application result; the outer budget is a bounded wait watchdog.
+These bridges translate task cancellation to `conflux::work::Cancelled`; the
+lower-level `sync_wait_uring_task(...)` retains `root::CancelledError` and its
+`CancelReason`.

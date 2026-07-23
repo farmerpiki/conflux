@@ -19,6 +19,7 @@ import conflux.file_io.reader;
 import conflux.file_io.iopoll;
 import conflux.file_io.driver;
 import conflux.file_io_sync;
+import conflux.work;
 import conflux.work.root;
 
 using conflux::uring::CompletionTable;
@@ -124,6 +125,24 @@ struct TempFile {
 };
 
 } // namespace
+TEST_CASE(
+	"file_io: block_on translates task cancellation",
+	"[file_io][uring][cancel]") {
+	auto fx = require_ring_fixture();
+
+	auto [task, source] = conflux::work::root::make_task_source<int>();
+	REQUIRE(source.try_set_cancelled(conflux::work::root::CancelReason::requested));
+	CHECK_THROWS_AS(
+		conflux::file_io::block_on(fx->reader, std::move(task), std::chrono::seconds{1}),
+		conflux::work::Cancelled);
+
+	auto [strict_task, strict_source] = conflux::work::root::make_task_source<int>();
+	auto strict = conflux::work::root::require_join(std::move(strict_task));
+	REQUIRE(strict_source.try_set_cancelled(conflux::work::root::CancelReason::requested));
+	CHECK_THROWS_AS(
+		conflux::file_io::block_on(fx->reader, std::move(strict), std::chrono::seconds{1}),
+		conflux::work::Cancelled);
+}
 TEST_CASE(
 	"file_io: readv_into scatter-reads into multiple buffers",
 	"[file_io][uring]") {

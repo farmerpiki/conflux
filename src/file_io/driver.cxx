@@ -119,6 +119,8 @@ T block_on_impl(
 			std::move(task),
 			conflux::work::UringTaskWaitOptions{.wait_budget = budget},
 			std::move(decode));
+	} catch (conflux::work::root::CancelledError const &) {
+		throw conflux::work::Cancelled{};
 	} catch (conflux::work::UringTaskWaitTimeout const &) { throw PumpTimeout{}; }
 }
 export template<typename T, typename Decode = DefaultUdDecoder>
