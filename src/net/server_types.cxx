@@ -1936,7 +1936,10 @@ template<typename>
 class CloneableFunction;
 template<typename R, typename... Args>
 class CloneableFunction<R(Args...)> {
-	static constexpr std::size_t kInlineBytes = 32;
+	// The surrounding object is already 64 bytes on supported ABIs because this
+	// storage is maximally aligned. Forty bytes keeps that cache-line footprint
+	// while covering an eight-byte vptr plus a common 32-byte handler capture.
+	static constexpr std::size_t kInlineBytes = 40;
 
 	struct Concept {
 		virtual ~Concept() = default;
@@ -1989,6 +1992,16 @@ class CloneableFunction<R(Args...)> {
 			new (dst) InlineModel(std::move(fn));
 		}
 	};
+	struct InlineBudgetProbe {
+		alignas(void *) std::array<std::byte, 32> capture{};
+
+		R operator ()(
+			Args...) {
+			std::unreachable();
+		}
+	};
+	static_assert(sizeof(InlineModel<InlineBudgetProbe>) <= kInlineBytes);
+
 	std::unique_ptr<Concept> fn_{};
 	alignas(std::max_align_t) std::byte inline_storage_[kInlineBytes]{};
 	InlineConcept *inline_fn_{};
@@ -2071,5 +2084,7 @@ public:
 		return target()->invoke(std::forward<Args>(args)...);
 	}
 };
+
+static_assert(sizeof(CloneableFunction<void()>) <= 64);
 
 } // namespace conflux::http

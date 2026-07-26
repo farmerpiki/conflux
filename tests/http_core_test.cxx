@@ -183,6 +183,34 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"http core: cloneable function supports common 32-byte captures",
+	"[http.core]") {
+	struct CommonHandlerCapture {
+		std::shared_ptr<int> calls;
+		std::string_view prefix;
+
+		int operator ()(
+			int increment) const {
+			*calls += increment;
+			return static_cast<int>(prefix.size()) + *calls;
+		}
+	};
+	static_assert(sizeof(CommonHandlerCapture) == 32);
+
+	auto calls = std::make_shared<int>(0);
+	chttp::CloneableFunction<int(int)> handler{
+		CommonHandlerCapture{.calls = calls, .prefix = "items"}
+    };
+	auto copy = handler;
+	CHECK(handler(2) == 7);
+	CHECK(copy(3) == 10);
+
+	auto moved = std::move(copy);
+	CHECK_FALSE(copy);
+	CHECK(moved(1) == 11);
+}
+
+TEST_CASE(
 	"http core: controlled header classification is shared",
 	"[http.core]") {
 	CHECK(chttp::is_hop_by_hop_header("Connection"));
