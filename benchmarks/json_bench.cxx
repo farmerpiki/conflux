@@ -1236,9 +1236,9 @@ void bench_find_member(
 	}
 	// batch=1000: amortise clock overhead for sub-microsecond lookup.
 	// NOTE(claim-scope): the member index is pre-built before timing (warm_member_index above),
-	// so this is hot steady-state indexed lookup; it hides first-access/hash-build latency. Add
-	// cold-first-lookup and cold-miss rows before making object-lookup claims. Row name renamed
-	// from "find_member/1024-member object (per lookup)"; see benchmarks/bench_row_renames.txt.
+	// so the first row is hot steady-state indexed lookup. The adjacent miss and parse-plus-first
+	// lookup rows expose the opposite cases. Row name renamed from
+	// "find_member/1024-member object (per lookup)"; see benchmarks/bench_row_renames.txt.
 	run_row("find_member/1024-member object (hot indexed, per lookup)", [&] {
 		auto s = measure(
 			[&] {
@@ -1252,6 +1252,46 @@ void bench_find_member(
 		s.ns_per_iter /= 3.0;
 		return s;
 	});
+	run_row("find_member/1024-member object (hot indexed miss, per lookup)", [&] {
+		return measure(
+			[&] {
+				auto member = obj->find_member("member_1024");
+				bench_consume(member);
+			},
+			100,
+			500,
+			1000);
+	});
+	run_row("find_member/1024-member object (parse-only baseline)", [&] {
+		return measure(
+			[&] {
+				auto parsed = parse(corpus);
+				bench_consume(parsed);
+			},
+			20,
+			100);
+	});
+	auto cold_lookup = [&](std::string_view name, std::string_view key) {
+		run_row(name, [&] {
+			return measure(
+				[&] {
+					auto parsed = parse(corpus);
+					if (!parsed) {
+						return;
+					}
+					auto object = parsed->root().as_object();
+					if (!object) {
+						return;
+					}
+					auto member = object->find_member(key);
+					bench_consume(member);
+				},
+				20,
+				100);
+		});
+	};
+	cold_lookup("find_member/1024-member object (parse + cold first hit)", "member_511");
+	cold_lookup("find_member/1024-member object (parse + cold first miss)", "member_1024");
 }
 void bench_array_traversal(
 	std::string const &corpus) {
@@ -2150,7 +2190,7 @@ int main(
 #else
 		R"({"name":"json",)"
 #endif
-		R"("parser":"standard","configs":[{"name":"default","extra":{"kind":"micro/user-space","case":"JSON parser coverage suite","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":1000,"calibration_iterations":4,"args":["--iterations","0","--warmup","0"]},{"name":"parse_large","extra":{"kind":"micro/user-space","case":"large nested JSON parse","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":1000,"calibration_iterations":4,"args":["--filter","parse/large (","--config-name","parse_large","--iterations","0","--warmup","0"]},{"name":"parse_long_strings","extra":{"kind":"micro/user-space","case":"large borrowed-string JSON parse","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":1000,"calibration_iterations":4,"args":["--filter","parse/long_strings (","--config-name","parse_long_strings","--iterations","0","--warmup","0"]},{"name":"parse_escape_heavy","extra":{"kind":"micro/user-space","case":"escape-heavy JSON parse","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":5000,"calibration_iterations":4,"args":["--filter","parse/escape_heavy (","--config-name","parse_escape_heavy","--iterations","0","--warmup","0"]}],"filters":["--filter SUBSTR"]})");
+		R"("parser":"standard","configs":[{"name":"default","extra":{"kind":"micro/user-space","case":"JSON parser coverage suite","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":1000,"calibration_iterations":4,"args":["--iterations","0","--warmup","0"]},{"name":"member_lookup_opposite_cases","extra":{"kind":"micro/user-space","case":"1024-member JSON object hot/cold hit/miss lookup","claim_scope":"diagnostic","interpretation":"Pairs hot indexed hit/miss with parse-only and parse-plus-first-lookup rows; subtract the paired parse baseline only within the same run."},"target_ms":500,"max_iterations":1000,"calibration_iterations":4,"args":["--filter","find_member/1024-member object (","--config-name","member_lookup_opposite_cases","--iterations","0","--warmup","0"]},{"name":"parse_large","extra":{"kind":"micro/user-space","case":"large nested JSON parse","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":1000,"calibration_iterations":4,"args":["--filter","parse/large (","--config-name","parse_large","--iterations","0","--warmup","0"]},{"name":"parse_long_strings","extra":{"kind":"micro/user-space","case":"large borrowed-string JSON parse","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":1000,"calibration_iterations":4,"args":["--filter","parse/long_strings (","--config-name","parse_long_strings","--iterations","0","--warmup","0"]},{"name":"parse_escape_heavy","extra":{"kind":"micro/user-space","case":"escape-heavy JSON parse","claim_scope":"diagnostic","interpretation":"Synthetic JSON micro rows (DOM/direct decode, builder, member lookup); diagnostic ceilings, not product claims."},"target_ms":500,"max_iterations":5000,"calibration_iterations":4,"args":["--filter","parse/escape_heavy (","--config-name","parse_escape_heavy","--iterations","0","--warmup","0"]}],"filters":["--filter SUBSTR"]})");
 	auto const cfg = bench_parse_args(std::span{argv, static_cast<std::size_t>(argc)});
 	g_args = cfg;
 	g_csv = cfg.json_out;

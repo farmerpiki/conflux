@@ -47,7 +47,7 @@ config's `extra.interpretation`):
 | `workpool_enqueue_dequeue` single_thread / contended | diagnostic | Task roundtrip latency (task-source + `blocking_join` per job), not raw queue throughput; `external_burst` is closest to queue throughput. |
 | `json` `decode/dom+traverse+lookup (sv fields)` | diagnostic | DOM parse + array traversal + member lookup; for typed decode use `json_direct_struct`. _(renamed from `decode/struct-like (sv fields)`)_ |
 | `json` `builder/64-member object (formatted keys)` | diagnostic | Dynamic object construction with `std::format` keys inside the timed loop — not pure builder cost. _(renamed)_ |
-| `json` `find_member/1024-member object (hot indexed, per lookup)` | diagnostic | Hot indexed lookup; the index is pre-built before timing. Add cold-first / cold-miss rows before object-lookup claims. _(renamed)_ |
+| `json` `find_member/1024-member object (hot indexed, per lookup)` | diagnostic | Hot indexed lookup; pair it with the adjacent hot-miss and parse-plus-cold-first hit/miss rows before making object-lookup claims. _(renamed)_ |
 | `json_direct_struct` | diagnostic | Focused direct-to-struct decode gate (no I/O, DOM traversal, or routing). |
 | `http_app_path` | diagnostic | User-space framework cost floor — an internal cost model, not server performance; do not compare to web frameworks. |
 | `http11_representative` smoke | sanity | 1s, no-warmup live smoke. |
@@ -55,10 +55,11 @@ config's `extra.interpretation`):
 
 Row renames are recorded in `benchmarks/bench_row_renames.txt` (pre-v1 breaking
 renames are mapped old → new there, since DB history and notebooks match rows by
-name). Deferred work — the missing "opposite-case" rows (realistic compression
-corpora, SIMD special-byte positions, cold/miss JSON lookup, raw queue
-throughput, and a `public_server_defaults_30s` HTTP profile with real
-limits/timeouts) — is tracked as benchmark follow-ups.
+name). Deferred work — the remaining missing "opposite-case" rows (realistic
+compression corpora, SIMD special-byte positions, raw queue throughput, and a
+`public_server_defaults_30s` HTTP profile with real limits/timeouts) — is
+tracked as benchmark follow-ups. JSON object lookup now records hot hit/miss,
+parse-only, and parse-plus-cold-first hit/miss rows together.
 
 ## Perf presets
 
