@@ -59,24 +59,22 @@ TEST_CASE(
 
 	srv.stop();
 
-	bool refused = false;
-	for (int i = 0; i < 50 && !refused; ++i) {
-		int const fd2 = ::socket(AF_INET, SOCK_STREAM, 0);
-		REQUIRE(fd2 >= 0);
-		sockaddr_in addr2{};
-		addr2.sin_family = AF_INET;
-		addr2.sin_port = htons(port);
-		::inet_pton(AF_INET, "127.0.0.1", &addr2.sin_addr);
-		int const conn_result = ::connect(fd2, reinterpret_cast<sockaddr *>(&addr2), sizeof(addr2));
-		int const connect_errno = errno;
-		::close(fd2);
-		if (conn_result < 0) {
-			refused = connect_errno == ECONNREFUSED || connect_errno == ECONNRESET || connect_errno == ENOENT;
-			break;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
-	}
-	REQUIRE(refused);
+	REQUIRE(wait_until(
+		[&] {
+			int const fd2 = ::socket(AF_INET, SOCK_STREAM, 0);
+			REQUIRE(fd2 >= 0);
+			sockaddr_in addr2{};
+			addr2.sin_family = AF_INET;
+			addr2.sin_port = htons(port);
+			::inet_pton(AF_INET, "127.0.0.1", &addr2.sin_addr);
+			int const conn_result = ::connect(fd2, reinterpret_cast<sockaddr *>(&addr2), sizeof(addr2));
+			int const connect_errno = errno;
+			::close(fd2);
+			return conn_result < 0
+				&& (connect_errno == ECONNREFUSED || connect_errno == ECONNRESET || connect_errno == ENOENT);
+		},
+		std::chrono::milliseconds{500},
+		std::chrono::milliseconds{10}));
 }
 
 TEST_CASE(
@@ -91,7 +89,7 @@ TEST_CASE(
 	auto const timeout_port = srv.port();
 
 	LocalTcpClient client{timeout_port};
-	std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+	std::this_thread::sleep_for(std::chrono::milliseconds{cfg.request_timeout_ms} + std::chrono::seconds{1});
 	auto const close_state = recv_close_state(client.fd(), MSG_DONTWAIT);
 
 	REQUIRE(is_socket_closed(close_state));

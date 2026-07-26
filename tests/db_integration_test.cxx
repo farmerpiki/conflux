@@ -1057,13 +1057,10 @@ TEST_CASE(
 	std::atomic_bool blocker_started{false};
 	REQUIRE(cancel_pool->enqueue([&] {
 		blocker_started.store(true, std::memory_order_release);
-		while (!release_cancel_pool.load(std::memory_order_acquire)) {
-			std::this_thread::sleep_for(std::chrono::milliseconds{1});
-		}
+		blocker_started.notify_one();
+		release_cancel_pool.wait(false, std::memory_order_acquire);
 	}));
-	while (!blocker_started.load(std::memory_order_acquire)) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{1});
-	}
+	blocker_started.wait(false, std::memory_order_acquire);
 
 	ConnectParams params{.conninfo = *ci, .connect_deadline = std::chrono::seconds{10}, .cancel_pool = cancel_pool};
 	auto conn = conflux::file_io::block_on(fx->reader, Connection::connect(params), std::chrono::seconds{30});
@@ -1071,6 +1068,7 @@ TEST_CASE(
 	std::jthread unblocker{[&] {
 		std::this_thread::sleep_for(std::chrono::milliseconds{150});
 		release_cancel_pool.store(true, std::memory_order_release);
+		release_cancel_pool.notify_one();
 	}};
 
 	QueryOptions const opts{.deadline = std::chrono::milliseconds{10}};

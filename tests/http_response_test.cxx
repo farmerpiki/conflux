@@ -389,26 +389,22 @@ TEST_CASE(
 
 	conflux::http::WsConn conn{sockets[0]};
 	bool callback_ran = false;
-	std::shared_ptr<std::atomic_bool> reentrant_done;
+	std::future<void> reentrant_done;
+	std::jthread reentrant_thread;
 	conn.on_close([&] {
 		callback_ran = true;
-		reentrant_done = std::make_shared<std::atomic_bool>(false);
-		std::thread{[&conn, done = reentrant_done] {
+		std::promise<void> done;
+		reentrant_done = done.get_future();
+		reentrant_thread = std::jthread{[&conn, done = std::move(done)] mutable {
 			(void)conn.send_text("final");
-			done->store(true, std::memory_order_release);
-		}}.detach();
-		for (int i = 0; i != 25 && !reentrant_done->load(std::memory_order_acquire); ++i) {
-			std::this_thread::sleep_for(std::chrono::milliseconds{10});
-		}
-		CHECK(reentrant_done->load(std::memory_order_acquire));
+			done.set_value();
+		}};
+		CHECK(reentrant_done.wait_for(std::chrono::milliseconds{250}) == std::future_status::ready);
 	});
 	CHECK_FALSE(conn.send_text("trigger"));
 	CHECK(callback_ran);
-	for (int i = 0; reentrant_done && i != 25 && !reentrant_done->load(std::memory_order_acquire); ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
-	REQUIRE(reentrant_done);
-	CHECK(reentrant_done->load(std::memory_order_acquire));
+	REQUIRE(reentrant_done.valid());
+	CHECK(reentrant_done.wait_for(std::chrono::milliseconds{250}) == std::future_status::ready);
 }
 
 TEST_CASE(

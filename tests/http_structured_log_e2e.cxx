@@ -20,20 +20,6 @@ std::uint16_t g_slog_port = 0;
 char g_slog_path[64]{};
 conflux::http::StructuredLogCounters g_slog_counters;
 
-template<class Predicate>
-bool wait_until(
-	Predicate &&ready,
-	std::chrono::milliseconds timeout = std::chrono::milliseconds{500}) {
-	auto const deadline = std::chrono::steady_clock::now() + timeout;
-	while (!std::invoke(ready)) {
-		if (std::chrono::steady_clock::now() >= deadline) {
-			return false;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds{1});
-	}
-	return true;
-}
-
 Document require_json_text(
 	std::string_view text) {
 	auto doc = conflux::json::parse_copy(std::string{text});
@@ -219,7 +205,10 @@ TEST_CASE(
 
 	auto _ = http_get_on(srv.port(), "/ping");
 	_ = http_get_on(srv.port(), "/missing");
-	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	REQUIRE(wait_until([&] {
+		std::scoped_lock const lk{lines_mtx};
+		return lines.size() >= 2;
+	}));
 
 	srv.stop();
 

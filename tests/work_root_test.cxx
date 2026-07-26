@@ -785,22 +785,22 @@ TEST_CASE(
 
 	std::mutex seen_mtx{};
 	std::thread::id seen{};
-	std::atomic<bool> done{false};
+	std::binary_semaphore done{0};
 	struct Sink {
 		std::mutex *seen_mtx{};
 		std::thread::id *seen{};
-		std::atomic<bool> *done{};
+		std::binary_semaphore *done{};
 		void operator ()(
 			root::Failure const &) const noexcept {
 			{
 				std::scoped_lock const lk{*seen_mtx};
 				*seen = std::this_thread::get_id();
 			}
-			done->store(true, std::memory_order_release);
+			done->release();
 		}
 		void operator ()(
 			root::Cancelled const &) const noexcept {
-			done->store(true, std::memory_order_release);
+			done->release();
 		}
 	};
 	root::abandon_to(std::move(task), Sink{&seen_mtx, &seen, &done});
@@ -810,10 +810,7 @@ TEST_CASE(
 	}};
 	auto worker_tid = worker.get_id();
 
-	for (int i = 0; i < 100 && !done.load(std::memory_order_acquire); ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{1});
-	}
-	REQUIRE(done.load(std::memory_order_acquire));
+	REQUIRE(done.try_acquire_for(std::chrono::milliseconds{100}));
 	std::scoped_lock const lk{seen_mtx};
 	CHECK(seen == worker_tid);
 }

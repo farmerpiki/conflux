@@ -10,6 +10,7 @@ import conflux.net.app;
 import conflux.net.config;
 import conflux.net.router;
 import conflux.tests.external_support;
+import conflux.tests.support;
 import conflux.work;
 namespace {
 
@@ -92,11 +93,11 @@ TEST_CASE(
 				fx.port(),
 				fx.port()));
 	});
-	auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{1200};
-	while (!handler_started->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
-	REQUIRE(handler_started->load(std::memory_order_acquire));
+	REQUIRE(
+		conflux::tests::wait_until(
+			[&] { return handler_started->load(std::memory_order_acquire); },
+			std::chrono::milliseconds{1200},
+			std::chrono::milliseconds{10}));
 	auto [code, out] = request.get();
 	REQUIRE(code == 0);
 	REQUIRE(out == "abcdef");

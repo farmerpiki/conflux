@@ -111,6 +111,24 @@ using TestUniqueX509 = conflux::openssl_raii::UniqueX509;
 
 export namespace conflux::tests {
 
+template<class Predicate>
+[[nodiscard]] bool wait_until(
+	Predicate &&ready,
+	std::chrono::milliseconds timeout = std::chrono::milliseconds{500},
+	std::chrono::milliseconds poll_interval = std::chrono::milliseconds{1}) {
+	auto const bounded_timeout = std::max(timeout, std::chrono::milliseconds::zero());
+	auto const bounded_interval = std::max(poll_interval, std::chrono::milliseconds{1});
+	auto const deadline = std::chrono::steady_clock::now() + bounded_timeout;
+	while (!std::invoke(ready)) {
+		auto const now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			return false;
+		}
+		std::this_thread::sleep_until(std::min(deadline, now + bounded_interval));
+	}
+	return true;
+}
+
 std::pair<std::string, std::string> const &cached_test_cert() {
 #if CONFLUX_HAS_TLS
 	static std::pair<std::string, std::string> const bytes = support_detail::make_test_cert_pem_pair();
@@ -370,21 +388,25 @@ std::string http_options_on(
 }
 void wait_for_server(
 	std::uint16_t port) {
-	constexpr int max_tries = 100;
-	for (int i = 0; i < max_tries; ++i) {
-		int const fd = ::socket(AF_INET, SOCK_STREAM, 0);
-		sockaddr_in addr{};
-		addr.sin_family = AF_INET;
-		addr.sin_port = htons(port);
-		::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-		bool const up = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
-		::close(fd);
-		if (up) {
-			return;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	bool const ready = wait_until(
+		[&] {
+			int const fd = ::socket(AF_INET, SOCK_STREAM, 0);
+			if (fd < 0) {
+				return false;
+			}
+			sockaddr_in addr{};
+			addr.sin_family = AF_INET;
+			addr.sin_port = htons(port);
+			::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+			bool const up = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
+			::close(fd);
+			return up;
+		},
+		std::chrono::seconds{1},
+		std::chrono::milliseconds{10});
+	if (!ready) {
+		throw std::runtime_error{"server did not start in time"};
 	}
-	throw std::runtime_error{"server did not start in time"};
 }
 class TestServerRegistry {
 	std::mutex mu_;

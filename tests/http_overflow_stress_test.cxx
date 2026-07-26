@@ -88,17 +88,11 @@ TEST_CASE(
 		});
 	}
 
-	// Wait up to 3 s for the server thread to exit (fatal or normal).
-	static constexpr int kPollMs = 10;
-	static constexpr int kTimeoutMs = 500;
-	bool server_stopped = false;
-	for (int elapsed = 0; elapsed < kTimeoutMs; elapsed += kPollMs) {
-		if (srv_exited.load(std::memory_order_acquire)) {
-			server_stopped = true;
-			break;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(kPollMs));
-	}
+	// Give the pressure path a bounded opportunity to stop the server.
+	bool const server_stopped = wait_until(
+		[&] { return srv_exited.load(std::memory_order_acquire); },
+		std::chrono::milliseconds{500},
+		std::chrono::milliseconds{10});
 
 	stop_flag.store(true, std::memory_order_relaxed);
 

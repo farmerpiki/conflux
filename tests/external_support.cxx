@@ -66,33 +66,40 @@ void apply_external_server_env(
 }
 void wait_for_port(
 	std::uint16_t port) {
-	for (int i = 0; i < 100; ++i) {
-		int const fd = ::socket(AF_INET, SOCK_STREAM, 0);
-		sockaddr_in addr{};
-		addr.sin_family = AF_INET;
-		addr.sin_port = htons(port);
-		::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-		bool const up = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
-		::close(fd);
-		if (up) {
-			return;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	bool const ready = wait_until(
+		[&] {
+			int const fd = ::socket(AF_INET, SOCK_STREAM, 0);
+			if (fd < 0) {
+				return false;
+			}
+			sockaddr_in addr{};
+			addr.sin_family = AF_INET;
+			addr.sin_port = htons(port);
+			::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+			bool const up = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
+			::close(fd);
+			return up;
+		},
+		std::chrono::seconds{1},
+		std::chrono::milliseconds{10});
+	if (!ready) {
+		throw std::runtime_error{"server did not start in time"};
 	}
-	throw std::runtime_error{"server did not start in time"};
 }
 void wait_for_https(
 	std::uint16_t port) {
-	for (int i = 0; i < 50; ++i) {
-		auto [code, out] =
-			run_cmd(std::format("curl -sk --http1.1 -o /dev/null --max-time 1 https://127.0.0.1:{}/", port));
-		(void)out;
-		if (code == 0) {
-			return;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	bool const ready = wait_until(
+		[&] {
+			auto [code, out] =
+				run_cmd(std::format("curl -sk --http1.1 -o /dev/null --max-time 1 https://127.0.0.1:{}/", port));
+			(void)out;
+			return code == 0;
+		},
+		std::chrono::seconds{1},
+		std::chrono::milliseconds{20});
+	if (!ready) {
+		throw std::runtime_error{"https server did not become ready in time"};
 	}
-	throw std::runtime_error{"https server did not become ready in time"};
 }
 class HttpsServerFixture {
 	std::shared_ptr<conflux::http::HttpServer> server_;

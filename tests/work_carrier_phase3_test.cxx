@@ -65,12 +65,11 @@ TEST_CASE(
 TEST_CASE(
 	"carrier.deadline: cancel(requested) wins over pending deadline (idempotent)",
 	"[carrier.deadline]") {
-	carrier::DeadlineScope scope{std::chrono::milliseconds{50}};
+	constexpr auto deadline = std::chrono::milliseconds{50};
+	carrier::DeadlineScope scope{deadline};
 	scope.cancel(root::CancelReason::requested);
-	// Deadline would fire ~50ms later; first cancel wins.
 	CHECK(scope.cancel_reason() == root::CancelReason::requested);
-	// Wait long enough that the timer would have fired if not stopped.
-	std::this_thread::sleep_for(std::chrono::milliseconds{80});
+	std::this_thread::sleep_for(deadline + std::chrono::milliseconds{30});
 	CHECK(scope.cancel_reason() == root::CancelReason::requested);
 }
 // ---------------------------------------------------------------------------

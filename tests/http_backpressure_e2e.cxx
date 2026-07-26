@@ -139,14 +139,11 @@ TEST_CASE(
 	REQUIRE(headers.starts_with("HTTP/1.1 101"));
 
 	client.close();
-	for (int i = 0; i < 200; ++i) {
-		if (srv.metrics().pressure.websocket_closed_for_pressure > 0) {
-			break;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
+	REQUIRE(wait_until(
+		[&] { return srv.metrics().pressure.websocket_closed_for_pressure > 0; },
+		std::chrono::seconds{2},
+		std::chrono::milliseconds{10}));
 
 	CHECK(handler_started->load(std::memory_order_acquire));
-	CHECK(srv.metrics().pressure.websocket_closed_for_pressure >= 1);
 	srv.stop();
 }

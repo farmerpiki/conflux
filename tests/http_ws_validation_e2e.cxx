@@ -166,12 +166,11 @@ TEST_CASE(
 	ScopedTestServer srv{ws_test::ws_cfg(), std::move(router)};
 
 	int const fd = ws_test::ws_handshake(srv.port());
-	for (int i = 0; i < 50; ++i) {
-		if (srv.metrics().pressure.websocket_closed_for_pressure > 0) {
-			break;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
+	REQUIRE(
+		conflux::tests::wait_until(
+			[&] { return srv.metrics().pressure.websocket_closed_for_pressure > 0; },
+			std::chrono::milliseconds{500},
+			std::chrono::milliseconds{10}));
 	::close(fd);
 	srv.stop();
 
@@ -199,12 +198,13 @@ TEST_CASE(
 	::shutdown(fd, SHUT_RDWR);
 	::close(fd);
 
-	for (int i = 0; i < 100 && !handler_done.load(std::memory_order_acquire); ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
+	REQUIRE(
+		conflux::tests::wait_until(
+			[&] { return handler_done.load(std::memory_order_acquire); },
+			std::chrono::seconds{1},
+			std::chrono::milliseconds{10}));
 	srv.stop();
 
-	REQUIRE(handler_done.load(std::memory_order_acquire));
 	CHECK(handler_saw_close.load(std::memory_order_acquire));
 }
 

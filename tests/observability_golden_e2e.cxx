@@ -88,13 +88,10 @@ void require_log_count_at_least(
 	std::mutex &mu,
 	std::vector<std::string> const &logs,
 	std::size_t count) {
-	for (int attempt = 0; attempt < 100; ++attempt) {
-		if (snapshot_logs(mu, logs).size() >= count) {
-			return;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
-	REQUIRE(snapshot_logs(mu, logs).size() >= count);
+	REQUIRE(wait_until(
+		[&] { return snapshot_logs(mu, logs).size() >= count; },
+		std::chrono::seconds{1},
+		std::chrono::milliseconds{10}));
 }
 
 conflux::json::Document require_json_text(

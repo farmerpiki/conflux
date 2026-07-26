@@ -312,11 +312,11 @@ TEST_CASE(
 		"Content-Length: 6\r\n"
 		"Connection: close\r\n\r\n");
 	REQUIRE(sent > 0);
-	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-	while (!handler_started->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{5});
-	}
-	REQUIRE(handler_started->load(std::memory_order_acquire));
+	REQUIRE(
+		conflux::tests::wait_until(
+			[&] { return handler_started->load(std::memory_order_acquire); },
+			std::chrono::seconds{2},
+			std::chrono::milliseconds{5}));
 	sent = client.send("abcdef");
 	REQUIRE(sent == 6);
 	auto resp = client.read_one_response();
@@ -380,11 +380,11 @@ TEST_CASE(
 		"Connection: close\r\n\r\n",
 		body.size());
 	REQUIRE(client.send(request_head + body.substr(0, prefix_size)) > 0);
-	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-	while (!handler_started->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{5});
-	}
-	REQUIRE(handler_started->load(std::memory_order_acquire));
+	REQUIRE(
+		conflux::tests::wait_until(
+			[&] { return handler_started->load(std::memory_order_acquire); },
+			std::chrono::seconds{2},
+			std::chrono::milliseconds{5}));
 	REQUIRE(client.send(body.substr(prefix_size)) > 0);
 	auto resp = client.read_one_response();
 	auto report = (*server)->drain();
@@ -604,18 +604,20 @@ TEST_CASE(
 	REQUIRE(sent > 0);
 	sent = client.send("4\r\ncdef\r\n0\r\n\r\n");
 	REQUIRE(sent > 0);
-	for (int i = 0;
-		 i != 200
-		 && observed->load(std::memory_order_acquire) != static_cast<int>(chttp::UploadErrorKind::body_too_large);
-		 ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
+	bool const observed_before_drain = conflux::tests::wait_until(
+		[&] {
+			return observed->load(std::memory_order_acquire)
+				== static_cast<int>(chttp::UploadErrorKind::body_too_large);
+		},
+		std::chrono::seconds{2},
+		std::chrono::milliseconds{10});
 	auto metrics = (*server)->metrics();
 	auto report = (*server)->drain();
 	if (thread.joinable()) {
 		thread.join();
 	}
 	auto _ = report;
+	REQUIRE(observed_before_drain);
 	REQUIRE(observed->load(std::memory_order_acquire) == static_cast<int>(chttp::UploadErrorKind::body_too_large));
 	CHECK(metrics.uploads.body_too_large == 1);
 	CHECK(metrics.uploads.queue_backpressure_events == 0);
@@ -691,16 +693,16 @@ TEST_CASE(
 		"Content-Length: 6\r\n"
 		"Connection: close\r\n\r\n");
 	REQUIRE(sent > 0);
-	for (int i = 0;
-		 i != 200 && observed->load(std::memory_order_acquire) != static_cast<int>(chttp::UploadErrorKind::timeout);
-		 ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
+	bool const observed_before_drain = conflux::tests::wait_until(
+		[&] { return observed->load(std::memory_order_acquire) == static_cast<int>(chttp::UploadErrorKind::timeout); },
+		std::chrono::seconds{3},
+		std::chrono::milliseconds{10});
 	auto report = (*server)->drain();
 	if (thread.joinable()) {
 		thread.join();
 	}
 	auto _ = report;
+	REQUIRE(observed_before_drain);
 	REQUIRE(observed->load(std::memory_order_acquire) == static_cast<int>(chttp::UploadErrorKind::timeout));
 }
 
@@ -881,10 +883,14 @@ TEST_CASE(
 	auto port = conflux::tests::test_servers().start(cfg, std::move(router));
 	auto resp = conflux::tests::http_post_on(port, "/async-timeout", "text/plain", "body");
 	REQUIRE(resp.starts_with("HTTP/1.1 504 Gateway Timeout"));
-	for (int i = 0; i != 50 && observed_reason.load(std::memory_order_acquire) == -1; ++i) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{10});
-	}
-	CHECK(observed_reason.load(std::memory_order_acquire) == static_cast<int>(root::CancelReason::deadline));
+	REQUIRE(
+		conflux::tests::wait_until(
+			[&] {
+				return observed_reason.load(std::memory_order_acquire)
+					== static_cast<int>(root::CancelReason::deadline);
+			},
+			std::chrono::milliseconds{500},
+			std::chrono::milliseconds{10}));
 }
 
 TEST_CASE(
