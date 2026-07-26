@@ -25,18 +25,6 @@ target_link_libraries(conflux_uring
     PUBLIC  PkgConfig::LIBURING
 )
 
-conflux_add_module_library(conflux_uring_timeout
-    PUBLIC_MODULES ${CONFLUX_SRC_ROOT}/uring/uring_timeout.cxx
-)
-target_link_libraries(conflux_uring_timeout
-    PRIVATE conflux_options
-    PUBLIC  conflux_types
-    PUBLIC  conflux_work
-    PUBLIC  conflux_uring
-    PUBLIC  conflux_uring_primitives
-    PUBLIC  PkgConfig::LIBURING
-)
-
 conflux_configure_uring_probes(conflux_uring)
 
 conflux_add_module_library(conflux_work
@@ -68,6 +56,18 @@ target_compile_definitions(conflux_work
 target_link_libraries(conflux_work
     PRIVATE conflux_options
     PUBLIC  conflux_types
+    PUBLIC  conflux_uring_primitives
+    PUBLIC  PkgConfig::LIBURING
+)
+
+conflux_add_module_library(conflux_uring_timeout
+    PUBLIC_MODULES ${CONFLUX_SRC_ROOT}/work/uring_timeout.cxx
+)
+target_link_libraries(conflux_uring_timeout
+    PRIVATE conflux_options
+    PUBLIC  conflux_types
+    PUBLIC  conflux_work
+    PUBLIC  conflux_uring
     PUBLIC  conflux_uring_primitives
     PUBLIC  PkgConfig::LIBURING
 )
