@@ -249,6 +249,58 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"router: sync middleware can rewrite the downstream route") {
+	conflux::http::Router router;
+	router.use([](conflux::http::RequestView const &req, conflux::http::Router::Handler const &next) {
+		auto rewritten = req;
+		rewritten.path = "/rewritten";
+		return next(rewritten);
+	});
+	router.get("/rewritten", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::text("rewritten");
+	});
+
+	conflux::http::OwnedRequest req;
+	req.method = "GET";
+	req.path = "/original";
+	auto resp = router.dispatch(req);
+
+	REQUIRE(resp.status == conflux::http::kHttpOk);
+	CHECK(resp.text_body() == "rewritten");
+}
+
+TEST_CASE(
+	"router: context middleware can rewrite the downstream route") {
+	conflux::http::Router router;
+	router.use_async(
+		[](conflux::http::RequestView const &req,
+		   conflux::http::RequestContext const &ctx,
+		   conflux::http::Router::ContextHandler const &next) -> conflux::work::Task<conflux::http::Response> {
+			auto rewritten = req;
+			rewritten.path = "/rewritten";
+			co_return co_await next(rewritten, ctx);
+		});
+	router.get_context(
+		"/rewritten",
+		[](conflux::http::RequestView const &, conflux::http::RequestContext const &)
+			-> conflux::work::Task<conflux::http::Response> { co_return conflux::http::Response::text("rewritten"); });
+
+	conflux::http::OwnedRequest req;
+	req.method = "GET";
+	req.path = "/original";
+	auto resp = router.dispatch_context(req, conflux::http::RequestContext{});
+	REQUIRE(resp.has_value());
+	REQUIRE(resp->is_deferred());
+	auto deferred = resp->deferred_response_ptr();
+	REQUIRE(deferred->is_ready());
+	auto completed = deferred->take_ready();
+	REQUIRE(completed.has_value());
+
+	REQUIRE(completed->status == conflux::http::kHttpOk);
+	CHECK(completed->text_body() == "rewritten");
+}
+
+TEST_CASE(
 	"router: upload context probe does not fall back to buffered routes") {
 	conflux::http::Router router;
 	router.get_context(

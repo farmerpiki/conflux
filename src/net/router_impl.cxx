@@ -121,7 +121,7 @@ namespace {
 }
 
 template<typename Fn>
-[[nodiscard]] auto make_one_shot_next(
+[[nodiscard]] auto make_shared_one_shot_next(
 	Fn &&fn) {
 	auto used = std::make_shared<std::atomic_bool>(false);
 	return [used, fn = std::forward<Fn>(fn)]<typename... Args>(Args &&...args) mutable -> decltype(auto) {
@@ -520,17 +520,23 @@ template<typename ImplT>
 	bool is_head) {
 	if (!impl.context_middlewares.empty()) {
 		Router::ContextHandler inner =
-			[&impl, path_sv, is_head](
+			[&impl](
 				conflux::http::RequestView const &r,
 				conflux::http::RequestContext const &c) -> conflux::work::root::Task<Response> {
-			auto routes =
-				selected_request_routes(impl.context_routes, impl.context_route_indexes, r.method, path_sv, is_head);
+			bool const next_is_head = (r.method == "HEAD");
+			std::string_view const next_path = conflux::http::path_without_query(r.path);
+			auto routes = selected_request_routes(
+				impl.context_routes,
+				impl.context_route_indexes,
+				r.method,
+				next_path,
+				next_is_head);
 			if (auto deferred_task =
-					conflux::http::detail::dispatch_context_route_tasks(r, c, path_sv, routes, is_head)) {
+					conflux::http::detail::dispatch_context_route_tasks(r, c, next_path, routes, next_is_head)) {
 				auto resp = co_await std::move(deferred_task->task);
 				co_return resp;
 			}
-			co_return dispatch_router_sync(impl, r, path_sv, is_head);
+			co_return dispatch_router_sync(impl, r, next_path, next_is_head);
 		};
 		struct Step {
 			ImplT const *impl_;
@@ -557,7 +563,7 @@ template<typename ImplT>
 						conflux::http::RequestContext const &next_ctx) mutable -> conflux::work::root::Task<Response> {
 					co_return co_await self->call(self, next_req, next_ctx);
 				};
-				auto next = make_one_shot_next(std::move(next_handler));
+				auto next = make_shared_one_shot_next(std::move(next_handler));
 				co_return co_await mw(r, c, next);
 			}
 		};
@@ -806,14 +812,12 @@ void Router::launch_sse_handler(
 		Router::Impl const *impl_;
 		Handler const *inner_;
 		std::size_t idx_{0};
-		Handler next_;
 
 		Step(
 			Router::Impl const *impl,
 			Handler const *inner)
 			: impl_(impl)
-			, inner_(inner)
-			, next_([this](conflux::http::RequestView const &r) -> Response { return call(r); }) {}
+			, inner_(inner) {}
 
 		Response call(
 			conflux::http::RequestView const &r) {
@@ -821,7 +825,13 @@ void Router::launch_sse_handler(
 				return (*inner_)(r);
 			}
 			auto const &mw = impl_->middlewares[idx_++];
-			auto next = make_one_shot_next(next_);
+			std::atomic_bool used{false};
+			Handler next{[this, &used](conflux::http::RequestView const &next_req) -> Response {
+				if (used.exchange(true, std::memory_order_acq_rel)) {
+					throw std::logic_error{"middleware next() called more than once"};
+				}
+				return call(next_req);
+			}};
 			return mw(r, next);
 		}
 	};
@@ -868,8 +878,10 @@ Router &Router::serve_static(
 	}
 
 	// Inner handler: performs route matching + 404. Middleware wraps this whole thing.
-	Handler inner = [this, path_sv, is_head](conflux::http::RequestView const &r) -> Response {
-		return dispatch_router_sync(*impl_, r, path_sv, is_head);
+	Handler inner = [this](conflux::http::RequestView const &r) -> Response {
+		bool const next_is_head = (r.method == "HEAD");
+		std::string_view const next_path = conflux::http::path_without_query(r.path);
+		return dispatch_router_sync(*impl_, r, next_path, next_is_head);
 	};
 
 	return run_middlewares(req, inner);
