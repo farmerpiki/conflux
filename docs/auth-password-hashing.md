@@ -108,7 +108,8 @@ helpers such as `conflux::http::password_hash_secrets_from_config`, `conflux::ht
 and `cookie_signing_options_from_config` return explicit missing-secret errors
 until a source is configured. JWT, cookie, and session secrets use typed rotation
 config: one active source plus optional previous sources for verification-only
-rollover.
+rollover. Resolved verifier and rotation secrets use the wipe-on-destruction
+`conflux::http::SecretBuffer` value type.
 
 See `docs/auth-session-token-audit.md` for JWT/session expiry and revocation policy.
 

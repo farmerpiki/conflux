@@ -21,6 +21,7 @@ int conflux_aes_gcm_decrypt_aesni(
 #endif
 #include "cpu_features.hxx"
 #include "simd_backend.hxx"
+#include <string.h>
 
 export module conflux.crypto;
 import std;
@@ -176,6 +177,10 @@ export namespace conflux::crypto {
 struct HmacSha256Key {
 	std::array<unsigned char, 64> inner{};
 	std::array<unsigned char, 64> outer{};
+	~HmacSha256Key() noexcept {
+		::explicit_bzero(inner.data(), inner.size());
+		::explicit_bzero(outer.data(), outer.size());
+	}
 };
 
 } // namespace conflux::crypto
@@ -323,6 +328,7 @@ export namespace conflux::crypto {
 		out.inner[i] = static_cast<unsigned char>(kpad[i] ^ 0x36U);
 		out.outer[i] = static_cast<unsigned char>(kpad[i] ^ 0x5CU);
 	}
+	::explicit_bzero(kpad.data(), kpad.size());
 	return out;
 }
 

@@ -1,6 +1,7 @@
 module;
 #include <cerrno>
 #include <cstdlib>
+#include <string.h>
 
 export module conflux.net.config;
 
@@ -81,9 +82,83 @@ struct AuthSecretsConfig {
 		, cookie{}
 		, session{} {}
 };
+class SecretBuffer {
+	std::string value_{};
+
+	void clear_() noexcept {
+		if (!value_.empty()) {
+			::explicit_bzero(value_.data(), value_.size());
+			value_.clear();
+		}
+	}
+
+public:
+	SecretBuffer() = default;
+	SecretBuffer(
+		char const *value)
+		: value_{value == nullptr ? "" : value} {}
+	SecretBuffer(
+		std::string_view value)
+		: value_{value} {}
+	SecretBuffer(
+		std::string value) {
+		value_.swap(value);
+	}
+	SecretBuffer(
+		SecretBuffer const &other)
+		: value_{other.value_} {}
+	SecretBuffer(
+		SecretBuffer &&other) noexcept {
+		value_.swap(other.value_);
+	}
+	~SecretBuffer() noexcept { clear_(); }
+	SecretBuffer &operator =(
+		SecretBuffer const &other) {
+		if (this != &other) {
+			SecretBuffer copy{other};
+			value_.swap(copy.value_);
+		}
+		return *this;
+	}
+	SecretBuffer &operator =(
+		SecretBuffer &&other) noexcept {
+		if (this != &other) {
+			clear_();
+			value_.swap(other.value_);
+		}
+		return *this;
+	}
+	SecretBuffer &operator =(
+		char const *value) {
+		return *this = SecretBuffer{value};
+	}
+	SecretBuffer &operator =(
+		std::string_view value) {
+		return *this = SecretBuffer{value};
+	}
+	SecretBuffer &operator =(
+		std::string value) {
+		return *this = SecretBuffer{std::move(value)};
+	}
+	[[nodiscard]] bool empty() const noexcept { return value_.empty(); }
+	[[nodiscard]] std::size_t size() const noexcept { return value_.size(); }
+	[[nodiscard]] char const *data() const noexcept { return value_.data(); }
+	[[nodiscard]] std::string_view view() const noexcept { return value_; }
+	operator std::string_view() const noexcept { return value_; }
+	friend bool operator ==(
+		SecretBuffer const &left,
+		std::string_view right) noexcept {
+		return left.view() == right;
+	}
+	friend bool operator ==(
+		std::string_view left,
+		SecretBuffer const &right) noexcept {
+		return left == right.view();
+	}
+};
 struct ResolvedSecretRotation {
-	std::string active{};
-	std::vector<std::string> previous{};
+	SecretBuffer active{};
+	std::vector<SecretBuffer> previous{};
 	std::size_t min_secret_bytes{16};
 };
 enum class ConfigIssueCode {

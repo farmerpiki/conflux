@@ -13,6 +13,9 @@ if(CONFLUX_BUILD_TESTS)
     conflux_add_python_check(build/openssl-raii
         scripts/check-openssl-raii.py
         "build;lint;security")
+    conflux_add_python_check(build/security-boundaries
+        scripts/check-security-boundaries.py
+        "build;lint;security")
     conflux_add_python_check(build/cmake-source-files
         scripts/check-cmake-source-files.py
         "build;lint")

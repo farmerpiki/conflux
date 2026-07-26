@@ -64,6 +64,12 @@ JWT and signed-cookie verification accepts the active secret and all configured 
 3. Wait longer than the maximum token/cookie lifetime.
 4. Remove the previous secret.
 
+Resolved active and previous values are stored in `conflux::http::SecretBuffer`.
+The buffer preserves value-style copying and `std::string_view` access while
+explicitly wiping its contents before replacement or destruction. Source
+configuration still remains caller-owned; applications should avoid retaining
+extra plaintext copies after resolving rotation settings.
+
 ## Cookie/session storage
 
 Signed cookies only provide integrity. They do not encrypt contents, enforce expiry by themselves, or provide revocation. Store only low-sensitivity opaque identifiers unless the payload has its own expiry and revocation policy.

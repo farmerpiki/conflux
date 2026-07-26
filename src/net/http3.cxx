@@ -168,7 +168,10 @@ void rand_cb(
 	std::uint8_t *dest,
 	std::size_t destlen,
 	ngtcp2_rand_ctx const * /*rand_ctx*/) {
-	RAND_bytes(dest, static_cast<int>(destlen));
+	if (destlen > static_cast<std::size_t>(std::numeric_limits<int>::max())
+		|| RAND_bytes(dest, static_cast<int>(destlen)) != 1) {
+		std::terminate();
+	}
 }
 int get_new_connection_id_cb(
 	ngtcp2_conn * /*conn*/,
@@ -1159,7 +1162,9 @@ private:
 				memcpy(odcid.data, vcid.dcid, vcid.dcidlen);
 				ngtcp2_cid retry_scid{};
 				retry_scid.datalen = kCidLen;
-				RAND_bytes(retry_scid.data, static_cast<int>(retry_scid.datalen));
+				if (RAND_bytes(retry_scid.data, static_cast<int>(retry_scid.datalen)) != 1) {
+					return;
+				}
 				ngtcp2_cid client_scid{};
 				client_scid.datalen = vcid.scidlen;
 				memcpy(client_scid.data, vcid.scid, vcid.scidlen);

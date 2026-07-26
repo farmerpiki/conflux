@@ -42,6 +42,24 @@ public:
 } // namespace
 
 TEST_CASE(
+	"auth secret config: resolved secrets preserve value semantics",
+	"[auth][config][security]") {
+	conflux::http::SecretBuffer active{"active-secret"};
+	auto copy = active;
+	CHECK(copy == "active-secret");
+
+	auto moved = std::move(active);
+	CHECK(active.empty());
+	CHECK(moved.view() == "active-secret");
+
+	copy = "replacement-secret";
+	CHECK(copy == "replacement-secret");
+	copy = std::move(moved);
+	CHECK(moved.empty());
+	CHECK(copy == "active-secret");
+}
+
+TEST_CASE(
 	"auth secret config: missing required production secrets fail closed",
 	"[auth][config]") {
 	Config cfg{};

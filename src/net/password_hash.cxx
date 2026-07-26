@@ -45,7 +45,7 @@ struct PasswordHashOptions {
 };
 
 struct PasswordHashSecrets {
-	std::string verifier_secret{};
+	SecretBuffer verifier_secret{};
 };
 
 struct PasswordHashResourceLimits {

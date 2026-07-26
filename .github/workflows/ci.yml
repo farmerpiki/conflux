@@ -47,6 +47,7 @@ jobs:
           python3 scripts/check-api-surface-map.py
           python3 scripts/check-package-docs.py
           python3 scripts/check-release-notes.py
+          python3 scripts/check-security-boundaries.py
 
       - name: CMake preset shape
         run: |
