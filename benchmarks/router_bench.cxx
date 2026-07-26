@@ -358,6 +358,54 @@ Case make_codec_payload_case_owned(
 			return resp.text_body().size() + resp.headers["Content-Encoding"].size();
 		}};
 }
+[[nodiscard]] std::string load_corpus(
+	std::string_view relative_path) {
+	auto const path = std::filesystem::path{__FILE__}.parent_path() / "corpus" / relative_path;
+	std::ifstream input{path, std::ios::binary};
+	if (!input) {
+		throw std::runtime_error{std::format("cannot open compression corpus: {}", path.string())};
+	}
+	std::ostringstream bytes;
+	bytes << input.rdbuf();
+	return std::move(bytes).str();
+}
+Case make_codec_corpus_case(
+	std::string codec_name,
+	std::string corpus_name,
+	std::shared_ptr<std::string const> payload) {
+	struct State {
+		std::string name;
+		std::string description;
+		conflux::http::Router router;
+		conflux::http::OwnedRequest req;
+		std::shared_ptr<std::string const> payload;
+	};
+	auto state = std::make_shared<State>();
+	state->name = std::format("codec/{}/corpus/{}", codec_name, corpus_name);
+	state->description = std::format(
+		"Compression path pinned to {} for the {} JSON corpus ({} bytes)",
+		codec_name,
+		corpus_name,
+		payload->size());
+	state->payload = std::move(payload);
+	state->router.use(conflux::http::compress_middleware({.min_body_size = 0}));
+	state->router.get("/data", [payload = state->payload](conflux::http::RequestView const &) {
+		return conflux::http::Response::json(*payload);
+	});
+	state->req.method = "GET";
+	state->req.path = "/data";
+	state->req.version = "HTTP/1.1";
+	state->req.remote_addr = "127.0.0.1";
+	state->req.headers["Accept-Encoding"] = codec_name;
+	return Case{
+		.name = state->name,
+		.description = state->description,
+		.default_iterations = iterations_for_payload(state->payload->size()),
+		.run = [state] {
+			auto resp = state->router.dispatch(state->req);
+			return resp.text_body().size() + resp.headers["Content-Encoding"].size();
+		}};
+}
 Case make_gzip_backend_payload_case(
 	conflux::http::GzipBackend backend,
 	std::size_t payload_size) {
@@ -543,23 +591,26 @@ std::vector<Case> build_cases() {
 	cases.push_back(make_route_json_with_compress_negotiation_case());
 	cases.push_back(make_flow_route_case());
 	cases.push_back(make_flow_not_found_case());
+#if CONFLUX_HAS_COMPRESS || CONFLUX_HAS_ZSTD
+	auto const api_response =
+		std::make_shared<std::string const>(load_corpus("route_payloads/content_generation_response.json"));
+	auto const github_events = std::make_shared<std::string const>(load_corpus("github_events.json"));
+#endif
 #if CONFLUX_HAS_COMPRESS
 	cases.push_back(make_codec_payload_case_owned("gzip", 512));
 	cases.push_back(make_codec_payload_case_owned("gzip", 4096));
 	cases.push_back(make_codec_payload_case_owned("gzip", 16384));
 	cases.push_back(make_codec_payload_case_owned("gzip", 65536));
+	cases.push_back(make_codec_corpus_case("gzip", "api_response", api_response));
+	cases.push_back(make_codec_corpus_case("gzip", "github_events", github_events));
 #endif
 #if CONFLUX_HAS_ZSTD
 	cases.push_back(make_codec_payload_case_owned("zstd", 512));
 	cases.push_back(make_codec_payload_case_owned("zstd", 4096));
 	cases.push_back(make_codec_payload_case_owned("zstd", 16384));
 	cases.push_back(make_codec_payload_case_owned("zstd", 65536));
-#endif
-#if CONFLUX_HAS_BROTLI
-	cases.push_back(make_codec_payload_case_owned("br", 512));
-	cases.push_back(make_codec_payload_case_owned("br", 4096));
-	cases.push_back(make_codec_payload_case_owned("br", 16384));
-	cases.push_back(make_codec_payload_case_owned("br", 65536));
+	cases.push_back(make_codec_corpus_case("zstd", "api_response", api_response));
+	cases.push_back(make_codec_corpus_case("zstd", "github_events", github_events));
 #endif
 #if CONFLUX_HAS_COMPRESS
 	cases.push_back(make_gzip_backend_payload_case(conflux::http::GzipBackend::zlib, 512));
@@ -595,7 +646,7 @@ int main(
 	if (argc >= 2 && std::string_view{argv[1]} == "--bench-info") {
 		std::print(
 			"{}\n",
-			R"({"name":"router","parser":"standard","configs":[{"name":"default","extra":{"claim_scope":"diagnostic","interpretation":"Single config covering both kinds of rows: route-lookup/dispatch rows are hot-path micros, and the compress rows are best-case payload compression ceilings on repeated-byte payloads; not gzip/zstd/brotli behavior on real JSON/HTML/API payloads."},"target_ms":500,"max_iterations":1000000,"calibration_iterations":16,"args":["--iterations","0"]}]})");
+			R"({"name":"router","parser":"standard","configs":[{"name":"default","extra":{"claim_scope":"diagnostic","interpretation":"Single config covering route hot-path micros, repeated-byte compression ceilings, and paired realistic API-response/GitHub-events JSON corpus rows for the supported dynamic codecs, gzip and zstd. Brotli remains a precompressed static-sidecar format."},"target_ms":500,"max_iterations":1000000,"calibration_iterations":16,"args":["--iterations","0"]}]})");
 		return 0;
 	}
 	try {

@@ -879,7 +879,7 @@ void print_list(
 void print_usage() {
 	std::println(
 		"Usage: conflux_http11_representative_bench [--workload NAME|all] [--duration N] [--warmup N] "
-		"[--connections N] [--rings N] [--json] [--list]");
+		"[--connections N] [--rings N] [--public-server-defaults] [--json] [--list]");
 }
 
 } // namespace
@@ -890,7 +890,7 @@ int main(
 	bench_info_if_requested(
 		argc,
 		argv,
-		R"({"name":"http11_representative","parser":"standard","configs":[{"name":"smoke","extra":{"label":"live-kernel-sanity","suite":"representative-http11","claim_scope":"sanity","interpretation":"1s, no-warmup live smoke; proves the path runs, not a performance claim on its own."},"args":["--duration","1","--warmup","0","--workload","all","--config-name","smoke"],"reps":1},{"name":"api_mixed_middleware_30s","extra":{"label":"end-to-end-proof","workload":"api_mixed_middleware","claim_scope":"proof-candidate","interpretation":"Representative weighted request mix over a live server with tail latency and counters; public proof candidate (still pair with an external load generator for public comparisons)."},"args":["--duration","30","--warmup","5","--workload","api_mixed_middleware","--config-name","api_mixed_middleware_30s"],"reps":1}]})");
+		R"({"name":"http11_representative","parser":"standard","configs":[{"name":"smoke","extra":{"label":"live-kernel-sanity","suite":"representative-http11","claim_scope":"sanity","interpretation":"1s, no-warmup live smoke; proves the path runs, not a performance claim on its own."},"args":["--duration","1","--warmup","0","--workload","all","--config-name","smoke"],"reps":1},{"name":"api_mixed_middleware_30s","extra":{"label":"end-to-end-proof","workload":"api_mixed_middleware","claim_scope":"proof-candidate","interpretation":"Representative weighted request mix over a live server with benchmark-tuned capacities, tail latency, and counters; pair with the public-defaults row and an external load generator for public comparisons."},"args":["--duration","30","--warmup","5","--workload","api_mixed_middleware","--config-name","api_mixed_middleware_30s"],"reps":1},{"name":"public_server_defaults_30s","extra":{"label":"public-defaults-proof","workload":"api_mixed_middleware","claim_scope":"proof-candidate","interpretation":"The same representative mix using public Config defaults, including production limits and timeouts; only the ephemeral port and startup banner are changed."},"args":["--duration","30","--warmup","5","--workload","api_mixed_middleware","--public-server-defaults","--config-name","public_server_defaults_30s"],"reps":1}]})");
 
 	try {
 		auto const argv_span = std::span{argv, static_cast<std::size_t>(argc)};
@@ -902,6 +902,7 @@ int main(
 		warmup_s = std::max(0, warmup_s);
 		auto const connections_override = option_int(argv_span, "--connections"sv, 0);
 		auto const rings_override = option_int(argv_span, "--rings"sv, 0);
+		bool const public_server_defaults = has_flag(argv_span, "--public-server-defaults"sv);
 
 		TempDir static_root{std::filesystem::temp_directory_path() / std::format("conflux_http11_repr_{}", ::getpid())};
 		write_static_files(static_root.path);
@@ -924,8 +925,17 @@ int main(
 		auto const half = std::max(1u, np / 2);
 		auto const rings = rings_override > 0 ? static_cast<unsigned>(rings_override) : (can_pin ? half : np);
 
-		auto plain = start_server(bench_config(rings), make_router(false, static_root.path, medium_json, body_64k));
-		auto middleware = start_server(bench_config(rings), make_router(true, static_root.path, medium_json, body_64k));
+		auto server_config = [&] {
+			if (!public_server_defaults) {
+				return bench_config(rings);
+			}
+			Config cfg{};
+			cfg.port = 0;
+			cfg.startup_banner = false;
+			return cfg;
+		};
+		auto plain = start_server(server_config(), make_router(false, static_root.path, medium_json, body_64k));
+		auto middleware = start_server(server_config(), make_router(true, static_root.path, medium_json, body_64k));
 		auto selected = select_workloads(workloads, option_value(argv_span, "--workload"sv, "all"sv));
 
 		if (!json) {

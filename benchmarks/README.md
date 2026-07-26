@@ -42,9 +42,9 @@ config's `extra.interpretation`):
 |---|---|---|
 | `http_server` | diagnostic | Endpoint smoke/regression latency over loopback (mostly a single synchronous client send/recv loop) — not throughput, fairness, queueing, or tail latency. |
 | `http_server` compression / full-stack rows | diagnostic | Best-case compression ceiling on tiny, highly compressible payloads. |
-| `router` codec / compress rows | diagnostic | Codec/backend overhead and best-case payload compression on repeated-byte payloads — not real JSON/HTML/API compression. |
-| `cpu_dispatch_impl` JSON scan | diagnostic | SIMD best-case scan ceiling (no special byte) — not enough to justify dispatch policy alone. |
-| `workpool_enqueue_dequeue` single_thread / contended | diagnostic | Task roundtrip latency (task-source + `blocking_join` per job), not raw queue throughput; `external_burst` is closest to queue throughput. |
+| `router` codec / compress rows | diagnostic | Gzip/zstd dynamic-codec overhead over repeated-byte ceilings and paired realistic API-response/GitHub-events JSON corpora. Brotli is intentionally limited to precompressed static sidecars. |
+| `cpu_dispatch_impl` JSON scan | diagnostic | SIMD scan ceiling over no-special-byte inputs and quote positions around vector boundaries; escaped/UTF-8 distributions remain out of scope. |
+| `workpool_enqueue_dequeue` single_thread / contended | diagnostic | Task roundtrip latency (task-source + `blocking_join` per job); use `external_burst` for the supported public enqueue-to-completion throughput path. |
 | `json` `decode/dom+traverse+lookup (sv fields)` | diagnostic | DOM parse + array traversal + member lookup; for typed decode use `json_direct_struct`. _(renamed from `decode/struct-like (sv fields)`)_ |
 | `json` `builder/64-member object (formatted keys)` | diagnostic | Dynamic object construction with `std::format` keys inside the timed loop — not pure builder cost. _(renamed)_ |
 | `json` `find_member/1024-member object (hot indexed, per lookup)` | diagnostic | Hot indexed lookup; pair it with the adjacent hot-miss and parse-plus-cold-first hit/miss rows before making object-lookup claims. _(renamed)_ |
@@ -52,14 +52,17 @@ config's `extra.interpretation`):
 | `http_app_path` | diagnostic | User-space framework cost floor — an internal cost model, not server performance; do not compare to web frameworks. |
 | `http11_representative` smoke | sanity | 1s, no-warmup live smoke. |
 | `http11_representative` `api_mixed_middleware_30s` | proof-candidate | Representative weighted request mix, 30s + 5s warmup, with tail latency and counters. |
+| `http11_representative` `public_server_defaults_30s` | proof-candidate | The same representative mix with public `Config` limits/timeouts; only the ephemeral port and startup banner differ. |
 
 Row renames are recorded in `benchmarks/bench_row_renames.txt` (pre-v1 breaking
 renames are mapped old → new there, since DB history and notebooks match rows by
-name). Deferred work — the remaining missing "opposite-case" rows (realistic
-compression corpora, SIMD special-byte positions, raw queue throughput, and a
-`public_server_defaults_30s` HTTP profile with real limits/timeouts) — is
-tracked as benchmark follow-ups. JSON object lookup now records hot hit/miss,
-parse-only, and parse-plus-cold-first hit/miss rows together.
+name). JSON object lookup records hot hit/miss, parse-only, and
+parse-plus-cold-first hit/miss rows together. Router compression now pairs its
+repeated-byte ceilings with realistic API-response and GitHub-events corpora;
+SIMD string scanning includes quote positions around vector boundaries; and
+`external_burst` covers the supported WorkPool enqueue-to-completion throughput
+path without exposing internal queues. `public_server_defaults_30s` pairs the
+benchmark-tuned representative HTTP run with the real public limits/timeouts.
 
 ## Perf presets
 

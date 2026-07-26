@@ -1,7 +1,4 @@
 module;
-#if CONFLUX_HAS_BROTLI
-	#include <brotli/encode.h>
-#endif
 #if CONFLUX_HAS_ZSTD
 	#include <zstd.h>
 #endif
@@ -360,30 +357,6 @@ std::string pick_encoding(
 	}
 	return {};
 }
-#if CONFLUX_HAS_BROTLI
-std::string brotli_compress(
-	std::string_view input) {
-	std::size_t out_size = BrotliEncoderMaxCompressedSize(input.size());
-	if (out_size == 0) {
-		return {};
-	}
-	std::string out(out_size, '\0');
-	if (BrotliEncoderCompress(
-			BROTLI_DEFAULT_QUALITY,
-			BROTLI_DEFAULT_WINDOW,
-			BROTLI_MODE_TEXT,
-			input.size(),
-			reinterpret_cast<std::uint8_t const *>(input.data()),
-			&out_size,
-			reinterpret_cast<std::uint8_t *>(out.data()))
-		== 0) {
-		return {};
-	}
-	out.resize(out_size);
-	return out;
-}
-#endif // CONFLUX_HAS_BROTLI
-
 #if CONFLUX_HAS_ZSTD
 std::string zstd_compress(
 	std::string_view input) {
@@ -479,7 +452,8 @@ bool set_gzip_backend(
 // ---------------------------------------------------------------------------
 
 // Compress responses using the best encoding the client accepts.
-// Supports br (brotli), zstd, and gzip depending on what was compiled in.
+// Supports zstd and gzip depending on what was compiled in. Brotli is reserved
+// for precompressed static sidecars.
 // Skips small responses, SSE streams, and non-compressible MIME types.
 Router::Middleware compress_middleware(
 	CompressOptions opts = {}) {
@@ -502,10 +476,6 @@ Router::Middleware compress_middleware(
 		}
 
 		std::string compressed;
-#if CONFLUX_HAS_BROTLI
-		if (enc == "br")
-			compressed = compress_detail::brotli_compress(resp.text_body());
-#endif
 #if CONFLUX_HAS_ZSTD
 		if (enc == "zstd")
 			compressed = compress_detail::zstd_compress(resp.text_body());

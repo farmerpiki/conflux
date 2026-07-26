@@ -452,6 +452,36 @@ void bench_json_scan(
 		}
 #endif
 	}
+
+	constexpr std::size_t position_input_size = 256;
+	auto const position_batch = 200UZ;
+	auto const position_warmup = std::max(cfg.warmup / position_batch / 8UZ, 1UZ);
+	auto const position_iters = std::max(cfg.iterations / position_batch / 8UZ, 1UZ);
+	for (std::size_t position: {0UZ, 15UZ, 16UZ, 31UZ, 32UZ, 127UZ, 255UZ}) {
+		std::string input(position_input_size, 'a');
+		input[position] = '"';
+		auto const scanned_bytes = position + 1;
+		emit(measure(
+			std::format("json_scan_str/auto-selected/quote_at_{}", position),
+			[&] {
+				auto const result = conflux_json_scan_str_until_special_auto(input.data(), input.size());
+				bench_keep(result);
+			},
+			position_warmup,
+			position_iters,
+			position_batch,
+			scanned_bytes));
+		emit(measure(
+			std::format("json_scan_str/scalar/quote_at_{}", position),
+			[&] {
+				auto const result = scalar_json_scan_str_until_special(input.data(), input.size());
+				bench_keep(result);
+			},
+			position_warmup,
+			position_iters,
+			position_batch,
+			scanned_bytes));
+	}
 }
 
 void bench_utils(
@@ -885,7 +915,7 @@ int main(
 	bench_info_if_requested(
 		argc,
 		argv,
-		R"({"name":"cpu-dispatch-impl","parser":"standard","configs":[{"name":"default","extra":{"requires":"CONFLUX_SIMD_SELECTION=RUNTIME","claim_scope":"diagnostic","interpretation":"SIMD best-case scan ceiling on no-special-byte input; not the special-byte/escaped/UTF-8 distribution of real JSON, and not sufficient to justify dispatch policy alone."},"target_ms":500,"max_iterations":1000000,"calibration_iterations":16,"args":["--iterations","0","--warmup","0"]}]})");
+		R"({"name":"cpu-dispatch-impl","parser":"standard","configs":[{"name":"default","extra":{"requires":"CONFLUX_SIMD_SELECTION=RUNTIME","claim_scope":"diagnostic","interpretation":"SIMD scan ceilings include no-special-byte inputs plus quote positions around vector boundaries (0/15/16/31/32/127/255); escaped and UTF-8 distributions remain out of scope."},"target_ms":500,"max_iterations":1000000,"calibration_iterations":16,"args":["--iterations","0","--warmup","0"]}]})");
 	auto const cfg = bench_parse_args(std::span{argv, static_cast<std::size_t>(argc)});
 	g_json = cfg.json_out;
 
