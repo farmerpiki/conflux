@@ -833,6 +833,9 @@ def check_header_interface_contracts() -> None:
             "CONFLUX_HEADER_LINK_SMOKE": "missing opt-in linked header smoke option",
             "CONFLUX_RUN_HEADER_COMPONENT_SMOKE": "missing opt-in full header component smoke option",
             'CONFLUX_INTERFACE_MODE STREQUAL "HEADER_INTERFACE"': "API surface definitions must handle header mode separately",
+            "sanitizer builds require CONFLUX_SIMD_SELECTION=DIRECT": (
+                "sanitizer lanes must reject runtime SIMD dispatch"
+            ),
             "CONFLUX_WANT_HTTP_POLICY": "header API surface macros must derive from resolved component flags",
             "CONFLUX_RUN_INSTALL_TREE_SMOKE": "missing opt-in install-tree smoke CTest option",
             "add_test(NAME build/install-tree-smoke": "missing install-tree smoke CTest guard",

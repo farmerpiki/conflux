@@ -69,6 +69,10 @@ IFUNC and resolve once to AVX2, SSE2, or scalar code. Other runtime builds keep
 guarded call-site fallback. The generated binary remains runnable on machines
 that lack those features and falls back to scalar code.
 
+Sanitizer presets resolve `AUTO` to `DIRECT`, never IFUNC. Configuration rejects
+an explicit `RUNTIME` selection when ASan, UBSan, or TSan is enabled because
+relocation-time resolvers are intentionally kept outside instrumentation lanes.
+
 `CONFLUX_SIMD_SELECTION=DIRECT` removes runtime AVX2 probes from selected SIMD
 scan call sites. While the stdsimd objects are built with `-mavx2`, direct
 `STDX`/`STD26` builds are AVX2-specific and must only be shipped when package

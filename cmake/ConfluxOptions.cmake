@@ -561,6 +561,13 @@ if(CONFLUX_INTERFACE_MODE STREQUAL "HEADER_INTERFACE"
         "HEADER_INTERFACE yet; use DIRECT or MODULE_INTERFACE")
 endif()
 
+if(_conflux_simd_selection_runtime
+        AND (CONFLUX_ENABLE_ASAN OR CONFLUX_ENABLE_UBSAN OR CONFLUX_ENABLE_TSAN))
+    message(FATAL_ERROR
+        "conflux: sanitizer builds require CONFLUX_SIMD_SELECTION=DIRECT; "
+        "ELF IFUNC/runtime dispatch is reserved for unsanitized distribution builds")
+endif()
+
 set(_conflux_cpu_feature_probes_runtime OFF)
 if(CONFLUX_ENABLE_CPU_DISPATCH OR _conflux_simd_selection_runtime)
     set(_conflux_cpu_feature_probes_runtime ON)
