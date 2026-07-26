@@ -10,6 +10,15 @@ if(CONFLUX_BUILD_TESTS)
     conflux_add_python_check(build/no-std-streams
         scripts/check_no_std_streams.py
         "build;lint")
+    conflux_add_python_check(build/catch-all-classification
+        scripts/check-empty-catch-rationale.py
+        "build;lint")
+    add_test(NAME build/catch-all-classification-self-test
+        COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/scripts/check-empty-catch-rationale.py"
+                --self-test)
+    set_tests_properties(build/catch-all-classification-self-test PROPERTIES
+        LABELS "build;lint")
     conflux_add_python_check(build/openssl-raii
         scripts/check-openssl-raii.py
         "build;lint;security")

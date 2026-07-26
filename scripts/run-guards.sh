@@ -47,6 +47,7 @@ add_core_guards() {
 add_code_guards() {
 	add_guard no-std-streams
 	add_guard empty-catch-rationale
+	add_guard catch-all-classification-self-test
 	add_guard module-interface-regressions
 	add_guard public-api-map-docs
 }
@@ -180,6 +181,7 @@ run_guard() {
 		capability-report-docs) python3 scripts/check-capability-report-docs.py ;;
 		cmake-preset-build-dir) python3 scripts/check-cmake-preset-build-dir.py . ;;
 		cmake-source-files) python3 scripts/check-cmake-source-files.py ;;
+		catch-all-classification-self-test) python3 scripts/check-empty-catch-rationale.py --self-test ;;
 		component-map) python3 scripts/check-component-map.py ;;
 		cost-lifetime-docs) python3 scripts/check-cost-lifetime-docs.py ;;
 		empty-catch-rationale) python3 scripts/check-empty-catch-rationale.py . ;;
