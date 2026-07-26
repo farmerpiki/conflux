@@ -1,21 +1,37 @@
 add_executable(conflux_json_builder_tests json_builder_test.cxx)
 target_link_libraries(conflux_json_builder_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_array_tests json_codec_array_test.cxx)
-target_link_libraries(conflux_json_codec_array_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_array_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_builtin_tests json_codec_builtin_test.cxx)
-target_link_libraries(conflux_json_codec_builtin_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_builtin_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_custom_tests json_codec_custom_test.cxx)
-target_link_libraries(conflux_json_codec_custom_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_custom_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_encode_tests json_codec_encode_test.cxx)
-target_link_libraries(conflux_json_codec_encode_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_encode_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_members_tests json_codec_members_test.cxx)
-target_link_libraries(conflux_json_codec_members_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_members_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_optional_member_tests json_codec_optional_member_test.cxx)
-target_link_libraries(conflux_json_codec_optional_member_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_optional_member_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_map_tests json_codec_map_test.cxx)
-target_link_libraries(conflux_json_codec_map_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_map_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_codec_pair_tuple_tests json_codec_pair_tuple_test.cxx)
-target_link_libraries(conflux_json_codec_pair_tuple_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_codec_pair_tuple_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_document_tests json_document_test.cxx)
 target_link_libraries(conflux_json_document_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_dom_path_tests json_dom_path_test.cxx)

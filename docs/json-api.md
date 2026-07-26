@@ -608,6 +608,12 @@ Use `std::nullopt` when a writer helper should emit explicit JSON `null`.
 
 ## Codec System
 
+The public `conflux.json:codec` partition is a stable facade over smaller
+interface partitions for codec traits, reader decoding, the in-memory fast
+path, encoding, and schema/validation helpers. Applications should continue to
+import `conflux.json`; the partitions are implementation boundaries, not
+supported entry points or separate feature-selection points.
+
 ### Built-in codecs
 
 `decode<T>` and `encode` (via `ValueBuilder::set`) work out of the box for:

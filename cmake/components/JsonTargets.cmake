@@ -14,6 +14,11 @@ conflux_add_module_library(conflux_json
         ${CONFLUX_SRC_ROOT}/json.cppm
         ${CONFLUX_SRC_ROOT}/json_api.cxx
         ${CONFLUX_SRC_ROOT}/json_codec.cxx
+        ${CONFLUX_SRC_ROOT}/json_codec_core.cxx
+        ${CONFLUX_SRC_ROOT}/json_codec_reader.cxx
+        ${CONFLUX_SRC_ROOT}/json_codec_fastpath.cxx
+        ${CONFLUX_SRC_ROOT}/json_codec_encode.cxx
+        ${CONFLUX_SRC_ROOT}/json_codec_extras.cxx
 )
 target_compile_features(conflux_json PUBLIC cxx_std_23)
 target_sources(conflux_json
