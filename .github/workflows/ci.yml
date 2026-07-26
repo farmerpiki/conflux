@@ -48,6 +48,9 @@ jobs:
           python3 scripts/check-package-docs.py
           python3 scripts/check-release-notes.py
           python3 scripts/check-security-boundaries.py
+          python3 scripts/check-security-boundaries.py --self-test
+          python3 scripts/check-verification-lanes.py
+          python3 scripts/check-verification-lanes.py --self-test
 
       - name: CMake preset shape
         run: |

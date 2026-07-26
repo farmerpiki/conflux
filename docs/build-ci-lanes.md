@@ -63,6 +63,11 @@ The default matrix is:
 - `tsan-clang-libcxx` — TSan correctness.
 - `tsan-gcc-stdcxx` — TSan correctness.
 
+The weekly `Scheduled Verification` workflow runs the Clang TSan lane, bounded
+fuzz smoke, and one optimized release build/test lane. It uploads the resolved
+toolchain/dependency versions and the runtime capability report so capability
+fallback coverage is visible rather than inferred from the runner label.
+
 The correctness lane includes `build/module-fragility-regression`, a cheap
 source-shape check that keeps known fragile module interfaces from regrowing
 `import std`, coroutine bodies, or private implementation units in public module
@@ -99,6 +104,25 @@ ctest --preset fuzz-clang-stdcxx
 BUILD_DIR="$(python3 scripts/cmake-preset-build-dir.py "$PWD" fuzz-clang-stdcxx)"
 ctest --test-dir "$BUILD_DIR" -L fuzz-smoke --output-on-failure
 ```
+
+## Source coverage lane
+
+Use:
+
+```sh
+scripts/run-coverage.sh
+```
+
+The `coverage-clang-libcxx` preset is an unsanitized, non-LTO Clang 21 build
+with source-based coverage instrumentation. The runner builds the lane, runs
+CTest with collision-safe raw profile names, merges them with `llvm-profdata`,
+and writes both a text summary and an HTML report below
+`/tmp/conflux/coverage-clang-libcxx/coverage/report`.
+
+Coverage is diagnostic evidence, not a release percentage gate. Review the
+uncovered branches for the subsystem being changed—especially cancellation,
+capacity, and protocol error legs—and record any intentionally unreachable
+path in its owning test or contract document.
 
 ## Performance build lane
 

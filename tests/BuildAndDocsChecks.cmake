@@ -16,6 +16,15 @@ if(CONFLUX_BUILD_TESTS)
     conflux_add_python_check(build/security-boundaries
         scripts/check-security-boundaries.py
         "build;lint;security")
+    conflux_add_python_check(build/verification-lanes
+        scripts/check-verification-lanes.py
+        "build;lint;ci")
+    add_test(NAME build/verification-lanes-self-test
+        COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/scripts/check-verification-lanes.py"
+                --self-test)
+    set_tests_properties(build/verification-lanes-self-test PROPERTIES
+        LABELS "build;lint;ci")
     conflux_add_python_check(build/cmake-source-files
         scripts/check-cmake-source-files.py
         "build;lint")

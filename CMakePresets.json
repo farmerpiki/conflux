@@ -212,6 +212,22 @@
       }
     },
     {
+      "name": "coverage-clang-libcxx",
+      "displayName": "Coverage · clang++ · libc++",
+      "inherits": "clang-libcxx",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CONFLUX_ENABLE_COVERAGE": "ON",
+        "CONFLUX_ENABLE_ASAN": "OFF",
+        "CONFLUX_ENABLE_UBSAN": "OFF",
+        "CONFLUX_ENABLE_TSAN": "OFF",
+        "CONFLUX_ENABLE_LTO": "OFF",
+        "CONFLUX_BUILD_TESTS": "ON",
+        "CONFLUX_BUILD_EXAMPLES": "OFF",
+        "CONFLUX_BUILD_BENCHMARKS": "OFF"
+      }
+    },
+    {
       "name": "debug-header-clang-libcxx-import-std",
       "displayName": "Debug · generated headers · clang++ · libc++ · import std",
       "inherits": "debug-header-clang-libcxx",
@@ -809,6 +825,10 @@
       "configurePreset": "tsan-clang-libcxx"
     },
     {
+      "name": "coverage-clang-libcxx",
+      "configurePreset": "coverage-clang-libcxx"
+    },
+    {
       "name": "tsan-gcc-stdcxx",
       "configurePreset": "tsan-gcc-stdcxx"
     },
@@ -821,6 +841,16 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "coverage-clang-libcxx",
+      "configurePreset": "coverage-clang-libcxx",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
     {
       "name": "release-clang-libcxx",
       "configurePreset": "release-clang-libcxx",

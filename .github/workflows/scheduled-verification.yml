@@ -1,0 +1,67 @@
+name: Scheduled Verification
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+  group: scheduled-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  extended-verification:
+    name: TSan, fuzz, and release
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: conflux_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_USER: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d conflux_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build CI toolchain image
+        run: docker build -f .github/docker/ci-toolchain.Dockerfile -t conflux-ci-toolchain .
+
+      - name: Run extended verification
+        run: |
+          mkdir -p "$RUNNER_TEMP/conflux-evidence"
+          docker run --rm \
+            --privileged \
+            --network host \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --ulimit memlock=-1:-1 \
+            -v "$PWD:/work" \
+            -v "$RUNNER_TEMP/conflux-evidence:/evidence" \
+            -w /work \
+            -e PG_TEST_CONNINFO="host=127.0.0.1 port=5432 dbname=conflux_test user=postgres" \
+            -e SCHEDULED_ARTIFACT_DIR=/evidence \
+            conflux-ci-toolchain \
+            bash -lc scripts/run-scheduled-verification.sh
+
+      - name: Upload capability and toolchain evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: scheduled-verification-evidence
+          path: ${{ runner.temp }}/conflux-evidence
+          if-no-files-found: error

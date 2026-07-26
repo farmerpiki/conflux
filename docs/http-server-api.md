@@ -1187,6 +1187,14 @@ In-flight requests are allowed to complete. New accepts stop immediately. A conf
 
 ## Error handlers
 
+Expected application failures should stay in the value channel:
+`http::Result<T>`, `std::unexpected`, and problem responses are normal handler
+outcomes and preserve typed status/details without exception unwinding. A
+thrown exception is the safety net for an unexpected handler or task failure;
+dispatch catches it, invokes `on_error` when configured, and otherwise produces
+the framework's internal-error response. Do not throw for validation,
+authorization, not-found, or other routine HTTP outcomes.
+
 ```cpp
 router.on_not_found([](http::RequestView const& req) -> http::Response {
     return http::Response::json(R"({"error":"not found"})", 404);

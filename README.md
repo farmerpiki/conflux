@@ -48,6 +48,26 @@ compatibility consumers that cannot use modules; they are not the design center
 for new API work and are supported only for the components and toolchains
 covered by the matching release evidence.
 
+### Use the checked-in toolchain container
+
+The CI image is also the shortest reproducible path to the supported compilers,
+CMake, Ninja, and development libraries:
+
+```sh
+docker build -f .github/docker/ci-toolchain.Dockerfile -t conflux-toolchain .
+docker run --rm --privileged \
+  --security-opt seccomp=unconfined \
+  --ulimit memlock=-1:-1 \
+  -v "$PWD:/work" -w /work \
+  conflux-toolchain \
+  bash -lc 'cmake --preset dev-json && cmake --build --preset dev-json'
+```
+
+The preset writes the build below `/tmp/conflux` inside the disposable
+container. Mount a separate host directory at `/tmp/conflux` when retaining an
+incremental build between runs. Runtime tests additionally need the privileged,
+seccomp, and memlock settings shown above so `io_uring` preflight is meaningful.
+
 ## First-contact docs
 
 Read the release-facing docs in this order:

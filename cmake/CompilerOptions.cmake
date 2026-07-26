@@ -88,6 +88,15 @@ function(conflux_apply_compiler_options target)
         target_link_options(${target}    INTERFACE -fsanitize=thread)
     endif()
 
+    if(CONFLUX_ENABLE_COVERAGE)
+        target_compile_options(${target} INTERFACE
+            -fprofile-instr-generate
+            -fcoverage-mapping)
+        target_link_options(${target} INTERFACE
+            -fprofile-instr-generate
+            -fcoverage-mapping)
+    endif()
+
     # ── LTO ──────────────────────────────────────────────────────────────────
     if(CONFLUX_ENABLE_LTO)
         string(TOUPPER "${CONFLUX_LTO_MODE}" _conflux_lto_mode)

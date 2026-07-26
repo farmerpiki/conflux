@@ -327,6 +327,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
 option(CONFLUX_ENABLE_ASAN    "Build with AddressSanitizer"                  OFF)
 option(CONFLUX_ENABLE_UBSAN   "Build with UBSanitizer"                       OFF)
 option(CONFLUX_ENABLE_TSAN    "Build with ThreadSanitizer"                   OFF)
+option(CONFLUX_ENABLE_COVERAGE "Build with Clang source-based coverage"      OFF)
 option(CONFLUX_ENABLE_LTO     "Enable link-time optimisation"                OFF)
 set(CONFLUX_LTO_MODE "AUTO" CACHE STRING "LTO mode when CONFLUX_ENABLE_LTO=ON: AUTO, THIN, or FULL")
 set_property(CACHE CONFLUX_LTO_MODE PROPERTY STRINGS AUTO THIN FULL)
@@ -597,4 +598,18 @@ if((CONFLUX_PGO_GENERATE OR NOT CONFLUX_PGO_PROFILE_DIR STREQUAL "")
     message(FATAL_ERROR
         "PGO presets must not enable ASan/UBSan/TSan. Generate profiles from "
         "optimized, unsanitized builds and keep sanitizer coverage in the correctness lane.")
+endif()
+
+if(CONFLUX_ENABLE_COVERAGE
+    AND (CONFLUX_ENABLE_ASAN OR CONFLUX_ENABLE_UBSAN OR CONFLUX_ENABLE_TSAN
+         OR CONFLUX_ENABLE_LTO OR CONFLUX_PGO_GENERATE
+         OR NOT CONFLUX_PGO_PROFILE_DIR STREQUAL ""))
+    message(FATAL_ERROR
+        "Coverage presets must stay separate from sanitizers, LTO, and PGO so "
+        "the report maps directly to the tested source build.")
+endif()
+
+if(CONFLUX_ENABLE_COVERAGE AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR
+        "CONFLUX_ENABLE_COVERAGE uses Clang source-based coverage and requires Clang.")
 endif()
