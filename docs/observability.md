@@ -50,6 +50,14 @@ middleware such as `request_id_middleware`, `tracing_middleware`,
 `structured_log_middleware`, and `metrics_middleware` remains available for
 services that need custom wiring.
 
+`structured_log_middleware` formats on the request lane and hands complete
+lines to a dedicated writer thread. Its queue is bounded by both
+`max_queued_lines` and `max_queued_bytes`; a full queue drops the new line
+instead of blocking a ring thread. Retain the value-semantic
+`StructuredLogCounters` supplied in the options to observe `written_lines()`,
+`dropped_lines()`, and `write_errors()`. Destroying the middleware drains
+accepted lines before the writer stops.
+
 When an `App` with observability creates a `conflux::http::HttpServer`, it passes internal
 server hooks that record parser/admission rejections into the same registry as
 the app middleware. Manually constructed `Router` + `conflux::http::HttpServer` stacks can use

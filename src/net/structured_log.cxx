@@ -16,8 +16,37 @@ import conflux.net.http.json_string;
 import conflux.net.router;
 import conflux.net.http.response;
 import conflux.utils;
+namespace conflux::http::structured_log_detail {
+
+class LogSink;
+
+} // namespace conflux::http::structured_log_detail
 export namespace conflux::http {
 
+class StructuredLogCounters {
+	struct State {
+		std::atomic<std::uint64_t> written_lines{};
+		std::atomic<std::uint64_t> dropped_lines{};
+		std::atomic<std::uint64_t> write_errors{};
+	};
+	std::shared_ptr<State> state_{std::make_shared<State>()};
+
+	void record_written_() const noexcept { state_->written_lines.fetch_add(1, std::memory_order_relaxed); }
+	void record_dropped_() const noexcept { state_->dropped_lines.fetch_add(1, std::memory_order_relaxed); }
+	void record_error_() const noexcept { state_->write_errors.fetch_add(1, std::memory_order_relaxed); }
+	friend class structured_log_detail::LogSink;
+
+public:
+	[[nodiscard]] std::uint64_t written_lines() const noexcept {
+		return state_->written_lines.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] std::uint64_t dropped_lines() const noexcept {
+		return state_->dropped_lines.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] std::uint64_t write_errors() const noexcept {
+		return state_->write_errors.load(std::memory_order_relaxed);
+	}
+};
 struct StructuredLogOptions {
 	// Path to the log file. Empty = write to stderr.
 	std::string log_file;
@@ -26,38 +55,104 @@ struct StructuredLogOptions {
 	bool daily_rotate{false};
 	// Optional application name added as "app" field to every line.
 	std::string app_name;
+	std::size_t max_queued_lines{4096};
+	std::size_t max_queued_bytes{4U * 1024U * 1024U};
+	StructuredLogCounters counters{};
 };
-namespace structured_log_detail {
 
-} // namespace structured_log_detail
-// LogSink at module scope (not anonymous namespace) so std::make_shared<LogSink> works.
+} // namespace conflux::http
+namespace conflux::http::structured_log_detail {
+
 class LogSink {
 public:
 	explicit LogSink(
 		std::string path,
-		bool daily_rotate)
+		bool daily_rotate,
+		std::size_t max_queued_lines,
+		std::size_t max_queued_bytes,
+		StructuredLogCounters counters)
 		: path_(std::move(path))
-		, daily_rotate_(daily_rotate) {
+		, daily_rotate_(daily_rotate)
+		, max_queued_lines_(max_queued_lines)
+		, max_queued_bytes_(max_queued_bytes)
+		, counters_(std::move(counters)) {
+		if (max_queued_lines_ == 0 || max_queued_bytes_ == 0) {
+			throw std::invalid_argument{"structured_log: queue bounds must be positive"};
+		}
 		if (path_.empty()) {
 			stderr_ = true;
+		}
+		writer_ = std::thread{[this] { run_(); }};
+	}
+	~LogSink() noexcept {
+		{
+			std::scoped_lock const lock{queue_mtx_};
+			stopping_ = true;
+		}
+		queue_ready_.notify_one();
+		if (writer_.joinable()) {
+			writer_.join();
 		}
 	}
 	LogSink(LogSink const &) = delete;
 	LogSink &operator =(LogSink const &) = delete;
 	void write(
-		std::string const &line) {
-		std::scoped_lock const lk{mtx_};
-		maybe_rotate();
-		int const fd = current_fd();
-		if (fd < 0) {
-			return;
-		}
-		std::string l = line + '\n';
-		auto bytes = std::as_bytes(std::span{l});
-		[[maybe_unused]] auto _ = conflux::file_io_sync::blocking_write_all_fd(fd, bytes);
+		std::string line) noexcept {
+		try {
+			{
+				std::scoped_lock const lock{queue_mtx_};
+				if (stopping_
+					|| queue_.size() >= max_queued_lines_
+					|| line.size() > max_queued_bytes_ - queued_bytes_) {
+					counters_.record_dropped_();
+					return;
+				}
+				auto const line_bytes = line.size();
+				queue_.push_back(std::move(line));
+				queued_bytes_ += line_bytes;
+			}
+			queue_ready_.notify_one();
+		} catch (...) { counters_.record_dropped_(); }
 	}
 
 private:
+	void run_() noexcept {
+		for (;;) {
+			std::string line;
+			{
+				std::unique_lock lock{queue_mtx_};
+				queue_ready_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+				if (queue_.empty()) {
+					if (stopping_) {
+						return;
+					}
+					continue;
+				}
+				line = std::move(queue_.front());
+				queue_.pop_front();
+				queued_bytes_ -= line.size();
+			}
+			write_line_(line);
+		}
+	}
+	void write_line_(
+		std::string &line) noexcept {
+		try {
+			maybe_rotate();
+			int const fd = current_fd();
+			if (fd < 0) {
+				counters_.record_error_();
+				return;
+			}
+			line.push_back('\n');
+			auto bytes = std::as_bytes(std::span{line});
+			if (conflux::file_io_sync::blocking_write_all_fd(fd, bytes)) {
+				counters_.record_written_();
+			} else {
+				counters_.record_error_();
+			}
+		} catch (...) { counters_.record_error_(); }
+	}
 	[[nodiscard]] int current_fd() const noexcept { return stderr_ ? STDERR_FILENO : file_.fd(); }
 	void maybe_rotate() {
 		if (path_.empty()) {
@@ -80,8 +175,7 @@ private:
 		}
 		auto file = conflux::file_io_sync::blocking_open_file(fpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
 		if (!file) {
-			conflux::utils::eprintln(
-				std::format("structured_log: open '{}' failed: {}", fpath, file.error().what()));
+			conflux::utils::eprintln(std::format("structured_log: open '{}' failed: {}", fpath, file.error().what()));
 		} else {
 			file_ = std::move(*file);
 		}
@@ -89,15 +183,32 @@ private:
 	}
 	std::string path_;
 	bool daily_rotate_;
-	std::mutex mtx_;
+	std::size_t max_queued_lines_;
+	std::size_t max_queued_bytes_;
+	StructuredLogCounters counters_;
+	std::mutex queue_mtx_;
+	std::condition_variable queue_ready_;
+	std::deque<std::string> queue_;
+	std::size_t queued_bytes_{};
+	bool stopping_{false};
+	std::thread writer_;
 	bool stderr_{false};
 	conflux::file_io_sync::UniqueFd file_{};
 	int current_day_{-1};
 };
+
+} // namespace conflux::http::structured_log_detail
+export namespace conflux::http {
+
 Router::Middleware structured_log_middleware(
 	StructuredLogOptions opts = {}) {
 	std::string app_name = std::move(opts.app_name);
-	auto sink = std::make_shared<LogSink>(std::move(opts.log_file), opts.daily_rotate);
+	auto sink = std::make_shared<structured_log_detail::LogSink>(
+		std::move(opts.log_file),
+		opts.daily_rotate,
+		opts.max_queued_lines,
+		opts.max_queued_bytes,
+		std::move(opts.counters));
 
 	return [sink, app_name = std::move(app_name)](
 			   conflux::http::RequestView const &req,
@@ -140,7 +251,7 @@ Router::Middleware structured_log_middleware(
 			conflux::http::detail::append_json_string(line, app_name);
 		}
 		line += '}';
-		sink->write(line);
+		sink->write(std::move(line));
 		return resp;
 	};
 }

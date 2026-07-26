@@ -18,6 +18,21 @@ namespace {
 
 std::uint16_t g_slog_port = 0;
 char g_slog_path[64]{};
+conflux::http::StructuredLogCounters g_slog_counters;
+
+template<class Predicate>
+bool wait_until(
+	Predicate &&ready,
+	std::chrono::milliseconds timeout = std::chrono::milliseconds{500}) {
+	auto const deadline = std::chrono::steady_clock::now() + timeout;
+	while (!std::invoke(ready)) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+	}
+	return true;
+}
 
 Document require_json_text(
 	std::string_view text) {
@@ -79,7 +94,9 @@ void ensure_slog_server() {
 		::close(tmp);
 
 		conflux::http::Router router;
-		router.use(conflux::http::structured_log_middleware({.log_file = g_slog_path, .app_name = "test"}));
+		router.use(
+			conflux::http::structured_log_middleware(
+				{.log_file = g_slog_path, .app_name = "test", .counters = g_slog_counters}));
 		router.get("/ping", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("pong"); });
 		g_slog_port = start_mw_server(mw_config(), std::move(router));
 	});
@@ -90,9 +107,10 @@ void ensure_slog_server() {
 TEST_CASE(
 	"structured_log: request is logged as a JSON line to file") {
 	ensure_slog_server();
+	auto const written_before = g_slog_counters.written_lines();
 	auto resp = http_get_on(g_slog_port, "/ping");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
-	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	REQUIRE(wait_until([written_before] { return g_slog_counters.written_lines() > written_before; }));
 
 	auto const doc = require_json_text(read_log_file(g_slog_path));
 	check_json_string_at(doc, "/method", "GET");
@@ -111,13 +129,14 @@ TEST_CASE(
 
 	Config cfg = mw_config();
 	conflux::http::Router router;
-	router.use(conflux::http::structured_log_middleware({.log_file = path}));
+	conflux::http::StructuredLogCounters counters;
+	router.use(conflux::http::structured_log_middleware({.log_file = path, .counters = counters}));
 	router.get("/x", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("x"); });
 	ScopedTestServer srv{cfg, std::move(router)};
 
 	auto resp = http_get_on(srv.port(), "/x");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
-	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	REQUIRE(wait_until([&counters] { return counters.written_lines() == 1; }));
 
 	auto const doc = require_json_text(read_log_file(path));
 	::unlink(path);
@@ -135,7 +154,8 @@ TEST_CASE(
 
 	Config cfg = mw_config();
 	conflux::http::Router router;
-	router.use(conflux::http::structured_log_middleware({.log_file = path, .app_name = "test"}));
+	conflux::http::StructuredLogCounters counters;
+	router.use(conflux::http::structured_log_middleware({.log_file = path, .app_name = "test", .counters = counters}));
 	router.get("/{*path}", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("ok"); });
 	ScopedTestServer srv{cfg, std::move(router)};
 
@@ -149,12 +169,34 @@ TEST_CASE(
 	REQUIRE(client.send(raw_request, MSG_NOSIGNAL) == static_cast<ssize_t>(raw_request.size()));
 	auto resp = client.read_one_response();
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
-	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	REQUIRE(wait_until([&counters] { return counters.written_lines() == 1; }));
 
 	auto const doc = require_json_text(read_log_file(path));
 	::unlink(path);
 	check_json_string_at(doc, "/app", "test");
 	check_json_string_at(doc, "/path", "/q\"");
+}
+
+TEST_CASE(
+	"structured_log: bounded queue reports oversized lines without blocking handlers") {
+	char path[64]{};
+	std::strcpy(path, "/tmp/conflux_slog4_XXXXXX");
+	int const tmp = ::mkstemp(path);
+	REQUIRE(tmp >= 0);
+	::close(tmp);
+
+	conflux::http::StructuredLogCounters counters;
+	conflux::http::Router router;
+	router.use(
+		conflux::http::structured_log_middleware({.log_file = path, .max_queued_bytes = 1, .counters = counters}));
+	router.get("/x", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("x"); });
+	ScopedTestServer srv{mw_config(), std::move(router)};
+
+	auto resp = http_get_on(srv.port(), "/x");
+	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
+	REQUIRE(wait_until([&counters] { return counters.dropped_lines() == 1; }));
+	CHECK(counters.written_lines() == 0);
+	::unlink(path);
 }
 
 TEST_CASE(
