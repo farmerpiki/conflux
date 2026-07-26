@@ -81,7 +81,10 @@ if(CONFLUX_BUILD_TESTS)
         "build;presets")
 
     add_test(NAME build/header-first-contact-smoke
-        COMMAND "${PROJECT_SOURCE_DIR}/scripts/check-header-first-contact-smoke.sh"
+        COMMAND "${CMAKE_COMMAND}" -E env
+                "CXX=${CMAKE_CXX_COMPILER}"
+                "CXXFLAGS=${CMAKE_CXX_FLAGS}"
+                "${PROJECT_SOURCE_DIR}/scripts/check-header-first-contact-smoke.sh"
                 "${PROJECT_SOURCE_DIR}")
     set_tests_properties(build/header-first-contact-smoke PROPERTIES
         LABELS "build;headers;package"
