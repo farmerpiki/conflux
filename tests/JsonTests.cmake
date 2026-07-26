@@ -76,9 +76,13 @@ target_link_libraries(conflux_json_patch_tests PRIVATE conflux conflux_options C
 add_executable(conflux_json_pointer_tests json_pointer_test.cxx)
 target_link_libraries(conflux_json_pointer_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_reader_decode_tests json_reader_decode_test.cxx)
-target_link_libraries(conflux_json_reader_decode_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_reader_decode_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_reader_tests json_reader_test.cxx)
-target_link_libraries(conflux_json_reader_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+target_link_libraries(
+    conflux_json_reader_tests
+    PRIVATE conflux_json conflux_json_native_provider conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_sax_tests json_sax_test.cxx)
 target_link_libraries(conflux_json_sax_tests PRIVATE conflux conflux_options Catch2::Catch2WithMain)
 add_executable(conflux_json_schema_tests json_schema_test.cxx)

@@ -275,7 +275,7 @@ TEST_CASE(
 TEST_CASE(
 	"phase4: JsonStringToken append_decoded_to for escaped string",
 	"[phase4]") {
-	JsonReader r{R"("hello\nworld")"};
+	JsonReader r{R"("hello\n\uD83D\uDE00")"};
 	auto ev = r.next();
 	REQUIRE(ev.has_value());
 	REQUIRE(ev->has_value());
@@ -285,7 +285,7 @@ TEST_CASE(
 	std::string out;
 	auto res = r.string_token().append_decoded_to(out);
 	REQUIRE(res.has_value());
-	CHECK(out == "hello\nworld");
+	CHECK(out == "hello\n\xF0\x9F\x98\x80");
 }
 TEST_CASE(
 	"phase4: JsonStringToken decode_into caller buffer",

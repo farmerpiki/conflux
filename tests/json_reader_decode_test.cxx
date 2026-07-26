@@ -523,6 +523,22 @@ TEST_CASE(
 	REQUIRE(latin1->size() == 2UZ);
 	CHECK(static_cast<unsigned char>((*latin1)[0]) == 0xC3U);
 	CHECK(static_cast<unsigned char>((*latin1)[1]) == 0xA9U);
+
+	auto emoji = decode_full<std::string>(R"("\uD83D\uDE00")");
+	REQUIRE(emoji.has_value());
+	CHECK(*emoji == "\xF0\x9F\x98\x80");
+
+	constexpr std::array invalid_surrogates{
+		R"("\uD83D")",
+		R"("\uD83D\u0041")",
+		R"("\uDC00")",
+	};
+	for (std::string_view input: invalid_surrogates) {
+		CAPTURE(input);
+		auto decoded = decode_full<std::string>(input);
+		REQUIRE_FALSE(decoded.has_value());
+		CHECK(decoded.error().code == JsonIssueCode::invalid_unicode_escape);
+	}
 }
 TEST_CASE(
 	"phase4: JsonReader direct object string fast path preserves escaped values",

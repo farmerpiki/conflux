@@ -534,20 +534,23 @@ template<class String>
 				}
 				std::uint32_t cp = *cp_opt;
 				p += 4;
-				if (cp >= 0xD800U && cp <= 0xDBFFU) {
+				std::optional<std::uint32_t> low;
+				if (detail::is_high_surrogate(cp)) {
 					// High surrogate: a \uXXXX low surrogate must follow.
-					if (p + 6 > end || p[0] != '\\' || p[1] != 'u') {
+					if (end - p < 6 || p[0] != '\\' || p[1] != 'u') {
 						return FpStatus::bail;
 					}
-					auto lo_opt = fp_hex4(p + 2);
-					if (!lo_opt || *lo_opt < 0xDC00U || *lo_opt > 0xDFFFU) {
+					low = fp_hex4(p + 2);
+					if (!low) {
 						return FpStatus::bail;
 					}
-					cp = 0x10000U + ((cp - 0xD800U) << 10U) + (*lo_opt - 0xDC00U);
 					p += 6;
-				} else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+				}
+				auto const resolved = detail::resolve_utf16_surrogate(cp, low);
+				if (!resolved) {
 					return FpStatus::bail;
 				}
+				cp = resolved.code_point;
 				// Append UTF-8.
 				if (cp < 0x80U) {
 					out.push_back(static_cast<char>(cp));

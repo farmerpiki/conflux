@@ -3,6 +3,7 @@ module conflux.json;
 import std;
 import std.compat;
 import conflux.types;
+import :api;
 
 namespace conflux::json {
 
@@ -69,10 +70,9 @@ std::expected<void, JsonError> JsonReader::parse_str_into_token(
 			char const esc = input_[pos_];
 			if (esc == 'u') {
 				adv();
-				if (pos_ + 4 > input_.size()) {
+				if (pos_ > input_.size() || input_.size() - pos_ < 4) {
 					return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "invalid \\uXXXX"));
 				}
-				// NOLINTBEGIN(readability-magic-numbers)
 				auto cp_opt = detail::hex4_from_sv(input_, pos_);
 				if (!cp_opt) {
 					return std::unexpected(
@@ -80,10 +80,16 @@ std::expected<void, JsonError> JsonReader::parse_str_into_token(
 				}
 				std::uint32_t cp = *cp_opt;
 				adv(4);
-				if (cp >= 0xD800U && cp <= 0xDBFFU) {
-					if (pos_ + 6 > input_.size() || input_[pos_] != '\\' || input_[pos_ + 1] != 'u') {
-						return std::unexpected(
-							mk_err(JsonIssueCode::invalid_unicode_escape, "unpaired high surrogate"));
+				std::optional<std::uint32_t> low;
+				if (detail::is_high_surrogate(cp)) {
+					if (pos_ > input_.size()
+						|| input_.size() - pos_ < 6
+						|| input_[pos_] != '\\'
+						|| input_[pos_ + 1] != 'u') {
+						return std::unexpected(mk_err(
+							JsonIssueCode::invalid_unicode_escape,
+							std::string{
+								detail::utf16_surrogate_error_message(detail::Utf16SurrogateError::unpaired_high)}));
 					}
 					adv(2);
 					auto lo_opt = detail::hex4_from_sv(input_, pos_);
@@ -91,15 +97,15 @@ std::expected<void, JsonError> JsonReader::parse_str_into_token(
 						return std::unexpected(
 							mk_err(JsonIssueCode::invalid_unicode_escape, "invalid hex digit in \\uXXXX"));
 					}
-					std::uint32_t const lo = *lo_opt;
+					low = *lo_opt;
 					adv(4);
-					if (lo < 0xDC00U || lo > 0xDFFFU) {
-						return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "invalid low surrogate"));
-					}
-				} else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
-					return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "lone low surrogate"));
 				}
-				// NOLINTEND(readability-magic-numbers)
+				auto const resolved = detail::resolve_utf16_surrogate(cp, low);
+				if (!resolved) {
+					return std::unexpected(mk_err(
+						JsonIssueCode::invalid_unicode_escape,
+						std::string{detail::utf16_surrogate_error_message(resolved.error)}));
+				}
 			} else {
 				if (esc != '"'
 					&& esc != '\\'
@@ -162,7 +168,7 @@ std::expected<void, JsonError> JsonReader::parse_str_sq_into_token(
 			char const esc = input_[pos_];
 			if (esc == 'u') {
 				adv();
-				if (pos_ + 4 > input_.size()) {
+				if (pos_ > input_.size() || input_.size() - pos_ < 4) {
 					return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "invalid \\uXXXX"));
 				}
 				auto cp_opt = detail::hex4_from_sv(input_, pos_);
@@ -172,11 +178,16 @@ std::expected<void, JsonError> JsonReader::parse_str_sq_into_token(
 				}
 				std::uint32_t cp = *cp_opt;
 				adv(4);
-				// NOLINTBEGIN(readability-magic-numbers)
-				if (cp >= 0xD800U && cp <= 0xDBFFU) {
-					if (pos_ + 6 > input_.size() || input_[pos_] != '\\' || input_[pos_ + 1] != 'u') {
-						return std::unexpected(
-							mk_err(JsonIssueCode::invalid_unicode_escape, "unpaired high surrogate"));
+				std::optional<std::uint32_t> low;
+				if (detail::is_high_surrogate(cp)) {
+					if (pos_ > input_.size()
+						|| input_.size() - pos_ < 6
+						|| input_[pos_] != '\\'
+						|| input_[pos_ + 1] != 'u') {
+						return std::unexpected(mk_err(
+							JsonIssueCode::invalid_unicode_escape,
+							std::string{
+								detail::utf16_surrogate_error_message(detail::Utf16SurrogateError::unpaired_high)}));
 					}
 					adv(2);
 					auto lo_opt = detail::hex4_from_sv(input_, pos_);
@@ -184,15 +195,15 @@ std::expected<void, JsonError> JsonReader::parse_str_sq_into_token(
 						return std::unexpected(
 							mk_err(JsonIssueCode::invalid_unicode_escape, "invalid hex digit in \\uXXXX"));
 					}
-					std::uint32_t const lo = *lo_opt;
+					low = *lo_opt;
 					adv(4);
-					if (lo < 0xDC00U || lo > 0xDFFFU) {
-						return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "invalid low surrogate"));
-					}
-				} else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
-					return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "lone low surrogate"));
 				}
-				// NOLINTEND(readability-magic-numbers)
+				auto const resolved = detail::resolve_utf16_surrogate(cp, low);
+				if (!resolved) {
+					return std::unexpected(mk_err(
+						JsonIssueCode::invalid_unicode_escape,
+						std::string{detail::utf16_surrogate_error_message(resolved.error)}));
+				}
 			} else {
 				if (esc != '\''
 					&& esc != '"'

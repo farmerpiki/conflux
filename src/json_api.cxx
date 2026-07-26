@@ -260,7 +260,7 @@ namespace detail {
 		.message = std::format("duplicate member: {}", name)};
 }
 
-}
+} // namespace detail
 
 // ---------------------------------------------------------------------------
 // LimitOption / JsonParseOptions
@@ -1010,29 +1010,93 @@ namespace detail::simd {
 // decode_str_body helper (used by JsonStringToken)
 // ---------------------------------------------------------------------------
 
-namespace detail {
+} // namespace conflux::json
 
-[[nodiscard]] inline std::optional<std::uint32_t> hex4_from_sv(
-	std::string_view body,
+namespace conflux::json::detail {
+
+enum class Utf16SurrogateError : std::uint8_t {
+	none,
+	unpaired_high,
+	invalid_low,
+	lone_low,
+};
+
+struct Utf16SurrogateResult {
+	std::uint32_t code_point{};
+	Utf16SurrogateError error{Utf16SurrogateError::none};
+
+	[[nodiscard]] constexpr explicit operator bool() const noexcept { return error == Utf16SurrogateError::none; }
+};
+
+[[nodiscard]] constexpr bool is_high_surrogate(
+	std::uint32_t code_unit) noexcept {
+	constexpr std::uint32_t kHighBegin = 0xD800U;
+	constexpr std::uint32_t kHighEnd = 0xDBFFU;
+	return code_unit >= kHighBegin && code_unit <= kHighEnd;
+}
+
+[[nodiscard]] constexpr Utf16SurrogateResult resolve_utf16_surrogate(
+	std::uint32_t first,
+	std::optional<std::uint32_t> second = std::nullopt) noexcept {
+	constexpr std::uint32_t kHighBegin = 0xD800U;
+	constexpr std::uint32_t kLowBegin = 0xDC00U;
+	constexpr std::uint32_t kLowEnd = 0xDFFFU;
+	constexpr std::uint32_t kSupplementaryBegin = 0x10000U;
+	constexpr unsigned int kSurrogateShift = 10U;
+
+	if (first >= kLowBegin && first <= kLowEnd) {
+		return {.error = Utf16SurrogateError::lone_low};
+	}
+	if (!is_high_surrogate(first)) {
+		return {.code_point = first};
+	}
+	if (!second) {
+		return {.error = Utf16SurrogateError::unpaired_high};
+	}
+	if (*second < kLowBegin || *second > kLowEnd) {
+		return {.error = Utf16SurrogateError::invalid_low};
+	}
+	return {.code_point = kSupplementaryBegin + ((first - kHighBegin) << kSurrogateShift) + (*second - kLowBegin)};
+}
+
+[[nodiscard]] constexpr std::string_view utf16_surrogate_error_message(
+	Utf16SurrogateError error) noexcept {
+	switch (error) {
+	case Utf16SurrogateError::unpaired_high: return "unpaired high surrogate";
+	case Utf16SurrogateError::invalid_low  : return "invalid low surrogate";
+	case Utf16SurrogateError::lone_low     : return "lone low surrogate";
+	case Utf16SurrogateError::none         : return {};
+	}
+	std::unreachable();
+}
+
+[[nodiscard]] constexpr std::optional<std::uint32_t> hex4_from_sv(
+	std::string_view text,
 	std::size_t pos) noexcept {
+	constexpr std::size_t kHexDigits = 4;
+	if (pos > text.size() || text.size() - pos < kHexDigits) {
+		return std::nullopt;
+	}
+
 	std::uint32_t out = 0;
-	for (std::size_t i = 0; i < 4; ++i) {
-		char const c = body[pos + i];
-		std::uint32_t d;
-		constexpr std::uint32_t kA = 10;
+	for (std::size_t i = 0; i < kHexDigits; ++i) {
+		char const c = text[pos + i];
+		std::uint32_t digit = 0;
+		constexpr std::uint32_t kAlphaDigitBegin = 10;
 		if (c >= '0' && c <= '9') {
-			d = static_cast<std::uint32_t>(c - '0');
+			digit = static_cast<std::uint32_t>(c - '0');
 		} else if (c >= 'a' && c <= 'f') {
-			d = static_cast<std::uint32_t>(c - 'a') + kA;
+			digit = static_cast<std::uint32_t>(c - 'a') + kAlphaDigitBegin;
 		} else if (c >= 'A' && c <= 'F') {
-			d = static_cast<std::uint32_t>(c - 'A') + kA;
+			digit = static_cast<std::uint32_t>(c - 'A') + kAlphaDigitBegin;
 		} else {
 			return std::nullopt;
 		}
-		out = (out << 4U) | d;
+		out = (out << 4U) | digit;
 	}
 	return out;
 }
+
 inline void append_utf8_to_sv(
 	std::uint32_t cp,
 	auto &&writer) {
@@ -1110,7 +1174,7 @@ template<class Writer>
 			{
 				simple = false;
 				++i;
-				if (i + 4 > body.size()) {
+				if (i > body.size() || body.size() - i < 4) {
 					return std::unexpected(
 						JsonError{
 							.stage = JsonStage::decode,
@@ -1127,14 +1191,15 @@ template<class Writer>
 				}
 				std::uint32_t cp = *cp_opt;
 				i += 4;
-				// NOLINTBEGIN(readability-magic-numbers)
-				if (cp >= 0xD800U && cp <= 0xDBFFU) {
-					if (i + 6 > body.size() || body[i] != '\\' || body[i + 1] != 'u') {
+				std::optional<std::uint32_t> low;
+				if (is_high_surrogate(cp)) {
+					if (i > body.size() || body.size() - i < 6 || body[i] != '\\' || body[i + 1] != 'u') {
 						return std::unexpected(
 							JsonError{
 								.stage = JsonStage::decode,
 								.code = JsonIssueCode::invalid_unicode_escape,
-								.message = "unpaired high surrogate"});
+								.message =
+									std::string{utf16_surrogate_error_message(Utf16SurrogateError::unpaired_high)}});
 					}
 					i += 2;
 					auto lo_opt = hex4_from_sv(body, i);
@@ -1145,18 +1210,18 @@ template<class Writer>
 								.code = JsonIssueCode::invalid_unicode_escape,
 								.message = "invalid hex digit in \\uXXXX"});
 					}
-					std::uint32_t const lo = *lo_opt;
+					low = *lo_opt;
 					i += 4;
-					if (lo < 0xDC00U || lo > 0xDFFFU) {
-						return std::unexpected(
-							JsonError{
-								.stage = JsonStage::decode,
-								.code = JsonIssueCode::invalid_unicode_escape,
-								.message = "invalid low surrogate"});
-					}
-					cp = 0x10000U + ((cp - 0xD800U) << 10U) + (lo - 0xDC00U);
 				}
-				// NOLINTEND(readability-magic-numbers)
+				auto const resolved = resolve_utf16_surrogate(cp, low);
+				if (!resolved) {
+					return std::unexpected(
+						JsonError{
+							.stage = JsonStage::decode,
+							.code = JsonIssueCode::invalid_unicode_escape,
+							.message = std::string{utf16_surrogate_error_message(resolved.error)}});
+				}
+				cp = resolved.code_point;
 				append_utf8_to_sv(cp, [&](std::string_view chunk) {
 					writer(chunk);
 					total += chunk.size();
@@ -1193,10 +1258,12 @@ template<class Writer>
 	return total;
 }
 
-} // namespace detail
+} // namespace conflux::json::detail
 // ---------------------------------------------------------------------------
 // JsonStringToken
 // ---------------------------------------------------------------------------
+
+export namespace conflux::json {
 
 class JsonStringToken {
 	std::string_view raw_lexeme_{};
