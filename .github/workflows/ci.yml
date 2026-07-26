@@ -37,20 +37,7 @@ jobs:
         run: python3 -m compileall -q scripts
 
       - name: Package and release guards
-        run: |
-          scripts/check-package-config.sh
-          python3 scripts/check-first-contact-public-dialect.py
-          python3 scripts/check-planning-state.py
-          python3 scripts/check-release-docs.py
-          python3 scripts/check-release-skus.py
-          python3 scripts/check-component-map.py
-          python3 scripts/check-api-surface-map.py
-          python3 scripts/check-package-docs.py
-          python3 scripts/check-release-notes.py
-          python3 scripts/check-security-boundaries.py
-          python3 scripts/check-security-boundaries.py --self-test
-          python3 scripts/check-verification-lanes.py
-          python3 scripts/check-verification-lanes.py --self-test
+        run: scripts/run-guards.sh --all
 
       - name: CMake preset shape
         run: |

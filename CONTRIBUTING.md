@@ -24,9 +24,10 @@ The fuller policy is in [`docs/project-policy.md`](docs/project-policy.md).
    work.
 2. Build the affected target, then run its test executable or the matching
    CTest label through `scripts/run-ctest.sh`.
-3. Run the source guards registered as `build/*` and `docs/*` CTest tests.
-   Public API changes also require the compile-fail and package/header smoke
-   owned by that component.
+3. Run `scripts/run-guards.sh --changed` for fast, diff-aware source and
+   documentation checks. `scripts/run-guards.sh --all` runs every build-free
+   guard; public API changes also require the compile-fail and package/header
+   smoke owned by that component.
 4. Format touched C++ with the checked-in clang-format policy, run
    `git diff --check`, and update the owning API or contract document.
 5. Before committing a correctness-sensitive change, repeat the focused build

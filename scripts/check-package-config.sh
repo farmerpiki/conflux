@@ -61,6 +61,7 @@ require_structure_guard_markers() {
 [[ -f scripts/check-release-artifact.py ]] || fail "missing release artifact guard"
 [[ -f scripts/check-release-skus.py ]] || fail "missing release SKU manifest guard"
 [[ -f scripts/check-release-sku-examples.py ]] || fail "missing release SKU examples guard"
+[[ -x scripts/run-guards.sh ]] || fail "missing executable local guard runner"
 
 python3 scripts/check-package-config-structure.py . \
     || fail "package-config structure guard failed"
