@@ -9,6 +9,19 @@ export module conflux.uring.flow;
 import std;
 import conflux.types;
 import conflux.uring;
+
+namespace {
+
+template<typename T>
+[[nodiscard]] std::unique_ptr<T[]> make_unique_array_nothrow(
+	std::size_t count) noexcept {
+	try {
+		return std::make_unique_for_overwrite<T[]>(count);
+	} catch (std::bad_alloc const &) { return {}; }
+}
+
+} // namespace
+
 // ── Exported types ────────────────────────────────────────────────────────────
 
 export namespace conflux::uring::flow {
@@ -201,7 +214,7 @@ struct OwnedBufferStorage {
 			size = 0;
 			return true;
 		}
-		auto next = std::unique_ptr<std::byte[]>{new (std::nothrow) std::byte[requested]};
+		auto next = make_unique_array_nothrow<std::byte>(requested);
 		if (!next) {
 			return false;
 		}
@@ -235,7 +248,7 @@ public:
 			capacity_ = 0;
 			return;
 		}
-		free_ = std::unique_ptr<std::uint32_t[]>{new (std::nothrow) std::uint32_t[capacity_]};
+		free_ = make_unique_array_nothrow<std::uint32_t>(capacity_);
 		if (!free_) {
 			config_error_ = -ENOMEM;
 			capacity_ = 0;
