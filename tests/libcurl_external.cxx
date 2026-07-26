@@ -92,6 +92,15 @@ struct CurlResponse {
 	return curl_easy_strerror(code);
 }
 
+[[nodiscard]] std::string bounded_preview(
+	std::string_view value,
+	std::size_t limit = 160) {
+	if (value.size() <= limit) {
+		return std::string{value};
+	}
+	return std::format("{}... <{} bytes omitted>", value.substr(0, limit), value.size() - limit);
+}
+
 void setopt(
 	CURL *easy,
 	CURLoption option,
@@ -297,7 +306,7 @@ void require_ok(
 	std::string_view body) {
 	INFO(
 		std::format(
-			"curl={} {} status={} http_version={} verify={} connects={} time={} body_size={} body={}",
+			"curl={} {} status={} http_version={} verify={} connects={} time={} body_size={} body_preview={}",
 			static_cast<int>(resp.code),
 			curl_error(resp.code),
 			resp.status,
@@ -306,10 +315,16 @@ void require_ok(
 			resp.num_connects,
 			resp.total_time,
 			resp.body.size(),
-			resp.body));
+			bounded_preview(resp.body)));
 	REQUIRE(resp.code == CURLE_OK);
 	REQUIRE(resp.status == status);
-	REQUIRE(resp.body == body);
+	REQUIRE(resp.body.size() == body.size());
+	auto const mismatch = std::ranges::mismatch(resp.body, body);
+	if (mismatch.in1 != resp.body.end()) {
+		auto const offset = static_cast<std::size_t>(std::distance(resp.body.begin(), mismatch.in1));
+		INFO(std::format("first body mismatch at byte {}", offset));
+	}
+	REQUIRE(mismatch.in1 == resp.body.end());
 }
 
 [[maybe_unused]] void require_contains(
@@ -318,13 +333,13 @@ void require_ok(
 	std::string_view needle) {
 	INFO(
 		std::format(
-			"curl={} {} status={} http_version={} body_size={} body={}",
+			"curl={} {} status={} http_version={} body_size={} body_preview={}",
 			static_cast<int>(resp.code),
 			curl_error(resp.code),
 			resp.status,
 			resp.http_version,
 			resp.body.size(),
-			resp.body));
+			bounded_preview(resp.body)));
 	REQUIRE(resp.code == CURLE_OK);
 	REQUIRE(resp.status == status);
 	REQUIRE(resp.body.find(needle) != std::string::npos);

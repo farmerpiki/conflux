@@ -153,6 +153,12 @@ void Ring::clear_retired_incremental_if_final(
 	retired_incremental_recv.erase(it);
 }
 
+[[nodiscard]] bool should_discard_receive_while_closing(
+	Conn const &conn,
+	bool shutting_down) noexcept {
+	return conn.close_after_send && (shutting_down || conn.has_response || conn.send_queued || conn.closing);
+}
+
 void Ring::handle_recv_cqe(
 	int fd,
 	int res,
@@ -187,7 +193,9 @@ void Ring::handle_recv_cqe(
 	if (gen_match && res <= 0 && !cqe_has_buffer(flg)) {
 		reclaim_live_incremental_partial(fd_table[ufd]);
 	}
-	if (gen_match && fd_table[ufd].close_after_send) [[unlikely]] {
+	if (gen_match
+		&& should_discard_receive_while_closing(fd_table[ufd], shutting_down)
+		&& !fd_table[ufd].http1_upload_body) [[unlikely]] {
 		if (!cqe_has_more(flg)) {
 			fd_table[ufd].recv_armed = false;
 		}
@@ -409,7 +417,7 @@ void Ring::phase1_copy_recv_bufs() {
 			continue;
 		}
 		auto &conn = fd_table[ufd];
-		if (conn.close_after_send && !conn.http1_upload_body) [[unlikely]] {
+		if (should_discard_receive_while_closing(conn, shutting_down) && !conn.http1_upload_body) [[unlikely]] {
 			auto const orig_flags = rc.flags;
 			discard_closing_recv_completion(rc, orig_flags);
 			continue;

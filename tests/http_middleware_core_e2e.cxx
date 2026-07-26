@@ -213,6 +213,34 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"POST with Connection close keeps receiving its body after headers") {
+	ScopedTestServer srv{mw_config(), echo_body_router()};
+	LocalTcpClient client{srv.port()};
+	client.set_recv_timeout(std::chrono::seconds{5});
+
+	std::string_view const headers =
+		"POST /api/echo-body HTTP/1.1\r\n"
+		"Host: localhost\r\n"
+		"Content-Type: text/plain\r\n"
+		"Transfer-Encoding: chunked\r\n"
+		"Expect: 100-continue\r\n"
+		"Connection: close\r\n"
+		"\r\n";
+	auto sent = client.send(headers);
+	REQUIRE(sent == static_cast<ssize_t>(headers.size()));
+	auto const interim = client.read_headers();
+	REQUIRE(interim.starts_with("HTTP/1.1 100 Continue"));
+
+	std::string_view const chunks = "3\r\nabc\r\n0\r\n\r\n";
+	sent = client.send(chunks);
+	REQUIRE(sent == static_cast<ssize_t>(chunks.size()));
+	auto const resp = client.read_one_response();
+	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
+	REQUIRE(body_of(resp) == "abc");
+	srv.stop();
+}
+
+TEST_CASE(
 	"POST with many small chunked frames stays under decoded body limit") {
 	Config cfg = mw_config();
 	cfg.max_body_size = 16U * 1024U;

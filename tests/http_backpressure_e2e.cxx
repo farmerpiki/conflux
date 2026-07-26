@@ -45,14 +45,18 @@ TEST_CASE(
 	"[http][e2e][backpressure]") {
 	conflux::http::Router router;
 	auto deferred = std::make_shared<conflux::http::DeferredResponse>(std::chrono::seconds{30});
-	router.get("/pending", [deferred](chttp::RequestView const &) { return chttp::Response::deferred(deferred); });
+	auto handler_started = std::make_shared<std::atomic_bool>(false);
+	router.get("/pending", [deferred, handler_started](chttp::RequestView const &) {
+		handler_started->store(true, std::memory_order_release);
+		return chttp::Response::deferred(deferred);
+	});
 	ScopedTestServer srv{backpressure_cfg(), std::move(router)};
 
 	LocalTcpClient client{srv.port()};
 	client.set_recv_timeout(std::chrono::seconds{3});
 	std::string_view const req = "GET /pending HTTP/1.1\r\nHost: localhost\r\n\r\n";
 	REQUIRE(client.send(req, MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
-	std::this_thread::sleep_for(std::chrono::milliseconds{50});
+	REQUIRE(wait_until([&] { return handler_started->load(std::memory_order_acquire); }, std::chrono::seconds{2}));
 	REQUIRE_FALSE(deferred->is_ready());
 
 	auto const before = srv.metrics();
