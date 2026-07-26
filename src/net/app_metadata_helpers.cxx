@@ -2,6 +2,7 @@ export module conflux.net.app.metadata_helpers;
 
 import std;
 import conflux.net.app.traits;
+import conflux.net.http.server_types;
 
 export namespace conflux::http::detail {
 
@@ -143,6 +144,8 @@ template<class T>
 		return "u32";
 	} else if constexpr (std::same_as<Clean, std::int32_t>) {
 		return "i32";
+	} else if constexpr (std::same_as<Clean, Uuid>) {
+		return "uuid";
 	} else if constexpr (std::same_as<Clean, std::string> || std::same_as<Clean, std::string_view>) {
 		return "string";
 	} else {

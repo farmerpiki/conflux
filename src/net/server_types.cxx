@@ -1479,6 +1479,88 @@ struct HttpFieldError {
 	std::string message{};
 };
 
+struct Uuid {
+	[[nodiscard]] static constexpr std::optional<Uuid> parse(
+		std::string_view text) noexcept {
+		constexpr std::size_t kTextSize = 36;
+		constexpr std::array hyphen_positions{8UZ, 13UZ, 18UZ, 23UZ};
+		if (text.size() != kTextSize) {
+			return std::nullopt;
+		}
+		for (auto const position: hyphen_positions) {
+			if (text[position] != '-') {
+				return std::nullopt;
+			}
+		}
+
+		auto nibble = [](char c) constexpr -> std::optional<std::uint8_t> {
+			if (c >= '0' && c <= '9') {
+				return static_cast<std::uint8_t>(c - '0');
+			}
+			if (c >= 'a' && c <= 'f') {
+				return static_cast<std::uint8_t>(c - 'a' + 10);
+			}
+			if (c >= 'A' && c <= 'F') {
+				return static_cast<std::uint8_t>(c - 'A' + 10);
+			}
+			return std::nullopt;
+		};
+
+		Uuid result;
+		std::size_t byte_index = 0;
+		for (std::size_t i = 0; i < text.size();) {
+			if (text[i] == '-') {
+				++i;
+				continue;
+			}
+			if (text.size() - i < 2 || byte_index >= result.value_.size()) {
+				return std::nullopt;
+			}
+			auto const high = nibble(text[i]);
+			auto const low = nibble(text[i + 1]);
+			if (!high || !low) {
+				return std::nullopt;
+			}
+			result.value_[byte_index++] = static_cast<std::byte>((*high << 4U) | *low);
+			i += 2;
+		}
+		if (byte_index != result.value_.size()) {
+			return std::nullopt;
+		}
+		return result;
+	}
+
+	[[nodiscard]] constexpr std::span<std::byte const, 16> bytes() const noexcept {
+		return std::span<std::byte const, 16>{value_};
+	}
+
+	[[nodiscard]] constexpr bool is_nil() const noexcept {
+		return std::ranges::all_of(value_, [](std::byte byte) { return byte == std::byte{}; });
+	}
+
+	[[nodiscard]] std::string to_string() const {
+		constexpr std::string_view kHex = "0123456789abcdef";
+		constexpr std::array hyphen_positions{8UZ, 13UZ, 18UZ, 23UZ};
+		std::array<char, 36> out{};
+		std::size_t byte_index = 0;
+		for (std::size_t i = 0; i < out.size();) {
+			if (std::ranges::contains(hyphen_positions, i)) {
+				out[i++] = '-';
+				continue;
+			}
+			auto const byte = std::to_integer<std::uint8_t>(value_[byte_index++]);
+			out[i++] = kHex[byte >> 4U];
+			out[i++] = kHex[byte & 0x0FU];
+		}
+		return std::string{out.data(), out.size()};
+	}
+
+	bool friend operator ==(Uuid const &, Uuid const &) = default;
+
+private:
+	std::array<std::byte, 16> value_{};
+};
+
 [[nodiscard]] std::string_view http_field_source_name(
 	HttpFieldSource source) noexcept {
 	switch (source) {
@@ -1531,6 +1613,16 @@ template<typename T>
 		return value;
 	} else if constexpr (std::same_as<U, std::string>) {
 		return std::string{value};
+	} else if constexpr (std::same_as<U, Uuid>) {
+		if (value.empty()) {
+			return std::unexpected{http_field_error(HttpFieldErrorKind::empty, source, name, value, "is empty")};
+		}
+		auto parsed = Uuid::parse(value);
+		if (!parsed) {
+			return std::unexpected{
+				http_field_error(HttpFieldErrorKind::invalid, source, name, value, "is not a canonical UUID")};
+		}
+		return *parsed;
 	} else if constexpr (std::same_as<U, bool>) {
 		if (value.empty()) {
 			return std::unexpected{http_field_error(HttpFieldErrorKind::empty, source, name, value, "is empty")};

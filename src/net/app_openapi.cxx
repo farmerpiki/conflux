@@ -60,6 +60,9 @@ struct OpenApiAppInfo {
 	if (type == "i32") {
 		return std::string{R"({"type":"integer","format":"int32"})"};
 	}
+	if (type == "uuid") {
+		return std::string{R"({"type":"string","format":"uuid"})"};
+	}
 	return std::string{R"({"type":"string"})"};
 }
 

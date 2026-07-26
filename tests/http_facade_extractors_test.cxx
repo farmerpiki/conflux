@@ -220,6 +220,40 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"http facade: UUID path tags parse canonical values before dispatch",
+	"[http.facade]") {
+	constexpr std::string_view canonical = "550e8400-e29b-41d4-a716-446655440000";
+	constexpr auto parsed = http::Uuid::parse(canonical);
+	static_assert(parsed.has_value());
+	static_assert(!parsed->is_nil());
+
+	auto app = http::app();
+	app.get<"/widgets/{id:uuid}">([](http::Uuid id) { return http::text(id.to_string()); });
+
+	auto routes = app.routes();
+	REQUIRE(routes.size() == 1);
+	CHECK(
+		routes[0].path_param_types
+		== std::vector<std::pair<std::string, std::string>>{
+			{"id", "uuid"}
+    });
+	CHECK(app.validate().ok());
+
+	conflux::http::OwnedRequest req;
+	req.method = "GET";
+	req.path = "/widgets/550E8400-E29B-41D4-A716-446655440000";
+	auto response = http::router(app).dispatch(req);
+	CHECK(response.status == kHttpOk);
+	CHECK(response.text_body() == canonical);
+
+	req.path = "/widgets/550e8400-e29b-41d4-a716-44665544000z";
+	auto bad = http::router(app).dispatch(req);
+	auto bad_doc = require_json_body(bad, kHttpBadRequest);
+	check_json_string_at(bad_doc, "/extractor", "Path");
+	check_json_string_at(bad_doc, "/name", "id");
+}
+
+TEST_CASE(
 	"http facade: inline path args ignore preexisting middleware params",
 	"[http.facade]") {
 	auto app = http::app();

@@ -398,7 +398,10 @@ req.cookie_as<T>(name);            req.optional_cookie_as<T>(name);
 ```
 
 Supported targets are `std::string_view`, `std::string`, `bool`, integral types,
-and floating-point types. Missing required fields produce
+floating-point types, and `http::Uuid`. UUID parsing accepts the canonical
+8-4-4-4-12 form with case-insensitive hexadecimal digits; `to_string()`
+returns the lowercase canonical form, and `bytes()` exposes the 16-byte value
+without allocating. Missing required fields produce
 `HttpFieldErrorKind::missing`; malformed values produce `invalid`, `empty`, or
 `out_of_range` with `source`, `name`, `value`, and `message` populated.
 
@@ -413,7 +416,15 @@ plain handler arguments by capture order:
 app.get<"/todos/{id:i64}">([](std::int64_t id) {
     return http::text(std::format("todo={}", id));
 });
+
+app.get<"/widgets/{id:uuid}">([](http::Uuid id) {
+    return http::text(id.to_string());
+});
 ```
+
+The built-in route tags are `string`, `u32`, `i32`, `u64`, `i64`, and `uuid`.
+The `uuid` tag requires an `http::Uuid` handler argument and appears as an
+OpenAPI string with `format: uuid`.
 
 Typed query, header, cookie, and form extractors make requiredness explicit.
 Use `RequiredQuery`, `RequiredHeader`, `RequiredCookie`, and `RequiredForm`

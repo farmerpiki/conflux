@@ -266,7 +266,8 @@ concept InlinePathArg = (std::signed_integral<std::remove_cvref_t<Arg>> && sizeo
 					 || (std::signed_integral<std::remove_cvref_t<Arg>> && sizeof(std::remove_cvref_t<Arg>) == 4)
 					 || (std::unsigned_integral<std::remove_cvref_t<Arg>> && sizeof(std::remove_cvref_t<Arg>) == 4)
 					 || std::same_as<std::remove_cvref_t<Arg>, std::string_view>
-					 || std::same_as<std::remove_cvref_t<Arg>, std::string>;
+					 || std::same_as<std::remove_cvref_t<Arg>, std::string>
+					 || std::same_as<std::remove_cvref_t<Arg>, Uuid>;
 
 template<class Arg, class Body>
 concept RawJsonBodyArg = std::same_as<std::remove_cvref_t<Arg>, std::remove_cvref_t<Body>>;

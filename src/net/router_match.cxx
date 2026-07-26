@@ -28,7 +28,13 @@ export struct ParsedRoutePattern {
 
 [[nodiscard]] bool is_known_route_type_tag(
 	std::string_view tag) noexcept {
-	return tag.empty() || tag == "string" || tag == "u64" || tag == "i64" || tag == "u32" || tag == "i32";
+	return tag.empty()
+		|| tag == "string"
+		|| tag == "uuid"
+		|| tag == "u64"
+		|| tag == "i64"
+		|| tag == "u32"
+		|| tag == "i32";
 }
 
 export [[nodiscard]] ParsedRoutePattern parse_route_pattern(

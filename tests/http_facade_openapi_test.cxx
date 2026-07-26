@@ -138,6 +138,7 @@ TEST_CASE(
 	app.get<"/users/{id:u64}">(
 		[](http::Path<"id", std::uint64_t> id) { return http::text(std::format("{}", id.get())); });
 	app.get<"/teams/{slug}">([](http::Path<"slug"> slug) { return http::text(slug.get()); });
+	app.get<"/widgets/{id:uuid}">([](http::Uuid id) { return http::text(id.to_string()); });
 
 	auto spec = app.openapi_spec();
 	auto doc = require_json_text(std::move(spec));
@@ -148,6 +149,9 @@ TEST_CASE(
 	check_json_u64_at(doc, "/paths/~1users~1{id:u64}/get/parameters/0/schema/minimum", 0);
 	check_json_string_at(doc, "/paths/~1teams~1{slug}/get/parameters/0/name", "slug");
 	check_json_string_at(doc, "/paths/~1teams~1{slug}/get/parameters/0/schema/type", "string");
+	check_json_string_at(doc, "/paths/~1widgets~1{id:uuid}/get/parameters/0/name", "id");
+	check_json_string_at(doc, "/paths/~1widgets~1{id:uuid}/get/parameters/0/schema/type", "string");
+	check_json_string_at(doc, "/paths/~1widgets~1{id:uuid}/get/parameters/0/schema/format", "uuid");
 }
 
 TEST_CASE(
