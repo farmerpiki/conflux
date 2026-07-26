@@ -322,8 +322,8 @@ void App::validate_route_extractors_and_body_policy(
 					.source_file = route.source_file,
 					.source_line = route.source_line});
 		}
-		auto const has_upload_body = std::ranges::contains(route.extractors, "UploadBody");
-		auto const has_multipart_upload = std::ranges::contains(route.extractors, "MultipartUpload");
+		auto const has_upload_body = std::ranges::contains(route.extractors, std::string{"UploadBody"});
+		auto const has_multipart_upload = std::ranges::contains(route.extractors, std::string{"MultipartUpload"});
 		auto const has_streaming_upload = has_upload_body || has_multipart_upload;
 		if (has_streaming_upload && route.handler_kind != "app") {
 			report.issues.push_back(

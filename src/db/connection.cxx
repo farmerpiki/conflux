@@ -977,7 +977,12 @@ void Connection::drive_consume_loop_(
 		auto status = ::PQresultStatus(next.get());
 		if (status == PGRES_FATAL_ERROR || status == PGRES_BAD_RESPONSE || status == PGRES_NONFATAL_ERROR) {
 			auto err = detail::from_result(next.get(), label);
-			while (PGResultPtr drain{::PQgetResult(conn_.get())}) {}
+			for (;;) {
+				PGResultPtr drain{::PQgetResult(conn_.get())};
+				if (!drain) {
+					break;
+				}
+			}
 			if (active_operation_generation_.load(std::memory_order_acquire) != kCancellingOperationGeneration) {
 				auto _ = dst->try_set_exception(std::make_exception_ptr(std::move(err)));
 			}
