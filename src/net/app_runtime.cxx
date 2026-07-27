@@ -495,6 +495,7 @@ void App::validate_tls_config(
 				.method = "APP",
 				.path = "config"});
 	}
+	std::unordered_set<std::string> virtual_host_names;
 	for (auto const &host: cfg_.virtual_hosts) {
 		auto const host_file_cert = !host.cert_file.empty();
 		auto const host_file_key = !host.key_file.empty();
@@ -505,6 +506,12 @@ void App::validate_tls_config(
 			report.issues.push_back(
 				ValidationIssue{
 					.message = "TLS config invalid: virtual host hostname is empty",
+					.method = "APP",
+					.path = "config"});
+		} else if (!virtual_host_names.insert(conflux::utils::ascii_lower(host.hostname)).second) {
+			report.issues.push_back(
+				ValidationIssue{
+					.message = "TLS config invalid: virtual host hostnames must be unique case-insensitively",
 					.method = "APP",
 					.path = "config"});
 		}

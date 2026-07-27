@@ -352,7 +352,9 @@ struct alignas(
 	std::shared_ptr<conflux::file_map::MappedBody> mapped_file{};
 	std::size_t mapped_total{}; // own_response.size() + mapped_file->size
 	std::uint64_t mapped_delivered{};
-	std::array<iovec, 2> writev_iov{}; // iovecs rebuilt per-send in queue_send_mapped
+	// Rebuilt per mapped-file send and kept alive through the sendmsg CQE.
+	std::array<iovec, 2> mapped_send_iov{};
+	msghdr mapped_send_msg{};
 
 	// file_io streaming path: non-null when current response streams via splice
 	// (plain HTTP) or read_fixed+SSL_write (TLS). Phase tracks whether headers
@@ -506,10 +508,10 @@ struct Ring {
 	mutable std::mutex metrics_mu_{};
 	std::shared_ptr<std::atomic<std::uint64_t>> ws_pressure_counter_{std::make_shared<std::atomic<std::uint64_t>>(0)};
 	conflux::http::HttpServerObservabilityHooks observability_hooks_{};
-	std::uint64_t accepted_direct_failures_{};
-	std::uint64_t recv_bundle_cqes_{};
-	std::uint64_t recv_bundle_slices_{};
-	std::uint64_t recv_bundle_bytes_{};
+	std::atomic<std::uint64_t> accepted_direct_failures_{};
+	std::atomic<std::uint64_t> recv_bundle_cqes_{};
+	std::atomic<std::uint64_t> recv_bundle_slices_{};
+	std::atomic<std::uint64_t> recv_bundle_bytes_{};
 	std::size_t max_body_size = std::size_t{1024} * 1024; // set from Config before run_loop()
 	std::size_t upload_stream_queue_capacity = 16;
 	std::uint32_t request_timeout_ms = 30000; // set from Config before run_loop(); 0 = disabled
@@ -810,16 +812,11 @@ struct Ring {
 	void register_active_ws(int fd);
 	void unregister_active_ws(int fd);
 	std::uint64_t shutdown_active_ws_for_pressure();
-	void launch_plain_ws_handler(WorkPool &pool, WsHandoffState state, int fd, std::string initial_buf);
+	void launch_plain_ws_handler(WsHandoffState state, int fd, std::string initial_buf);
 	void finish_plain_ws_handoff(int fd, WsInstallEntry entry);
 	void handoff_plain_ws(Conn &conn, int fd);
 #if CONFLUX_HAS_TLS
-	void launch_tls_ws_handler(
-		WorkPool &pool,
-		WsHandoffState state,
-		int fd,
-		conflux::net_tls::UniqueSsl ssl,
-		std::string initial_buf);
+	void launch_tls_ws_handler(WsHandoffState state, int fd, conflux::net_tls::UniqueSsl ssl, std::string initial_buf);
 	void handoff_tls_ws(Conn &conn, int fd);
 #endif
 	void queue_ws_cancel(int fd, WsInstallEntry entry);

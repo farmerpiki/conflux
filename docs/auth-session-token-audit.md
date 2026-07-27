@@ -11,7 +11,12 @@ This audit covers the auth surfaces that currently create or verify bearer/sessi
 - `conflux.net.config` auth secret sources for JWT, cookie, and session secret rotation.
 - `conflux.net.csrf` for double-submit CSRF tokens.
 
-There is no server-side session store in the framework yet. Applications that need opaque sessions should store only a random session id in the cookie, keep expiry/revocation server-side, and sign the cookie with `cookie_signing_middleware` or a future dedicated session middleware.
+There is no server-side session store in the framework yet. Applications that
+need opaque sessions should store only a random session id in the cookie, keep
+expiry/revocation server-side, and configure `cookie_signing_middleware` with
+that name in `required_signed_cookies`. Merely signing the value when it is
+created is insufficient: the required-name policy is what prevents a client
+from substituting an unsigned value.
 
 ## JWT policy
 

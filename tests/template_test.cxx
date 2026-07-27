@@ -48,6 +48,7 @@ TEST_CASE(
 	auto env = make_env();
 	auto const context = R"({"i":-42,"u":9223372036854775808,"f":3.140000,"whole":2.000000})";
 	CHECK(env.render_string("{{ i }} {{ u }} {{ f }} {{ whole }}", context) == "-42 9223372036854775808 3.14 2");
+	CHECK(env.render_string("{{ 1e3 }}", context) == "1000");
 }
 TEST_CASE(
 	"template: value dump emits valid escaped JSON strings and keys",
@@ -213,6 +214,17 @@ TEST_CASE(
 	"[template]") {
 	auto env = make_env();
 	CHECK(env.render_string("{{ missing | default('fallback') }}", "{}") == "fallback");
+}
+TEST_CASE(
+	"template: int filter rejects partial and out-of-range conversions",
+	"[template]") {
+	auto env = make_env();
+	TmplValue context{TmplValue::Object{}};
+	context.set("partial", TmplValue{std::string{"12junk"}});
+	context.set("huge", TmplValue{std::string{"9223372036854775808"}});
+	context.set("infinite", TmplValue{std::numeric_limits<double>::infinity()});
+
+	CHECK(env.render_string("{{ partial | int }} {{ huge | int }} {{ infinite | int }}", context) == "0 0 0");
 }
 // ---------------------------------------------------------------------------
 // Missing key and undefined

@@ -1041,6 +1041,12 @@ export namespace conflux::http {
 	}
 	for (std::size_t i = 0; i < cfg.virtual_hosts.size(); ++i) {
 		auto const &host = cfg.virtual_hosts[i];
+		if (host.hostname.empty()) {
+			add(ConfigIssueCode::invalid_value,
+				"tls",
+				std::format("virtual_hosts[{}].hostname", i),
+				"virtual host hostname must not be empty");
+		}
 		bool const host_file_any = !host.cert_file.empty() || !host.key_file.empty();
 		bool const host_pem_any = !host.cert_pem.empty() || !host.key_pem.empty();
 		bool const host_file_complete = !host.cert_file.empty() && !host.key_file.empty();
@@ -1062,6 +1068,16 @@ export namespace conflux::http {
 				"tls",
 				std::format("virtual_hosts[{}].credentials", i),
 				"choose either cert_file/key_file or cert_pem/key_pem, not both");
+		}
+	}
+	std::unordered_set<std::string> virtual_host_names;
+	for (std::size_t i = 0; i < cfg.virtual_hosts.size(); ++i) {
+		auto hostname = conflux::utils::ascii_lower(cfg.virtual_hosts[i].hostname);
+		if (!hostname.empty() && !virtual_host_names.insert(std::move(hostname)).second) {
+			add(ConfigIssueCode::invalid_value,
+				"tls",
+				std::format("virtual_hosts[{}].hostname", i),
+				"virtual host hostnames must be unique case-insensitively");
 		}
 	}
 	if (cfg.http_redirect_to_https && !has_tls_credentials(cfg)) {
@@ -1161,9 +1177,30 @@ export namespace conflux::http {
 			"registered send buffers were requested but fixed buffers are unavailable",
 			"raise RLIMIT_MEMLOCK or disable send_fixed_buffers");
 	}
-	if (cfg.fixed_buffer_slabs != 0 && cfg.fixed_buffer_bytes != 0 && caps.memlock_soft != 0) {
-		auto const requested =
-			static_cast<std::uint64_t>(cfg.fixed_buffer_slabs) * static_cast<std::uint64_t>(cfg.fixed_buffer_bytes);
+	bool const file_io_pool_enabled =
+		cfg.fixed_buffer_slabs != 0 && cfg.fixed_buffer_bytes != 0 && cfg.splice_pipe_pairs != 0;
+	if (caps.memlock_soft != 0 && file_io_pool_enabled) {
+		auto const saturated_mul = [](std::uint64_t left, std::uint64_t right) {
+			constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+			return right != 0 && left > max / right ? max : left * right;
+		};
+		auto const saturated_add = [](std::uint64_t left, std::uint64_t right) {
+			constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+			return right > max - left ? max : left + right;
+		};
+		auto const effective_rings =
+			static_cast<std::uint64_t>(cfg.rings == 0 ? std::max(1U, std::thread::hardware_concurrency()) : cfg.rings);
+		auto per_ring = saturated_mul(
+			static_cast<std::uint64_t>(cfg.fixed_buffer_slabs),
+			static_cast<std::uint64_t>(cfg.fixed_buffer_bytes));
+		if (cfg.send_fixed_buffers && cfg.send_buffer_slabs != 0 && cfg.send_buffer_bytes != 0) {
+			per_ring = saturated_add(
+				per_ring,
+				saturated_mul(
+					static_cast<std::uint64_t>(cfg.send_buffer_slabs),
+					static_cast<std::uint64_t>(cfg.send_buffer_bytes)));
+		}
+		auto const requested = saturated_mul(per_ring, effective_rings);
 		if (requested > caps.memlock_soft) {
 			add(conflux::runtime::CapabilityIssueCode::insufficient_memlock,
 				"fixed_buffers",

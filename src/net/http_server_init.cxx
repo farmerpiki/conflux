@@ -100,10 +100,18 @@ void Ring::open_listen_socket(
 
 	int opt = 1;
 	int v6only = 0;
-	::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-	::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-	::setsockopt(listen_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
-	::setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+	if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+		throw std::system_error{errno, std::system_category(), "setsockopt(SO_REUSEADDR)"};
+	}
+	if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) < 0) {
+		throw std::system_error{errno, std::system_category(), "setsockopt(SO_REUSEPORT)"};
+	}
+	if (::setsockopt(listen_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
+		throw std::system_error{errno, std::system_category(), "setsockopt(TCP_NODELAY)"};
+	}
+	if (::setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0) {
+		throw std::system_error{errno, std::system_category(), "setsockopt(IPV6_V6ONLY)"};
+	}
 
 	sockaddr_in6 addr{};
 	addr.sin6_family = AF_INET6;
@@ -121,9 +129,10 @@ void Ring::open_listen_socket(
 void Ring::publish_bound_port() {
 	sockaddr_in6 local{};
 	socklen_t llen = sizeof(local);
-	if (getsockname(listen_fd, reinterpret_cast<sockaddr *>(&local), &llen) == 0) {
-		bound_port = ntohs(local.sin6_port);
+	if (getsockname(listen_fd, reinterpret_cast<sockaddr *>(&local), &llen) < 0) {
+		throw std::system_error{errno, std::system_category(), "getsockname"};
 	}
+	bound_port = ntohs(local.sin6_port);
 	if (port_signal != nullptr) {
 		port_signal->store(bound_port, std::memory_order_release);
 		port_signal->notify_all();

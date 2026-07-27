@@ -351,6 +351,11 @@ TEST_CASE(
 	cfg.virtual_hosts.push_back(VirtualHost{.hostname = "api.example.test", .cert_file = "/tmp/api-cert.pem"});
 	cfg.virtual_hosts.push_back(
 		VirtualHost{.hostname = "sni.example.test", .cert_file = "/tmp/sni-cert.pem", .key_file = "/tmp/sni-key.pem"});
+	cfg.virtual_hosts.push_back(
+		VirtualHost{
+			.hostname = "SNI.EXAMPLE.TEST",
+			.cert_file = "/tmp/other-cert.pem",
+			.key_file = "/tmp/other-key.pem"});
 	cfg.virtual_hosts.push_back(VirtualHost{.key_file = "/tmp/empty-host-key.pem"});
 	auto app = http::app(std::move(cfg));
 
@@ -364,6 +369,7 @@ TEST_CASE(
 	CHECK(has_issue("TLS config invalid: HTTPS redirect requires TLS credentials"));
 	CHECK(has_issue("TLS config invalid: virtual host 'api.example.test' cert_file and key_file must be set together"));
 	CHECK(has_issue("TLS config invalid: virtual host 'sni.example.test' requires primary TLS credentials"));
+	CHECK(has_issue("TLS config invalid: virtual host hostnames must be unique case-insensitively"));
 	CHECK(has_issue("TLS config invalid: virtual host hostname is empty"));
 	for (auto const &issue: report.issues) {
 		CHECK(issue.method == "APP");

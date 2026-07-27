@@ -209,6 +209,26 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"net.config: registered-memory validation accounts for all rings and buffer pools",
+	"[net.config]") {
+	Config cfg = Config::development();
+	cfg.rings = 3;
+	cfg.fixed_buffer_slabs = 1;
+	cfg.fixed_buffer_bytes = 1024;
+	cfg.send_fixed_buffers = true;
+	cfg.send_buffer_slabs = 1;
+	cfg.send_buffer_bytes = 1024;
+	conflux::runtime::RuntimeCapabilities caps{};
+	caps.fixed_buffers = true;
+	caps.memlock_soft = 5 * 1024;
+
+	auto issues = validate_config_capabilities(cfg, caps);
+	CHECK(std::ranges::any_of(issues, [](conflux::runtime::CapabilityIssue const &issue) {
+		return issue.code == conflux::runtime::CapabilityIssueCode::insufficient_memlock;
+	}));
+}
+
+TEST_CASE(
 	"net.config: HTTPS redirect requires allowed hosts",
 	"[net.config]") {
 	Config cfg = Config::development();

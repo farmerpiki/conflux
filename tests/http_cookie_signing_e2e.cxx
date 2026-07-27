@@ -128,22 +128,24 @@ TEST_CASE(
 }
 
 TEST_CASE(
-	"cookie_signing_middleware: unsigned cookie (no dot) passes through") {
+	"cookie_signing_middleware: required cookie rejects unsigned downgrade without affecting ordinary cookies") {
 	static std::uint16_t port = 0;
 	static std::once_flag flag;
 	std::call_once(flag, [] {
 		conflux::http::Router router;
 		router.use(
-			conflux::http::cookie_signing_middleware(
-				{.secrets = single_secret_rotation(std::string{kCookieMiddlewareSecret})}));
+			conflux::http::cookie_signing_middleware({
+				.secrets = single_secret_rotation(std::string{kCookieMiddlewareSecret}),
+				.required_signed_cookies = {"session"},
+			}));
 		router.get("/echo", [](conflux::http::OwnedRequest const &req) {
-			return conflux::http::Response::text(std::string{req.cookies["plain"]});
+			return conflux::http::Response::text(std::format("{}|{}", req.cookies["session"], req.cookies["plain"]));
 		});
 		port = start_mw_server(mw_config(), std::move(router));
 	});
-	auto resp = http_get_on(port, "/echo", "Cookie: plain=nodot\r\n");
+	auto resp = http_get_on(port, "/echo", "Cookie: session=attacker; plain=nodot\r\n");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
-	REQUIRE(extract_body(resp) == "nodot");
+	REQUIRE(extract_body(resp) == "|nodot");
 }
 
 TEST_CASE(

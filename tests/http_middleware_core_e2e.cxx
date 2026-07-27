@@ -136,7 +136,7 @@ TEST_CASE(
 
 	auto resp = http_get_on(srv.port(), "/ok");
 	REQUIRE(resp.starts_with("HTTP/1.1 500 Internal Server Error"));
-	REQUIRE(resp.find("middleware crash") != std::string::npos);
+	REQUIRE(resp.find("middleware crash") == std::string::npos);
 	srv.stop();
 }
 

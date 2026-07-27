@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
+#include <csignal>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -25,6 +26,23 @@ std::string response_body(
 }
 
 } // namespace
+
+TEST_CASE(
+	"run preserves the process SIGPIPE disposition") {
+	auto const original = ::signal(SIGPIPE, SIG_DFL);
+	REQUIRE(original != SIG_ERR);
+	REQUIRE(::signal(SIGPIPE, original) != SIG_ERR);
+
+	Config cfg = mw_config();
+	conflux::http::Router router;
+	router.get("/ping", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("pong"); });
+
+	ScopedTestServer srv{cfg, std::move(router)};
+	auto const observed = ::signal(SIGPIPE, original);
+	REQUIRE(observed != SIG_ERR);
+	CHECK(observed == original);
+	srv.stop();
+}
 
 TEST_CASE(
 	"shutdown() stops run() and server becomes unreachable") {

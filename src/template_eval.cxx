@@ -530,7 +530,8 @@ std::optional<TmplValue> Environment::Impl::eval_fallback_collection(
 			if (colon != std::string::npos) {
 				auto key = trim(std::string_view{p}.substr(0, colon));
 				auto val = trim(std::string_view{p}.substr(colon + 1));
-				if ((key.front() == '"' && key.back() == '"') || (key.front() == '\'' && key.back() == '\'')) {
+				if (key.size() >= 2
+					&& ((key.front() == '"' && key.back() == '"') || (key.front() == '\'' && key.back() == '\''))) {
 					key = key.substr(1, key.size() - 2);
 				}
 				obj.set(std::string{key}, eval_expr(std::string{val}, context));

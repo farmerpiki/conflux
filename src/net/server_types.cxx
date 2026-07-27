@@ -2033,7 +2033,8 @@ public:
 	CloneableFunction(
 		std::nullptr_t) {}
 	template<typename F>
-		requires(!std::same_as<std::remove_cvref_t<F>, CloneableFunction>)
+		requires(
+			!std::same_as<std::remove_cvref_t<F>, CloneableFunction> && std::copy_constructible<std::remove_cvref_t<F>>)
 	CloneableFunction(
 		F &&f) {
 		using ModelT = FunctionModel<std::remove_cvref_t<F>>;
@@ -2056,12 +2057,8 @@ public:
 	CloneableFunction &operator =(
 		CloneableFunction const &o) {
 		if (this != &o) {
-			reset();
-			fn_ = o.fn_ ? o.fn_->clone() : nullptr;
-			if (o.inline_fn_ != nullptr) {
-				o.inline_fn_->clone_into(inline_storage_);
-				inline_fn_ = reinterpret_cast<InlineConcept *>(inline_storage_);
-			}
+			CloneableFunction copy{o};
+			*this = std::move(copy);
 		}
 		return *this;
 	}
@@ -2081,7 +2078,11 @@ public:
 	[[nodiscard]] explicit operator bool() const noexcept { return target() != nullptr; }
 	R operator ()(
 		Args... args) const {
-		return target()->invoke(std::forward<Args>(args)...);
+		auto *callable = target();
+		if (callable == nullptr) {
+			throw std::bad_function_call{};
+		}
+		return callable->invoke(std::forward<Args>(args)...);
 	}
 };
 

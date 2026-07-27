@@ -500,7 +500,7 @@ conflux::http::Router::Middleware jwt_middleware(
 		}
 		auto result = jwt_decode(*token, opts);
 		if (!result) {
-			return unauthorized(std::format(R"(Bearer error="invalid_token", error_description="{}")", result.error()));
+			return unauthorized(R"(Bearer error="invalid_token")");
 		}
 		auto const &claims = *result;
 		// Copy request, inject claims as params so handlers can read them.

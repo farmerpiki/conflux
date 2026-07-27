@@ -34,9 +34,7 @@ template<typename Fn>
 	bool const enqueued = pool.enqueue([deferred, work = std::decay_t<Fn>(std::forward<Fn>(fn))]() mutable {
 		try {
 			deferred->complete(into_response(work()));
-		} catch (std::exception const &ex) { deferred->complete(Response::internal_error(ex.what())); } catch (...) {
-			deferred->complete(Response::internal_error());
-		}
+		} catch (...) { deferred->complete(Response::internal_error()); }
 	});
 	if (!enqueued) {
 		return Response::internal_error("offload queue full");

@@ -107,14 +107,17 @@ std::uint64_t Ring::shutdown_active_ws_for_pressure() {
 }
 
 void Ring::launch_plain_ws_handler(
-	WorkPool &pool,
 	Ring::WsHandoffState state,
 	int fd,
 	std::string initial_buf) {
 	auto pressure_counter = ws_pressure_counter_;
 	auto registry = active_ws_registry;
 	register_active_ws(fd);
-	if (!pool.enqueue(
+	// The handoff keeps the pool alive only until enqueue. An enqueued job must
+	// not become its executor's final owner and destroy/join that pool from one
+	// of its own worker threads.
+	auto pool = std::move(state.pool);
+	if (!pool->enqueue(
 			[registry, state = std::move(state), fd, ibuf = std::move(initial_buf), pressure_counter]() mutable {
 				conflux::http::WsConn ws{fd, std::move(ibuf), std::move(pressure_counter)};
 				state.upgrade->handler(state.request, ws);
@@ -148,8 +151,7 @@ void Ring::finish_plain_ws_handoff(
 		::close(fd);
 		return;
 	}
-	auto &pool = *entry.state.pool;
-	launch_plain_ws_handler(pool, std::move(entry.state), fd, std::move(entry.initial_buf));
+	launch_plain_ws_handler(std::move(entry.state), fd, std::move(entry.initial_buf));
 }
 
 void Ring::handoff_plain_ws(
@@ -189,7 +191,6 @@ void Ring::handoff_plain_ws(
 
 #if CONFLUX_HAS_TLS
 void Ring::launch_tls_ws_handler(
-	WorkPool &pool,
 	Ring::WsHandoffState state,
 	int fd,
 	conflux::net_tls::UniqueSsl ssl,
@@ -197,12 +198,16 @@ void Ring::launch_tls_ws_handler(
 	auto pressure_counter = ws_pressure_counter_;
 	auto registry = active_ws_registry;
 	register_active_ws(fd);
-	if (!pool.enqueue([state = std::move(state),
-					   registry,
-					   fd,
-					   ssl_owned = std::move(ssl),
-					   ibuf = std::move(initial_buf),
-					   pressure_counter]() mutable {
+	// The handoff keeps the pool alive only until enqueue. An enqueued job must
+	// not become its executor's final owner and destroy/join that pool from one
+	// of its own worker threads.
+	auto pool = std::move(state.pool);
+	if (!pool->enqueue([state = std::move(state),
+						registry,
+						fd,
+						ssl_owned = std::move(ssl),
+						ibuf = std::move(initial_buf),
+						pressure_counter]() mutable {
 			conflux::net_tls::OpenSslThreadCleanup const openssl_thread_cleanup;
 			conflux::http::WsConn ws{fd, std::move(ssl_owned), std::move(ibuf), std::move(pressure_counter)};
 			state.upgrade->handler(state.request, ws);
@@ -294,8 +299,7 @@ void Ring::finish_tls_ws_handoff(
 		::close(fd);
 		return;
 	}
-	auto &pool = *entry.state.pool;
-	launch_tls_ws_handler(pool, std::move(entry.state), fd, std::move(entry.ssl), std::move(entry.initial_buf));
+	launch_tls_ws_handler(std::move(entry.state), fd, std::move(entry.ssl), std::move(entry.initial_buf));
 }
 
 #endif
@@ -396,13 +400,7 @@ void Ring::handle_fixed_fd_install(
 			::close(real_fd);
 			return;
 		}
-		auto &pool = *entry.state.pool;
-		launch_tls_ws_handler(
-			pool,
-			std::move(entry.state),
-			real_fd,
-			std::move(entry.ssl),
-			std::move(entry.initial_buf));
+		launch_tls_ws_handler(std::move(entry.state), real_fd, std::move(entry.ssl), std::move(entry.initial_buf));
 		return;
 	}
 #endif
@@ -415,6 +413,5 @@ void Ring::handle_fixed_fd_install(
 		::close(real_fd);
 		return;
 	}
-	auto &pool = *entry.state.pool;
-	launch_plain_ws_handler(pool, std::move(entry.state), real_fd, std::move(entry.initial_buf));
+	launch_plain_ws_handler(std::move(entry.state), real_fd, std::move(entry.initial_buf));
 }

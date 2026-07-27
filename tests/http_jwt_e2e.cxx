@@ -75,6 +75,8 @@ TEST_CASE(
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"bad","exp":9999999999})", "wrong-secret");
 	auto resp = http_get_on(g_jwt_port, "/api/protected", std::format("Authorization: Bearer {}\r\n", token));
 	REQUIRE(resp.starts_with("HTTP/1.1 401"));
+	REQUIRE(resp.find("WWW-Authenticate: Bearer error=\"invalid_token\"") != std::string::npos);
+	REQUIRE(resp.find("error_description") == std::string::npos);
 }
 TEST_CASE(
 	"jwt: expired token returns 401") {

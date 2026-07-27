@@ -413,7 +413,7 @@ static std::vector<CompiledExprPtr> compile_expr_ptr_list(
 	std::ranges::transform(exprs, std::back_inserter(out), compile_expr_ptr);
 	return out;
 }
-static std::optional<CompiledLiteral> compile_literal(
+std::optional<CompiledLiteral> parse_template_literal(
 	std::string_view expr) {
 	auto b = trim(expr);
 	if (b.empty()) {
@@ -432,22 +432,21 @@ static std::optional<CompiledLiteral> compile_literal(
 		return CompiledLiteral{};
 	}
 	if (std::isdigit(static_cast<unsigned char>(b[0])) || (b[0] == '-' && b.size() > 1)) {
-		try {
-			std::size_t parsed = 0;
-			if (b.find('.') != std::string::npos) {
-				auto value = std::stod(std::string{b}, &parsed);
-				if (parsed == b.size()) {
-					return CompiledLiteral{.kind = CompiledLiteralKind::floating, .floating = value};
-				}
-			} else {
-				auto value = std::stoll(std::string{b}, &parsed);
-				if (parsed == b.size()) {
-					return CompiledLiteral{
-						.kind = CompiledLiteralKind::integer,
-						.integer = static_cast<std::int64_t>(value)};
-				}
+		auto const *first = b.data();
+		auto const *last = b.data() + b.size();
+		if (b.find_first_of(".eE") != std::string_view::npos) {
+			double value{};
+			auto const [ptr, ec] = std::from_chars(first, last, value);
+			if (ec == std::errc{} && ptr == last) {
+				return CompiledLiteral{.kind = CompiledLiteralKind::floating, .floating = value};
 			}
-		} catch (std::exception const &) { return std::nullopt; }
+		} else {
+			std::int64_t value{};
+			auto const [ptr, ec] = std::from_chars(first, last, value);
+			if (ec == std::errc{} && ptr == last) {
+				return CompiledLiteral{.kind = CompiledLiteralKind::integer, .integer = value};
+			}
+		}
 	}
 	return std::nullopt;
 }
@@ -545,7 +544,7 @@ static std::optional<CompiledBaseExpr> compile_base_expr(
 	if (b.empty()) {
 		return std::nullopt;
 	}
-	if (auto literal = compile_literal(b); literal) {
+	if (auto literal = parse_template_literal(b); literal) {
 		CompiledBaseExpr out;
 		out.kind = CompiledBaseKind::literal;
 		out.source = std::string{b};

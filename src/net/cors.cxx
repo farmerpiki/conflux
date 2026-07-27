@@ -42,7 +42,11 @@ struct PreparedCorsOptions {
 		, allowed_headers(join_header_tokens(opts.allowed_headers))
 		, expose_headers(join_header_tokens(opts.expose_headers))
 		, max_age(decimal_string(opts.max_age))
-		, wildcard_origin(opts.allowed_origins.size() == 1 && opts.allowed_origins[0] == "*") {}
+		, wildcard_origin(opts.allowed_origins.size() == 1 && opts.allowed_origins[0] == "*") {
+		if (wildcard_origin && opts.allow_credentials) {
+			throw std::invalid_argument{"cors: credentialed requests require an explicit origin allowlist"};
+		}
+	}
 };
 // Resolve the Access-Control-Allow-Origin value for this request.
 // Returns the matching origin, or empty if the request origin is not allowed.
@@ -50,8 +54,7 @@ std::string_view resolve_origin(
 	PreparedCorsOptions const &policy,
 	std::string_view request_origin) {
 	if (policy.wildcard_origin) {
-		// Wildcard: reflect origin when credentials are used, else return "*".
-		return policy.opts.allow_credentials ? request_origin : std::string_view{"*"};
+		return "*";
 	}
 	return std::ranges::contains(policy.opts.allowed_origins, request_origin) ? request_origin : std::string_view{};
 }

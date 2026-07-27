@@ -83,7 +83,7 @@ bool Ring::adopt_direct_accept_slot_or_disable(
 	if (direct_slots_->adopt_kernel_allocated(static_cast<std::uint32_t>(fd))) {
 		return true;
 	}
-	++accepted_direct_failures_;
+	accepted_direct_failures_.fetch_add(1, std::memory_order_relaxed);
 	conflux::utils::eprintln(
 		std::format("handle_accept: adopt_kernel_allocated failed slot={} — stopping direct accept", fd));
 	accepted_sockets_direct = false;

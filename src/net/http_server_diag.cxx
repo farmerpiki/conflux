@@ -73,9 +73,9 @@ void Ring::note_recv_bundle_slices(
 	if (!use_recv_bundle || !slices.valid()) {
 		return;
 	}
-	++recv_bundle_cqes_;
-	recv_bundle_slices_ += slices.count();
-	recv_bundle_bytes_ += slices.total_size();
+	recv_bundle_cqes_.fetch_add(1, std::memory_order_relaxed);
+	recv_bundle_slices_.fetch_add(slices.count(), std::memory_order_relaxed);
+	recv_bundle_bytes_.fetch_add(slices.total_size(), std::memory_order_relaxed);
 }
 
 void Ring::note_recv_payload(
@@ -83,9 +83,9 @@ void Ring::note_recv_payload(
 	if (!use_recv_bundle || !payload.valid() || !payload.multi_buffer()) {
 		return;
 	}
-	++recv_bundle_cqes_;
-	recv_bundle_slices_ += payload.chunk_count();
-	recv_bundle_bytes_ += payload.total_size();
+	recv_bundle_cqes_.fetch_add(1, std::memory_order_relaxed);
+	recv_bundle_slices_.fetch_add(payload.chunk_count(), std::memory_order_relaxed);
+	recv_bundle_bytes_.fetch_add(payload.total_size(), std::memory_order_relaxed);
 }
 
 [[nodiscard]] conflux::http::HttpServerMetrics Ring::metrics_snapshot() const noexcept {
@@ -96,12 +96,12 @@ void Ring::note_recv_payload(
 	}
 	{
 		std::scoped_lock lk{metrics_mu_};
-		m.accepted_direct_failures = accepted_direct_failures_;
+		m.accepted_direct_failures = accepted_direct_failures_.load(std::memory_order_relaxed);
 		m.zc_capable_rings = CONFLUX_ENABLE_SEND_ZC && caps.send_zc ? 1 : 0;
 		m.zc_enabled_rings = send_zc_enabled_ ? 1 : 0;
-		m.recv_bundle_cqes = recv_bundle_cqes_;
-		m.recv_bundle_slices = recv_bundle_slices_;
-		m.recv_bundle_bytes = recv_bundle_bytes_;
+		m.recv_bundle_cqes = recv_bundle_cqes_.load(std::memory_order_relaxed);
+		m.recv_bundle_slices = recv_bundle_slices_.load(std::memory_order_relaxed);
+		m.recv_bundle_bytes = recv_bundle_bytes_.load(std::memory_order_relaxed);
 		m.send_zc = zc_counters_.snapshot();
 		m.rejections = rejection_counters_;
 		m.uploads = upload_counters_;

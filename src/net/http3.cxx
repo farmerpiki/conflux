@@ -671,8 +671,6 @@ void dispatch_stream(
 	} else {
 		try {
 			response = c->router->dispatch(req);
-		} catch (std::exception const &ex) {
-			response = conflux::http::Response::internal_error(ex.what());
 		} catch (...) { response = conflux::http::Response::internal_error(); }
 	}
 	h3_submit_response(c, s, std::move(response));
@@ -715,8 +713,6 @@ bool h3_try_start_upload_request(
 	std::optional<conflux::http::Response> dispatched;
 	try {
 		dispatched = c->router->dispatch_context(req, conflux::http::RequestContext{.upload_body = upload_body});
-	} catch (std::exception const &ex) {
-		dispatched = conflux::http::Response::internal_error(ex.what());
 	} catch (...) { dispatched = conflux::http::Response::internal_error(); }
 	if (!dispatched) {
 		return false;

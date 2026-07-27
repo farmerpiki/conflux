@@ -1,7 +1,6 @@
 module;
 #include <cerrno>
 #include <conflux/detail/discard.hxx>
-#include <csignal>
 #include <cstdint>
 #include <fcntl.h>
 #include <libpq-fe.h>
@@ -79,13 +78,6 @@ inline PgError from_result(
 	e.hint = fetch(PG_DIAG_MESSAGE_HINT);
 	e.where = fetch(PG_DIAG_CONTEXT);
 	return e;
-}
-inline void install_sigpipe_ignore() noexcept {
-	static std::once_flag flag;
-	std::call_once(flag, [] {
-		// Best effort: individual libpq calls still surface EPIPE/write failures.
-		[[maybe_unused]] auto previous_handler = ::signal(SIGPIPE, SIG_IGN);
-	});
 }
 inline bool valid_query_name(
 	std::string_view name) noexcept {
@@ -427,10 +419,7 @@ struct ConnectState : std::enable_shared_from_this<ConnectState> {
 	std::shared_ptr<WorkPool> cancel_pool{};
 	std::shared_ptr<root::TaskSource<std::shared_ptr<Connection>>> dst{};
 	std::chrono::steady_clock::time_point deadline{};
-	void start() {
-		install_sigpipe_ignore();
-		drive(/*initial=*/true);
-	}
+	void start() { drive(/*initial=*/true); }
 	void drive(
 		bool initial) {
 		if (std::chrono::steady_clock::now() > deadline) {

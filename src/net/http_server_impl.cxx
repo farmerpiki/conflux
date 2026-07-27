@@ -16,7 +16,6 @@ module;
 	#include <nghttp2/nghttp2.h>
 #endif
 #include <sched.h>
-#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -443,7 +442,7 @@ void stop_http3_listener(
 void HttpServer::initialize(
 	conflux::http::Config const &cfg) {
 	impl_->cfg = cfg;
-	impl_->rings = cfg.rings == 0 ? std::thread::hardware_concurrency() : cfg.rings;
+	impl_->rings = cfg.rings == 0 ? std::max(1U, std::thread::hardware_concurrency()) : cfg.rings;
 	impl_->uring_flags = conflux::http::detail::build_uring_flags(cfg);
 
 #if CONFLUX_HAS_TLS
@@ -641,7 +640,6 @@ void HttpServer::shutdown() {
 
 [[nodiscard]] conflux::http::RunStatus HttpServer::run() noexcept {
 	try {
-		std::ignore = ::signal(SIGPIPE, SIG_IGN);
 		impl_->running_.store(true, std::memory_order_release);
 		unsigned const entries = impl_->cfg.ring_entries == 0 ? DEFAULT_RING_ENTRIES : impl_->cfg.ring_entries;
 

@@ -580,9 +580,7 @@ ssize_t Ring::h2_read_cb(
 			return false;
 		}
 		resp = std::move(*dispatched);
-	} catch (std::exception const &e) { resp = conflux::http::Response::internal_error(e.what()); } catch (...) {
-		resp = conflux::http::Response::internal_error();
-	}
+	} catch (...) { resp = conflux::http::Response::internal_error(); }
 
 	stream.upload_body = std::move(upload_body);
 	stream.upload_dispatched = true;
@@ -840,9 +838,7 @@ int Ring::h2_on_frame_recv_cb(
 		} else {
 			resp = ctx->ring->dispatch(req);
 		}
-	} catch (std::exception const &e) { resp = conflux::http::Response::internal_error(e.what()); } catch (...) {
-		resp = conflux::http::Response::internal_error();
-	}
+	} catch (...) { resp = conflux::http::Response::internal_error(); }
 
 	if (resp.is_deferred()) {
 		auto deferred_response = resp.deferred_response_ptr();

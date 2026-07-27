@@ -32,16 +32,22 @@ TmplValue apply_int_filter(
 		return val;
 	}
 	if (val.is_float()) {
-		return TmplValue{static_cast<std::int64_t>(val.as<double>())};
-	}
-	if (val.is_string()) {
-		auto s = std::string(val.as<std::string_view>());
-		try {
-			return TmplValue{static_cast<std::int64_t>(std::stoll(s))};
-		} catch (std::exception const &e) {
-			eprintln(std::format("template filter int: failed to parse '{}': {}", s, e.what()));
+		auto const value = val.as<double>();
+		constexpr double lower = -9223372036854775808.0;
+		constexpr double upper_exclusive = 9223372036854775808.0;
+		if (!std::isfinite(value) || value < lower || value >= upper_exclusive) {
 			return TmplValue{std::int64_t{0}};
 		}
+		return TmplValue{static_cast<std::int64_t>(value)};
+	}
+	if (val.is_string()) {
+		auto const text = conflux::utils::trim(val.as<std::string_view>());
+		std::int64_t value{};
+		auto const [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+		if (ec == std::errc{} && ptr == text.data() + text.size()) {
+			return TmplValue{value};
+		}
+		return TmplValue{std::int64_t{0}};
 	}
 	return TmplValue{std::int64_t{0}};
 }

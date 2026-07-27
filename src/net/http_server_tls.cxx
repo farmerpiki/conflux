@@ -271,6 +271,8 @@ void Ring::handle_send_tls_complete(
 			if (!conn.send_queued) {
 				defer_queue_send_if_current(fd, conn.gen);
 			}
+		} else if (conn.is_deferred && conn.deferred_response) {
+			queue_deferred_wait(fd);
 		} else if (!conn.recv_armed) {
 			queue_multishot_recv(fd);
 		}

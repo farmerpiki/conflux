@@ -208,6 +208,9 @@ TEST_CASE(
 	auto moved = std::move(copy);
 	CHECK_FALSE(copy);
 	CHECK(moved(1) == 11);
+
+	chttp::CloneableFunction<int(int)> empty;
+	CHECK_THROWS_AS(empty(1), std::bad_function_call);
 }
 
 TEST_CASE(

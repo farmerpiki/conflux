@@ -37,7 +37,7 @@ void ensure_cors_cred_server() {
 		conflux::http::Router router;
 		router.use(
 			conflux::http::cors_middleware({
-				.allowed_origins = {"*"},
+				.allowed_origins = {"https://foo.example"},
 				.expose_headers = {"X-Custom-Header", "X-Request-Id"},
 				.allow_credentials = true,
         }));
@@ -114,12 +114,19 @@ TEST_CASE(
 }
 
 TEST_CASE(
-	"cors: allow_credentials reflects origin instead of wildcard") {
+	"cors: explicit origin supports credentials") {
 	ensure_cors_cred_server();
 	auto resp = http_get_on(g_cors_cred_port, "/api", "Origin: https://foo.example\r\n");
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(resp.find("Access-Control-Allow-Origin: https://foo.example") != std::string::npos);
 	REQUIRE(resp.find("Access-Control-Allow-Credentials: true") != std::string::npos);
+}
+
+TEST_CASE(
+	"cors: wildcard origin with credentials is rejected") {
+	REQUIRE_THROWS_AS(
+		conflux::http::cors_middleware({.allowed_origins = {"*"}, .allow_credentials = true}),
+		std::invalid_argument);
 }
 
 TEST_CASE(
@@ -133,7 +140,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-	"cors: preflight with allow_credentials reflects origin and sets credentials header") {
+	"cors: preflight with explicit origin sets credentials header") {
 	ensure_cors_cred_server();
 	auto resp = http_options_on(
 		g_cors_cred_port,

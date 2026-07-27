@@ -97,7 +97,7 @@ void Ring::queue_send_mapped(
 			return;
 		}
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-A-index)
-		conn.writev_iov[ni++] = {
+		conn.mapped_send_iov[ni++] = {
 			.iov_base = static_cast<void *>(hdr_span.subspan(skip).data()),
 			.iov_len = hdr_span.subspan(skip).size()};
 		skip = 0;
@@ -107,7 +107,7 @@ void Ring::queue_send_mapped(
 	// iov[1]: remaining file bytes (honouring offset for range requests)
 	if (skip < mapped_window.size()) {
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-A-index)
-		conn.writev_iov[ni++] = {
+		conn.mapped_send_iov[ni++] = {
 			.iov_base = const_cast<void *>(static_cast<void const *>(mapped_window.subspan(skip).data())),
 			.iov_len = mapped_window.size() - skip};
 	}
@@ -117,7 +117,7 @@ void Ring::queue_send_mapped(
 	}
 	auto submit_tail = [&]<RingFd Handle>(Handle handle) {
 		if (send_zc_enabled_ && ni == 1 && conn.written >= conn.own_response.size()) {
-			auto const body_len = conn.writev_iov[0].iov_len;
+			auto const body_len = conn.mapped_send_iov[0].iov_len;
 			if (body_len >= send_zc_threshold_) {
 				++zc_counters_.attempts;
 				++zc_counters_.mapped_attempts;
@@ -125,7 +125,7 @@ void Ring::queue_send_mapped(
 				if (submit_send_zc_borrowed(
 						raw_,
 						handle,
-						conn.writev_iov[0].iov_base,
+						conn.mapped_send_iov[0].iov_base,
 						body_len,
 						pack(Op::SendZc, conn.gen, fd),
 						send_zc_report_usage_)) {
@@ -140,12 +140,10 @@ void Ring::queue_send_mapped(
 				return true;
 			}
 		}
-		if (!submit_writev_borrowed(
-				raw_,
-				handle,
-				conn.writev_iov.data(),
-				static_cast<unsigned>(ni),
-				pack(Op::Send, conn.gen, fd))) {
+		conn.mapped_send_msg = {};
+		conn.mapped_send_msg.msg_iov = conn.mapped_send_iov.data();
+		conn.mapped_send_msg.msg_iovlen = ni;
+		if (!submit_sendmsg_borrowed(raw_, handle, &conn.mapped_send_msg, pack(Op::Send, conn.gen, fd), MSG_NOSIGNAL)) {
 			defer_op([this, fd] { queue_send_mapped(fd); });
 		}
 		return true;

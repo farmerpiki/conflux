@@ -31,8 +31,7 @@ public:
 	void shutdown();
 	[[nodiscard]] conflux::http::DrainReport drain(conflux::http::DrainOptions options = {});
 	[[nodiscard]] conflux::http::RunStatus run() noexcept;
-	// Snapshot counters accumulated by all rings. Intended after run() returns;
-	// no synchronization is provided for concurrent calls while rings are active.
+	// Thread-safe snapshot of counters accumulated by all rings.
 	[[nodiscard]] conflux::http::HttpServerMetrics metrics() const noexcept;
 	[[nodiscard]] std::string startup_report() const;
 	void set_observability_hooks(conflux::http::HttpServerObservabilityHooks hooks);

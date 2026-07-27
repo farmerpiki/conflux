@@ -80,7 +80,8 @@ int main() {
 	app.use(
 		conflux::http::trailing_slash_middleware(
 			{.mode = conflux::http::TrailingSlashMode::remove, .redirect_status = 308}));
-	app.use(conflux::http::cookie_signing_middleware({.secrets = cookie_secrets}));
+	app.use(
+		conflux::http::cookie_signing_middleware({.secrets = cookie_secrets, .required_signed_cookies = {"session"}}));
 	app.use(conflux::http::csrf_middleware({.cookie_attrs = "Path=/; SameSite=Strict"}));
 	app.use(conflux::http::etag_middleware({.weak = true}));
 	app.use(

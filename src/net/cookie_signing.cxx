@@ -99,6 +99,8 @@ struct CookieSigningOptions {
 	conflux::http::ResolvedSecretRotation secrets{};
 	// When true, cookies arriving with invalid signatures are stripped (set to empty).
 	bool strip_invalid{true};
+	// These cookies must carry a valid signature; unsigned values are stripped too.
+	std::vector<std::string> required_signed_cookies{};
 };
 
 [[nodiscard]] std::expected<CookieSigningOptions, std::string> cookie_signing_options_from_config(
@@ -122,25 +124,34 @@ struct CookieSigningOptions {
 
 // Middleware: for every incoming cookie, attempt to verify its signature.
 // Cookies in "value.SIG" std::format are verified; on success the plain value is injected back.
-// Cookies without a "." are passed through unchanged (not all cookies are signed).
-// On failure: if strip_invalid=true the cookie is cleared; otherwise it is passed as-is.
+// Cookies without a "." are passed through unchanged unless their name is required.
+// On failure, required cookies are always cleared; other cookies follow strip_invalid.
 Router::Middleware cookie_signing_middleware(
 	CookieSigningOptions opts) {
 	if (auto valid = conflux::http::validate_secret_rotation(opts.secrets, "cookie"); !valid) {
 		throw std::invalid_argument{valid.error()};
 	}
+	std::ranges::sort(opts.required_signed_cookies);
+	opts.required_signed_cookies.erase(
+		std::ranges::unique(opts.required_signed_cookies).begin(),
+		opts.required_signed_cookies.end());
 	return [opts = std::move(opts)](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		auto modified = req.to_owned();
 		for (auto &[name, value]: modified.cookies) {
+			bool const signature_required =
+				std::ranges::binary_search(opts.required_signed_cookies, std::string_view{name});
 			if (value.find('.') == std::string::npos) {
+				if (signature_required) {
+					value.clear();
+				}
 				continue;
 			} // unsigned cookie
 			auto plain = cookie_signing_detail::verify_cookie_with_validated_secrets(value, opts.secrets);
 			if (plain) {
 				value = std::move(*plain);
-			} else if (opts.strip_invalid) {
+			} else if (opts.strip_invalid || signature_required) {
 				value.clear();
 			}
 		}

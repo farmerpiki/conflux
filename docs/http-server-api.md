@@ -90,8 +90,8 @@ auto routes = app.routes();
 ## Server Metrics
 
 `conflux::http::HttpServer::metrics()` returns a passive snapshot of counters accumulated by all
-rings. It is intended to be called after `run()` returns; it is not synchronized
-against active ring threads.
+rings. Counter publication is synchronized and the snapshot may be collected
+while ring threads are active.
 
 ```cpp
 struct SendZcMetrics {
@@ -1189,7 +1189,7 @@ fixed JSON 500 body when serialization fails.
 ```cpp
 server.request_shutdown(); // async-signal-safe: wake rings via eventfd only
 server.shutdown();         // normal thread-side graceful shutdown
-server.join();     // waits for all ring threads to exit
+controller.join();         // join the thread on which the application called run()
 ```
 
 In-flight requests are allowed to complete. New accepts stop immediately. A configurable drain timeout closes connections that exceed it.
@@ -1213,6 +1213,6 @@ router.on_not_found([](http::RequestView const& req) -> http::Response {
 
 router.on_error([](http::RequestView const& req, std::exception const& ex) -> http::Response {
     // log ex, return 500
-    return http::Response::internal_error(ex.what());
+    return http::Response::internal_error();
 });
 ```

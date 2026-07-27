@@ -4,6 +4,7 @@
 // seal authenticated bytes, open them again, then show tamper rejection.
 import conflux.crypto;
 import conflux.types;
+import conflux.utils;
 import std;
 
 template<std::size_t N>
@@ -36,12 +37,9 @@ static std::array<unsigned char, 32> fixed_key() {
 	return key;
 }
 
-static std::array<unsigned char, 12> fixed_iv() {
+static std::array<unsigned char, 12> fresh_iv() {
 	std::array<unsigned char, 12> iv{};
-	constexpr std::string_view seed = "conflux-iv12";
-	for (std::size_t i = 0; i < iv.size(); ++i) {
-		iv[i] = static_cast<unsigned char>(seed[i]);
-	}
+	conflux::utils::crypto_random_bytes(iv);
 	return iv;
 }
 
@@ -60,7 +58,7 @@ int main() {
 	std::println("constant-time self check: {}", conflux::crypto::constant_time_eq(hex(bytes(mac)), hex(bytes(mac))));
 
 	auto key = fixed_key();
-	auto iv = fixed_iv();
+	auto iv = fresh_iv();
 	auto sealed = conflux::crypto::aes_gcm_encrypt(
 		bytes(key),
 		bytes(iv),

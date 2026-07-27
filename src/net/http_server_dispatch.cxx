@@ -418,9 +418,7 @@ void apply_http1_keep_alive(
 		} else {
 			resp = ring.dispatch(req);
 		}
-	} catch (std::exception const &e) { resp = conflux::http::Response::internal_error(e.what()); } catch (...) {
-		resp = conflux::http::Response::internal_error();
-	}
+	} catch (...) { resp = conflux::http::Response::internal_error(); }
 	if (ring.slow_handler_diagnostics) {
 		auto const elapsed_ms =
 			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - handler_started)
@@ -550,9 +548,7 @@ void install_response_state(
 			return false;
 		}
 		resp = std::move(*dispatched);
-	} catch (std::exception const &e) { resp = conflux::http::Response::internal_error(e.what()); } catch (...) {
-		resp = conflux::http::Response::internal_error();
-	}
+	} catch (...) { resp = conflux::http::Response::internal_error(); }
 
 	conn.request_bytes = body_start;
 	auto storage = request_storage;

@@ -59,6 +59,9 @@ decryption expects ciphertext and tag together and rejects inputs shorter than
 the tag or with failed authentication.
 
 The caller owns IV generation and must never reuse an IV with the same key.
+Generate a fresh IV for every encryption with
+`conflux::utils::crypto_random_bytes(iv)`, then store or transmit that IV with
+the ciphertext and tag. Fixed IVs belong only in deterministic test vectors.
 Additional authenticated data may be empty but must match for decryption. The
 current implementation requires its accelerated AES-GCM backend and reports an
 error when that backend is unavailable.

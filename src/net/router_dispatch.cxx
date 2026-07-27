@@ -62,8 +62,6 @@ export conflux::http::Response router_defer_http_task(
 			} else {
 				deferred->complete(conflux::http::Response::internal_error());
 			}
-		} catch (std::exception const &ex) {
-			deferred->complete(conflux::http::Response::internal_error(ex.what()));
 		} catch (...) { deferred->complete(conflux::http::Response::internal_error()); }
 	};
 	auto result = jh->control().try_set_on_ready(::conflux::detail::small_move_only_function<void()>{complete_ready});
@@ -182,7 +180,7 @@ export conflux::http::Response router_defer_http_task(
 	conflux::http::RequestView const &req,
 	auto const &error_handler,
 	std::exception const &ex) {
-	return error_handler ? error_handler(req, ex) : conflux::http::Response::internal_error(ex.what());
+	return error_handler ? error_handler(req, ex) : conflux::http::Response::internal_error();
 }
 
 [[nodiscard]] conflux::http::Response route_handler_unknown_error_response(
