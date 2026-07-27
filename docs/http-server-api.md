@@ -1193,6 +1193,7 @@ controller.join();         // join the thread on which the application called ru
 ```
 
 In-flight requests are allowed to complete. New accepts stop immediately. A configurable drain timeout closes connections that exceed it.
+Destroying a server from its external owner thread while `run()` is active requests shutdown and waits for that invocation to return before releasing server state.
 
 ---
 

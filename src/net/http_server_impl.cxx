@@ -175,6 +175,21 @@ struct HttpServer::Impl {
 #endif
 };
 
+void publish_run_exit(
+	auto &impl) noexcept {
+	std::scoped_lock const lock{impl.lifecycle_mu};
+	impl.running_.store(false, std::memory_order_release);
+	impl.running_.notify_all();
+}
+
+void wait_for_run_exit(
+	auto &impl) noexcept {
+	while (impl.running_.load(std::memory_order_acquire)) {
+		impl.running_.wait(true, std::memory_order_acquire);
+	}
+	std::scoped_lock const lock{impl.lifecycle_mu};
+}
+
 [[nodiscard]] bool tls_credentials_configured(
 	conflux::http::Config const &cfg) noexcept {
 	return (!cfg.cert_file.empty() && !cfg.key_file.empty()) || (!cfg.cert_pem.empty() && !cfg.key_pem.empty());
@@ -543,6 +558,8 @@ HttpServer::HttpServer(
 
 HttpServer::~HttpServer() {
 	if (impl_) {
+		request_shutdown();
+		wait_for_run_exit(*impl_);
 		for (int const efd: impl_->shutdown_efds) {
 			::close(efd);
 		}
@@ -665,16 +682,15 @@ void HttpServer::shutdown() {
 #endif
 
 		join_ring_threads(threads);
-		impl_->running_.store(false, std::memory_order_release);
-		impl_->running_.notify_all();
 #if CONFLUX_HAS_HTTP3
 		stop_http3_listener(*impl_);
 #endif
-		return static_cast<conflux::http::RunStatus>(impl_->run_status_.load(std::memory_order_acquire));
+		auto const status = static_cast<conflux::http::RunStatus>(impl_->run_status_.load(std::memory_order_acquire));
+		publish_run_exit(*impl_);
+		return status;
 	} catch (...) {
 		if (impl_ != nullptr) {
-			impl_->running_.store(false, std::memory_order_release);
-			impl_->running_.notify_all();
+			publish_run_exit(*impl_);
 		}
 		return conflux::http::RunStatus::fatal_internal_exception;
 	}

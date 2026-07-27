@@ -59,6 +59,20 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"destroying a running server requests shutdown and waits for run exit") {
+	auto server = std::make_unique<chttp::HttpServer>(mw_config(), chttp::Router{});
+	auto *server_ptr = server.get();
+	auto status = chttp::RunStatus::fatal_internal_exception;
+	std::jthread controller{[&] { status = server_ptr->run(); }};
+	auto _ = server->port();
+
+	server.reset();
+	controller.join();
+
+	CHECK(status == chttp::RunStatus::stopped_normally);
+}
+
+TEST_CASE(
 	"shutdown() stops run() and server becomes unreachable") {
 	Config cfg{};
 	cfg.port = 0;
