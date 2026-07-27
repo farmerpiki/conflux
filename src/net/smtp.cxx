@@ -45,13 +45,14 @@ inline int try_connect_addr(
 	::socklen_t sa_len,
 	int family,
 	int timeout_sec) {
-	int const fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+	int const fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
 	if (fd < 0) {
 		return -1;
 	}
 	int const flags = ::fcntl(fd, F_GETFL, 0);
-	if (flags >= 0) {
-		::fcntl(fd, F_SETFL, static_cast<int>(static_cast<unsigned>(flags) | static_cast<unsigned>(O_NONBLOCK)));
+	if (flags < 0) {
+		auto _ = ::close(fd);
+		return -1;
 	}
 	int const rc = ::connect(fd, sa, sa_len);
 	bool ok = rc == 0;
@@ -62,11 +63,12 @@ inline int try_connect_addr(
 			ok = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) == 0 && so_error == 0;
 		}
 	}
-	if (flags >= 0) {
-		::fcntl(fd, F_SETFL, flags);
+	auto const blocking_flags = static_cast<int>(static_cast<unsigned>(flags) & ~static_cast<unsigned>(O_NONBLOCK));
+	if (::fcntl(fd, F_SETFL, blocking_flags) < 0) {
+		ok = false;
 	}
 	if (!ok) {
-		::close(fd);
+		auto _ = ::close(fd);
 		return -1;
 	}
 	return fd;

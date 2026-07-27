@@ -101,7 +101,7 @@ struct TodoStore {
 int main() {
 	auto app = http::app();
 	auto store = std::make_shared<TodoStore>();
-	app.state(store);
+	app.state_shared(store);
 
 	app.get("/api/status", [] {
 		return http::Json{

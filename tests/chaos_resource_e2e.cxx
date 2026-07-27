@@ -150,20 +150,6 @@ void sigterm_shutdown_handler(
 	}
 }
 
-struct SignalGuard {
-	using Handler = void (*)(int);
-	int signo{};
-	Handler previous{};
-	SignalGuard(
-		int sig,
-		Handler handler)
-		: signo{sig}
-		, previous{::signal(sig, handler)} {}
-	~SignalGuard() { (void)::signal(signo, previous); }
-	SignalGuard(SignalGuard const &) = delete;
-	SignalGuard &operator =(SignalGuard const &) = delete;
-};
-
 } // namespace
 
 TEST_CASE(
@@ -218,7 +204,7 @@ TEST_CASE(
 	conflux::http::Router router;
 	router.serve_static("/static", dir.path);
 	auto server = std::make_shared<conflux::http::HttpServer>(chaos_config(), std::move(router));
-	SignalGuard const sigterm{SIGTERM, sigterm_shutdown_handler};
+	ScopedSignalHandler const sigterm{SIGTERM, sigterm_shutdown_handler};
 	g_sigterm_server.store(server.get(), std::memory_order_release);
 
 	std::atomic_bool run_returned{false};

@@ -160,6 +160,7 @@ struct HttpServer::Impl {
 	std::atomic_bool startup_failed{false};
 	std::atomic<std::uint8_t> run_status_{static_cast<std::uint8_t>(conflux::http::RunStatus::stopped_normally)};
 	Ring::DrainControl drain_control{};
+	std::mutex lifecycle_mu;
 	std::atomic_bool running_{false};
 	// Signalled by ring[0] after init when attach_wq=true. Ring[1..N] wait
 	// here for the wq_fd before calling io_uring_queue_init_params. -2 = unset.
@@ -640,14 +641,23 @@ void HttpServer::shutdown() {
 
 [[nodiscard]] conflux::http::RunStatus HttpServer::run() noexcept {
 	try {
-		impl_->running_.store(true, std::memory_order_release);
+		{
+			std::scoped_lock const lock{impl_->lifecycle_mu};
+			impl_->running_.store(true, std::memory_order_release);
+		}
 		unsigned const entries = impl_->cfg.ring_entries == 0 ? DEFAULT_RING_ENTRIES : impl_->cfg.ring_entries;
 
 		std::vector<std::thread> threads;
 		threads.reserve(impl_->rings);
 
-		for (unsigned i = 0; i < impl_->rings; ++i) {
-			threads.emplace_back(start_ring_thread(this, *impl_, i, entries));
+		try {
+			for (unsigned i = 0; i < impl_->rings; ++i) {
+				threads.emplace_back(start_ring_thread(this, *impl_, i, entries));
+			}
+		} catch (...) {
+			request_shutdown();
+			join_ring_threads(threads);
+			throw;
 		}
 
 #if CONFLUX_HAS_HTTP3
@@ -731,6 +741,10 @@ void HttpServer::shutdown() {
 
 void HttpServer::set_observability_hooks(
 	conflux::http::HttpServerObservabilityHooks hooks) {
+	std::scoped_lock const lock{impl_->lifecycle_mu};
+	if (impl_->running_.load(std::memory_order_acquire)) {
+		throw std::logic_error{"observability hooks must be configured before run"};
+	}
 	impl_->observability_hooks = std::move(hooks);
 	for (auto const &ring: impl_->ring_vec) {
 		if (ring) {

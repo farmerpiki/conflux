@@ -25,23 +25,37 @@ std::string response_body(
 	return std::string{response.substr(body_start + 4)};
 }
 
+void sigpipe_test_handler(
+	int) noexcept {}
+
 } // namespace
 
 TEST_CASE(
 	"run preserves the process SIGPIPE disposition") {
-	auto const original = ::signal(SIGPIPE, SIG_DFL);
-	REQUIRE(original != SIG_ERR);
-	REQUIRE(::signal(SIGPIPE, original) != SIG_ERR);
+	ScopedSignalHandler const signal_guard{SIGPIPE, sigpipe_test_handler};
 
 	Config cfg = mw_config();
 	conflux::http::Router router;
 	router.get("/ping", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("pong"); });
 
 	ScopedTestServer srv{cfg, std::move(router)};
-	auto const observed = ::signal(SIGPIPE, original);
-	REQUIRE(observed != SIG_ERR);
-	CHECK(observed == original);
 	srv.stop();
+	struct ::sigaction observed{};
+	REQUIRE(::sigaction(SIGPIPE, nullptr, &observed) == 0);
+	CHECK(observed.sa_handler == sigpipe_test_handler);
+}
+
+TEST_CASE(
+	"observability hooks cannot be replaced while the server is running") {
+	auto server = std::make_shared<chttp::HttpServer>(mw_config(), chttp::Router{});
+	std::jthread controller{[server](std::stop_token stop) {
+		std::stop_callback const shutdown{stop, [&] { server->request_shutdown(); }};
+		auto _ = server->run();
+	}};
+	auto _ = server->port();
+
+	CHECK_THROWS_AS(server->set_observability_hooks({}), std::logic_error);
+	controller.request_stop();
 }
 
 TEST_CASE(

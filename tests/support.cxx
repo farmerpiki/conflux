@@ -111,6 +111,29 @@ using TestUniqueX509 = conflux::openssl_raii::UniqueX509;
 
 export namespace conflux::tests {
 
+class ScopedSignalHandler {
+public:
+	using Handler = void (*)(int);
+
+	ScopedSignalHandler(
+		int signal_number,
+		Handler handler)
+		: signal_number_{signal_number} {
+		struct ::sigaction action{};
+		action.sa_handler = handler;
+		if (::sigemptyset(&action.sa_mask) < 0 || ::sigaction(signal_number, &action, &previous_) < 0) {
+			throw std::system_error{errno, std::system_category(), "sigaction"};
+		}
+	}
+	~ScopedSignalHandler() { auto _ = ::sigaction(signal_number_, &previous_, nullptr); }
+	ScopedSignalHandler(ScopedSignalHandler const &) = delete;
+	ScopedSignalHandler &operator =(ScopedSignalHandler const &) = delete;
+
+private:
+	int signal_number_;
+	struct ::sigaction previous_{};
+};
+
 template<class Predicate>
 [[nodiscard]] bool wait_until(
 	Predicate &&ready,
@@ -296,7 +319,7 @@ public:
 	}
 	[[nodiscard]] ssize_t send(
 		std::string_view data,
-		int flags = 0) const {
+		int flags = MSG_NOSIGNAL) const {
 		return ::send(fd_, data.data(), data.size(), flags);
 	}
 	ssize_t recv(
@@ -429,8 +452,6 @@ public:
 	std::uint16_t start(
 		conflux::http::Config const &cfg,
 		conflux::http::Router router) {
-		// TLS server probing in wait_for_server() triggers SIGPIPE without this.
-		(void)::signal(SIGPIPE, SIG_IGN);
 		auto srv = std::make_shared<conflux::http::HttpServer>(cfg, std::move(router));
 		{
 			std::lock_guard const lock{mu_};
@@ -444,7 +465,6 @@ public:
 	std::uint16_t start(
 		conflux::http::Config const &cfg,
 		conflux::http::VHostRouter vhost_router) {
-		(void)::signal(SIGPIPE, SIG_IGN);
 		auto srv = std::make_shared<conflux::http::HttpServer>(cfg, std::move(vhost_router));
 		{
 			std::lock_guard const lock{mu_};

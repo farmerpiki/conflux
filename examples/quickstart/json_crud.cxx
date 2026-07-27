@@ -18,6 +18,7 @@ struct CreateTodo {
 };
 
 struct TodoStore {
+	mutable std::shared_mutex mutex;
 	std::vector<Todo> todos;
 	std::int64_t next_id{1};
 };
@@ -49,11 +50,15 @@ struct conflux::json::JsonMembers<CreateTodo> {
 int main() {
 	auto app = http::app();
 	auto store = std::make_shared<TodoStore>();
-	app.state(store);
+	app.state_shared(store);
 
-	app.get("/todos", [](http::State<TodoStore> store) { return http::json(TodoList{.items = store->todos}); });
+	app.get("/todos", [](http::State<TodoStore> store) {
+		std::shared_lock const lock{store->mutex};
+		return http::json(TodoList{.items = store->todos});
+	});
 
 	app.get<"/todos/{id:i64}">([](std::int64_t id, http::State<TodoStore> store) -> http::Result<http::Json<Todo>> {
+		std::shared_lock const lock{store->mutex};
 		auto it = std::ranges::find(store->todos, id, &Todo::id);
 		if (it == store->todos.end()) {
 			return std::unexpected{http::problem::not_found("todo_not_found", "todo not found")};
@@ -67,6 +72,7 @@ int main() {
 			if (body->title.empty()) {
 				return std::unexpected{http::problem::bad_request("invalid_todo", "title is required")};
 			}
+			std::unique_lock const lock{store->mutex};
 			auto todo = Todo{.id = store->next_id++, .title = body->title};
 			store->todos.push_back(todo);
 			return http::created(todo).location(std::format("/todos/{}", todo.id));

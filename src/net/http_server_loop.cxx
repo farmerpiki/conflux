@@ -509,7 +509,7 @@ conflux::http::RunStatus Ring::run_loop() {
 		if (shutting_down) {
 			bool const any_open = std::ranges::any_of(fd_table, [](Conn const &c) { return c.fd >= 0; });
 			if (!any_open) {
-				if (file_completions && !file_completions->cancel_all()) {
+				if ((file_completions && file_completions->pending() != 0) || client_ct_.pending() != 0) {
 					continue;
 				}
 				return conflux::http::RunStatus::stopped_normally;
