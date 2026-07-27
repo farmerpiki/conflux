@@ -63,7 +63,9 @@ endif()
 target_sources(conflux_http_server
     PUBLIC FILE_SET CXX_MODULES
         BASE_DIRS "${CONFLUX_SRC_ROOT}"
-        FILES ${CONFLUX_SRC_ROOT}/net/http_server.cxx
+        FILES
+            ${CONFLUX_SRC_ROOT}/net/http_server.cxx
+            ${CONFLUX_SRC_ROOT}/net/http_server_send_zc_state.cxx
 )
 target_sources(conflux_http_server
     PRIVATE FILE_SET private_http_server_partitions TYPE CXX_MODULES

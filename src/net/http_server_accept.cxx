@@ -18,6 +18,7 @@ import std;
 import std.compat;
 
 import conflux.file_io;
+import conflux.net.http.send_zc_state;
 import conflux.net.http.types;
 import conflux.net.http_server_helpers;
 import conflux.socket_io;

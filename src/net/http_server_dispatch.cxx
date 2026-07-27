@@ -843,30 +843,35 @@ void dispatch_request(
 		cookies,
 		file_views,
 		body};
-	conflux::http::HttpFieldsView upload_form;
-	std::span<conflux::http::UploadedFile const> upload_files;
-	conflux::http::RequestView const upload_req{
-		method,
-		path,
-		target.query,
-		version,
-		conn.remote_addr,
-		conn.is_tls,
-		params,
-		headers,
-		query,
-		upload_form,
-		cookies,
-		upload_files,
-		{}};
-	auto upload_body = std::make_shared<conflux::http::detail::UploadBodyState>(
-		common_headers.has_content_length ? std::optional<std::uint64_t>{body.size()} : std::nullopt,
-		ring.upload_stream_queue_capacity);
-	if (!body.empty()) {
-		auto _ = upload_body->push(std::string{body});
+	conflux::http::Response resp;
+	if (!ring.has_context_routes()) {
+		resp = invoke_http1_handler(ring, req, req, method, path);
+	} else {
+		conflux::http::HttpFieldsView upload_form;
+		std::span<conflux::http::UploadedFile const> upload_files;
+		conflux::http::RequestView const upload_req{
+			method,
+			path,
+			target.query,
+			version,
+			conn.remote_addr,
+			conn.is_tls,
+			params,
+			headers,
+			query,
+			upload_form,
+			cookies,
+			upload_files,
+			{}};
+		auto upload_body = std::make_shared<conflux::http::detail::UploadBodyState>(
+			common_headers.has_content_length ? std::optional<std::uint64_t>{body.size()} : std::nullopt,
+			ring.upload_stream_queue_capacity);
+		if (!body.empty()) {
+			auto _ = upload_body->push(std::string{body});
+		}
+		upload_body->finish();
+		resp = invoke_http1_handler(ring, upload_req, req, method, path, std::move(upload_body));
 	}
-	upload_body->finish();
-	auto resp = invoke_http1_handler(ring, upload_req, req, method, path, std::move(upload_body));
 	install_response_state(conn, std::move(resp), ring, req, std::move(request_storage), std::move(request_files));
 }
 

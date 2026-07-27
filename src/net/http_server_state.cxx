@@ -29,6 +29,7 @@ import std;
 import conflux.types;
 import std.compat;
 import conflux.net.http.server_types;
+import conflux.net.http.send_zc_state;
 import conflux.net.http.parse_helpers;
 
 import conflux.net.http.types;

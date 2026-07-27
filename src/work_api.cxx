@@ -93,8 +93,11 @@ void set_async_enqueue_rejected(
 	}
 	auto _ = src->try_set_exception(std::make_exception_ptr(WorkError{"work enqueue rejected"}));
 }
-// Vyukov-style MPMC bounded ring buffer, lock-free. Capacity rounded up to
-// next power-of-2 at construction. try_push/try_pop are noexcept because item
+// Vyukov-style MPMC bounded ring buffer, lock-free. Physical capacity is
+// rounded up to a power of two and kept at two or greater because the
+// sequence-number protocol cannot distinguish full from empty with one slot.
+// WorkPool's aggregate admission counter independently preserves the exact
+// configured queue bound. try_push/try_pop are noexcept because item
 // move-assign is noexcept for all WorkPool queue payloads.
 template<typename T>
 class MpmcRing {
@@ -114,7 +117,7 @@ public:
 		if (capacity == 0) {
 			return;
 		}
-		std::size_t cap = 1;
+		std::size_t cap = 2;
 		while (cap < capacity) {
 			cap <<= 1;
 		}

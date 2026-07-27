@@ -2,7 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 import conflux.types;
-import conflux.net.http_server;
+import conflux.net.http.send_zc_state;
 
 using namespace conflux::http;
 

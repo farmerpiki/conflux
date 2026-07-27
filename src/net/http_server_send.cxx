@@ -28,6 +28,7 @@ import conflux.types;
 import std.compat;
 
 import conflux.net.http.types;
+import conflux.net.http.send_zc_state;
 import conflux.net.router;
 import conflux.file_map;
 import conflux.net.detail.direct_slot_pool;
