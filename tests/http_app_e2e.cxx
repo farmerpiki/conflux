@@ -939,6 +939,34 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"sync middleware enriched request survives async route suspension") {
+	auto app = chttp::App::default_server();
+	app.config().rings = 1;
+	app.config().ring_entries = 64;
+	app.config().startup_banner = false;
+	app.use([](chttp::RequestView const &req, auto const &next) {
+		auto enriched = req.to_owned();
+		enriched.headers.set("x-enriched", "alive");
+		return next(enriched);
+	});
+	app.get("/sync-enriched-async", [](chttp::RequestView const &req) -> conflux::work::Task<chttp::Response> {
+		co_await short_async_test_delay();
+		co_return chttp::text(std::string{req.header("x-enriched")});
+	});
+	auto server = std::move(app).try_server({.port = 0});
+	REQUIRE(server.has_value());
+	std::thread thread{[srv = server->get()] { auto _ = srv->run(); }};
+	conflux::tests::wait_for_server((*server)->port());
+	auto resp = conflux::tests::http_get_on((*server)->port(), "/sync-enriched-async");
+	auto _ = (*server)->drain();
+	if (thread.joinable()) {
+		thread.join();
+	}
+	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
+	REQUIRE(extract_body(resp) == "alive");
+}
+
+TEST_CASE(
 	"sync middleware protects ordinary routes when async middleware is installed") {
 	auto app = chttp::App::default_server();
 	app.config().rings = 1;
