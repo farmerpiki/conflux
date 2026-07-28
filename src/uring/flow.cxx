@@ -275,7 +275,7 @@ public:
 		free_[free_count_++] = slot.value;
 	}
 	void poison(
-		DirectSlot slot) noexcept {
+		[[maybe_unused]] DirectSlot slot) noexcept {
 		assert(contains(slot));
 		++poisoned_count_;
 	}

@@ -1,4 +1,5 @@
 module;
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -259,7 +260,19 @@ struct ClientNameAccessors {
 			return true;
 		}
 		std::string const s{host};
+#if OPENSSL_VERSION_MAJOR >= 4
+		in_addr ipv4{};
+		if (::inet_pton(AF_INET, s.c_str(), &ipv4) == 1) {
+			return SSL_set1_ipaddr(self.native_handle(), s.c_str()) == 1;
+		}
+		in6_addr ipv6{};
+		if (::inet_pton(AF_INET6, s.c_str(), &ipv6) == 1) {
+			return SSL_set1_ipaddr(self.native_handle(), s.c_str()) == 1;
+		}
+		return SSL_set1_dnsname(self.native_handle(), s.c_str()) == 1;
+#else
 		return SSL_set1_host(self.native_handle(), s.c_str()) == 1;
+#endif
 	}
 };
 
