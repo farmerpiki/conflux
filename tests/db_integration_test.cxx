@@ -359,6 +359,31 @@ TEST_CASE(
 	CHECK(r3[0].as<std::int64_t>(0) == 33);
 }
 TEST_CASE(
+	"db: completed query can enter pipeline from its awaiting coroutine",
+	"[db][integration]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+
+	auto conn = connect_or_skip(*fx, *ci);
+	auto sequence = [](std::shared_ptr<Connection> connection) -> Task<std::array<std::int64_t, 2>> {
+		auto first = co_await connection->query("SELECT 41::int8");
+		auto pipeline = co_await connection->pipeline();
+		auto pending = pipeline.query("SELECT 42::int8");
+		co_await pipeline.sync();
+		auto second = co_await std::move(pending);
+		co_return std::array{first[0].as<std::int64_t>(0), second[0].as<std::int64_t>(0)};
+	};
+
+	auto result =
+		conflux::file_io::block_on(fx->reader, sequence(conn), std::chrono::seconds{30});
+	auto const expected = std::array<std::int64_t, 2>{41, 42};
+	CHECK(result == expected);
+}
+TEST_CASE(
 	"db: pipeline exec_cached prepares and executes on the wire",
 	"[db][integration]") {
 	auto ci = conninfo();

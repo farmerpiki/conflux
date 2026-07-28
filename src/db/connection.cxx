@@ -324,10 +324,11 @@ private:
 		std::shared_ptr<Result> partial,
 		std::string const &label);
 	template<class T>
-	void reject_(
+	void reject_operation_(
 		std::shared_ptr<root::TaskSource<T>> const &dst,
 		std::string const &label) {
 		auto err = detail::from_conn(conn_.get(), label);
+		op_done_();
 		auto _ = dst->try_set_exception(std::make_exception_ptr(std::move(err)));
 	}
 	void op_done_();
@@ -700,8 +701,7 @@ void Connection::run_query_(
 		params.formats(),
 		params.result_format());
 	if (send == 0) {
-		reject_(dst, "conflux.pg: PQsendQueryParams");
-		op_done_();
+		reject_operation_(dst, "conflux.pg: PQsendQueryParams");
 		return;
 	}
 	after_send_drive_flush_(dst, std::make_shared<Result>(), "conflux.pg: query");
@@ -776,8 +776,7 @@ void Connection::run_prepare_(
 		static_cast<int>(oids.size()),
 		oids.empty() ? nullptr : oids.data());
 	if (send == 0) {
-		reject_(dst, "conflux.pg: PQsendPrepare");
-		op_done_();
+		reject_operation_(dst, "conflux.pg: PQsendPrepare");
 		return;
 	}
 	after_send_drive_flush_(dst, std::make_shared<Result>(), "conflux.pg: prepare");
@@ -820,8 +819,7 @@ void Connection::run_exec_prepared_(
 		params.formats(),
 		params.result_format());
 	if (send == 0) {
-		reject_(dst, "conflux.pg: PQsendQueryPrepared");
-		op_done_();
+		reject_operation_(dst, "conflux.pg: PQsendQueryPrepared");
 		return;
 	}
 	after_send_drive_flush_(dst, std::make_shared<Result>(), "conflux.pg: query");
@@ -898,8 +896,7 @@ void Connection::after_send_drive_flush_(
 	std::string const &label) {
 	int const f = ::PQflush(conn_.get());
 	if (f < 0) {
-		reject_(dst, "conflux.pg: PQflush");
-		op_done_();
+		reject_operation_(dst, "conflux.pg: PQflush");
 		return;
 	}
 	if (f == 0) {
@@ -911,21 +908,23 @@ void Connection::after_send_drive_flush_(
 	// NOLINTNEXTLINE(bugprone-exception-escape) — poll callback; any throw would terminate, treated as fatal.
 	bool const armed = reader_->poll_add_oneshot(fd, POLLOUT, [self, dst, partial, label](IoResult r) mutable {
 		if (self->closed_) {
-			auto _ = dst->try_set_cancelled(root::work_errc::cancelled_requested);
 			self->op_done_();
+			auto _ = dst->try_set_cancelled(root::work_errc::cancelled_requested);
 			return;
 		}
 		if (r.res < 0) {
-			auto _ = dst->try_set_exception(
-				std::make_exception_ptr(PgError{std::format("conflux.pg: poll write: {}", strerror(-r.res))}));
+			auto error =
+				std::make_exception_ptr(PgError{std::format("conflux.pg: poll write: {}", strerror(-r.res))});
 			self->op_done_();
+			auto _ = dst->try_set_exception(std::move(error));
 			return;
 		}
 		self->after_send_drive_flush_(std::move(dst), std::move(partial), label);
 	});
 	if (!armed) {
-		auto _ = dst->try_set_exception(std::make_exception_ptr(PgError{"conflux.pg: io_uring SQ full"}));
+		auto error = std::make_exception_ptr(PgError{"conflux.pg: io_uring SQ full"});
 		op_done_();
+		auto _ = dst->try_set_exception(std::move(error));
 	}
 }
 // Contract: callers issue a single-statement query via PQsendQueryParams/
@@ -938,29 +937,36 @@ void Connection::drive_consume_loop_(
 	std::shared_ptr<Result> partial,
 	std::string const &label) {
 	if (::PQconsumeInput(conn_.get()) == 0) {
-		reject_(dst, "conflux.pg: PQconsumeInput");
-		op_done_();
+		reject_operation_(dst, "conflux.pg: PQconsumeInput");
 		return;
 	}
 	while (::PQisBusy(conn_.get()) == 0) {
 		PGResultPtr next{::PQgetResult(conn_.get())};
 		if (!next) {
-			if (active_operation_generation_.load(std::memory_order_acquire) == kCancellingOperationGeneration) {
+			bool const cancel_claimed =
+				active_operation_generation_.load(std::memory_order_acquire) == kCancellingOperationGeneration;
+			if (cancel_claimed) {
 				// The deadline path has claimed this operation and owns the
 				// public terminal result after cancellation cleanup.
+				op_done_();
 			} else if (partial && *partial && partial->ok()) {
 				if constexpr (std::is_void_v<T>) {
+					op_done_();
 					auto _ = dst->try_set_value(root::Success<void>{});
 				} else {
-					auto _ = dst->try_set_value(root::Success<T>{std::move(*partial)});
+					auto result = std::move(*partial);
+					op_done_();
+					auto _ = dst->try_set_value(root::Success<T>{std::move(result)});
 				}
 			} else if (partial && *partial) {
 				auto err = detail::from_result(partial->raw(), label);
+				op_done_();
 				auto _ = dst->try_set_exception(std::make_exception_ptr(std::move(err)));
 			} else {
-				auto _ = dst->try_set_exception(std::make_exception_ptr(PgError{"conflux.pg: empty result"}));
+				auto error = std::make_exception_ptr(PgError{"conflux.pg: empty result"});
+				op_done_();
+				auto _ = dst->try_set_exception(std::move(error));
 			}
-			op_done_();
 			return;
 		}
 		auto status = ::PQresultStatus(next.get());
@@ -972,10 +978,12 @@ void Connection::drive_consume_loop_(
 					break;
 				}
 			}
-			if (active_operation_generation_.load(std::memory_order_acquire) != kCancellingOperationGeneration) {
+			bool const cancel_claimed =
+				active_operation_generation_.load(std::memory_order_acquire) == kCancellingOperationGeneration;
+			op_done_();
+			if (!cancel_claimed) {
 				auto _ = dst->try_set_exception(std::make_exception_ptr(std::move(err)));
 			}
-			op_done_();
 			return;
 		}
 		*partial = Result{std::move(next)};
@@ -985,21 +993,23 @@ void Connection::drive_consume_loop_(
 	// NOLINTNEXTLINE(bugprone-exception-escape) — poll callback; any throw would terminate, treated as fatal.
 	bool const armed = reader_->poll_add_oneshot(fd, POLLIN, [self, dst, partial, label](IoResult r) mutable {
 		if (self->closed_) {
-			auto _ = dst->try_set_cancelled(root::work_errc::cancelled_requested);
 			self->op_done_();
+			auto _ = dst->try_set_cancelled(root::work_errc::cancelled_requested);
 			return;
 		}
 		if (r.res < 0) {
-			auto _ = dst->try_set_exception(
-				std::make_exception_ptr(PgError{std::format("conflux.pg: poll read: {}", strerror(-r.res))}));
+			auto error =
+				std::make_exception_ptr(PgError{std::format("conflux.pg: poll read: {}", strerror(-r.res))});
 			self->op_done_();
+			auto _ = dst->try_set_exception(std::move(error));
 			return;
 		}
 		self->drive_consume_loop_(std::move(dst), std::move(partial), label);
 	});
 	if (!armed) {
-		auto _ = dst->try_set_exception(std::make_exception_ptr(PgError{"conflux.pg: io_uring SQ full"}));
+		auto error = std::make_exception_ptr(PgError{"conflux.pg: io_uring SQ full"});
 		op_done_();
+		auto _ = dst->try_set_exception(std::move(error));
 	}
 }
 root::Task<void> Connection::cancel_inflight(
