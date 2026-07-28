@@ -147,7 +147,11 @@ inline constexpr SetupFlags no_sqarray{IORING_SETUP_NO_SQARRAY};
 inline constexpr SetupFlags hybrid_iopoll{IORING_SETUP_HYBRID_IOPOLL};
 inline constexpr SetupFlags cqe_mixed{IORING_SETUP_CQE_MIXED};
 inline constexpr SetupFlags sqe_mixed{IORING_SETUP_SQE_MIXED};
+#ifdef IORING_SETUP_SQ_REWIND
 inline constexpr SetupFlags sq_rewind{IORING_SETUP_SQ_REWIND};
+#else
+inline constexpr SetupFlags sq_rewind{};
+#endif
 
 } // namespace setup_flags
 
