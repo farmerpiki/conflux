@@ -66,6 +66,19 @@ struct conflux::json::JsonMembers<NestedOptionalEnvelope> {
 	}
 };
 
+struct OptionalNestedEnvelope {
+	std::optional<NestedOptionalUser> user{};
+};
+
+template<>
+struct conflux::json::JsonMembers<OptionalNestedEnvelope> {
+	static constexpr auto members() {
+		return std::tuple{
+			conflux::json::json_member("user", &OptionalNestedEnvelope::user),
+		};
+	}
+};
+
 struct UnsafeRawKey {
 	std::int64_t literal_backslash_n{};
 };
@@ -128,6 +141,37 @@ TEST_CASE(
 	REQUIRE(decoded.has_value());
 	CHECK(decoded->user.id == 2LL);
 	CHECK_FALSE(decoded->user.role.has_value());
+}
+
+TEST_CASE(
+	"json: JsonMembers encode optional nested object",
+	"[json][codec][members]") {
+	OptionalNestedEnvelope envelope{
+		.user =
+			NestedOptionalUser{
+							   .id = 7,
+							   .role = "operator",
+							   },
+	};
+	auto builder = value_builder();
+	REQUIRE(builder.set(envelope).has_value());
+	auto document = std::move(builder).finish();
+	REQUIRE(document.has_value());
+	auto decoded = decode<OptionalNestedEnvelope>(document->root());
+	REQUIRE(decoded.has_value());
+	REQUIRE(decoded->user.has_value());
+	CHECK(decoded->user->id == 7);
+	REQUIRE(decoded->user->role.has_value());
+	CHECK(*decoded->user->role == "operator");
+
+	envelope.user = std::nullopt;
+	builder = value_builder();
+	REQUIRE(builder.set(envelope).has_value());
+	document = std::move(builder).finish();
+	REQUIRE(document.has_value());
+	decoded = decode<OptionalNestedEnvelope>(document->root());
+	REQUIRE(decoded.has_value());
+	CHECK_FALSE(decoded->user.has_value());
 }
 
 TEST_CASE(

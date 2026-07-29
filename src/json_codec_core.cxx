@@ -1240,7 +1240,7 @@ struct JsonCodec<std::optional<T>> {
 		if (!v) {
 			return b.set_null();
 		}
-		return JsonCodec<T>::encode(b, *v);
+		return b.set(*v);
 	}
 	static constexpr std::string_view type_name() { return "Opt"; }
 };
@@ -1263,7 +1263,7 @@ struct JsonCodec<Nullable<T>> {
 		if (v.is_null()) {
 			return b.set_null();
 		}
-		return JsonCodec<T>::encode(b, v.value());
+		return b.set(v.value());
 	}
 	static constexpr std::string_view type_name() { return "Nullable"; }
 };
