@@ -19,7 +19,7 @@ TEST_CASE(
 	std::string const payload = R"({"sub":"user1","iss":"test"})";
 	auto token = conflux::http::jwt_sign_unchecked(payload, secret);
 
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -40,7 +40,7 @@ TEST_CASE(
 	std::string const payload = R"({"sub":"admin","iss":"ghost"})";
 	auto token = conflux::http::jwt_sign_unchecked(header, payload, secret);
 
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -69,7 +69,7 @@ TEST_CASE(
 	std::string const payload = R"({"sub":"u"})";
 	auto token = conflux::http::jwt_sign_unchecked(payload, "correct-secret-32bytes");
 
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation("wrong-secret-32bytes");
 	opts.verify_exp = false;
 	auto result = conflux::http::jwt_decode(token, opts);
@@ -82,7 +82,7 @@ TEST_CASE(
 	std::string const active = "active-secret-32bytes";
 	auto forged_with_empty_previous = conflux::http::jwt_sign_unchecked(R"({"sub":"admin"})", "");
 
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets =
 		conflux::http::ResolvedSecretRotation{.active = active, .previous = {std::string{}}, .min_secret_bytes = 16};
 	opts.verify_exp = false;
@@ -113,8 +113,6 @@ TEST_CASE(
 
 	conflux::http::JwtOptions opts;
 	opts.secrets = single_secret_rotation(secret);
-	opts.require_exp = true;
-	opts.require_iat = true;
 	opts.require_jti = true;
 	opts.max_token_lifetime = std::chrono::minutes{5};
 
@@ -161,6 +159,7 @@ TEST_CASE(
 	strict.secrets = single_secret_rotation(secret);
 	strict.require_exp = true;
 	strict.require_iat = true;
+	strict.clock_skew = {};
 	auto rejected = conflux::http::jwt_decode(token, strict);
 	REQUIRE_FALSE(rejected.has_value());
 	CHECK(rejected.error() == "token expired");
@@ -176,7 +175,7 @@ TEST_CASE(
 	"jwt: negative registered time claims are rejected",
 	"[jwt][auth]") {
 	std::string const secret = "session-jwt-secret-32bytes";
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -198,7 +197,7 @@ TEST_CASE(
 	"jwt: adversarial malformed base64url segments are rejected",
 	"[jwt][auth][security]") {
 	std::string const secret = "adversarial-jwt-secret-32bytes";
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -224,7 +223,7 @@ TEST_CASE(
 	"jwt: adversarial algorithm confusion attempts are rejected",
 	"[jwt][auth][security]") {
 	std::string const secret = "adversarial-jwt-secret-32bytes";
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -254,7 +253,7 @@ TEST_CASE(
 	"jwt: adversarial duplicate registered claims are rejected",
 	"[jwt][auth][security]") {
 	std::string const secret = "adversarial-jwt-secret-32bytes";
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -285,7 +284,7 @@ TEST_CASE(
 	"jwt: registered claims use strict JSON decoding",
 	"[jwt][auth][security]") {
 	std::string const secret = "strict-json-jwt-secret-32bytes";
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -308,7 +307,7 @@ TEST_CASE(
 	"jwt: unicode-escaped duplicate registered claim is rejected",
 	"[jwt][auth][security]") {
 	std::string const secret = "strict-json-jwt-secret-32bytes";
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -324,7 +323,7 @@ TEST_CASE(
 	"jwt: adversarial missing and huge timestamp claims are rejected by strict policy",
 	"[jwt][auth][security]") {
 	std::string const secret = "adversarial-jwt-secret-32bytes";
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;
@@ -380,7 +379,7 @@ TEST_CASE(
 	std::string const payload = std::format(R"({{"sub":"u","blob":"{}"}})", std::string(2048, 'x'));
 	auto token = conflux::http::jwt_sign_unchecked(payload, secret);
 
-	conflux::http::JwtOptions opts;
+	auto opts = conflux::http::JwtOptions::compatibility();
 	opts.secrets = single_secret_rotation(secret);
 	opts.verify_exp = false;
 	opts.verify_nbf = false;

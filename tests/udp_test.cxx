@@ -240,8 +240,7 @@ TEST_CASE(
 	auto fx = require_ring_fixture();
 	int const probe = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
 	if (probe < 0) {
-		WARN("AF_INET6 not available — skipping");
-		return;
+		SKIP("AF_INET6 not available");
 	}
 	::close(probe);
 	auto recv_sock = UdpSocket::ephemeral(fx->task_ring, AF_INET6);

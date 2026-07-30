@@ -414,9 +414,7 @@ bool child_setup_fd(
 		return true;
 	}
 	if (src_fd == dst_fd) {
-		// Mirror dup3 flags for same-fd mappings.
-		::fcntl(dst_fd, F_SETFD, (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0);
-		return true;
+		return ::fcntl(dst_fd, F_SETFD, (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0) >= 0;
 	}
 	return ::dup3(src_fd, dst_fd, flags) >= 0;
 }
@@ -538,14 +536,35 @@ std::expected<Process, std::error_code> finish_parent_spawn(
 	exec_err_pipe[1].reset();
 
 	int child_errno = 0;
-	ssize_t n = 0;
-	do {
-		n = ::read(exec_err_pipe[0].get(), reinterpret_cast<char *>(&child_errno), sizeof(int));
-	} while (n < 0 && errno == EINTR);
+	std::size_t received = 0;
+	std::error_code handshake_error;
+	while (received < sizeof(child_errno)) {
+		auto const n = ::read(
+			exec_err_pipe[0].get(),
+			reinterpret_cast<char *>(&child_errno) + received,
+			sizeof(child_errno) - received);
+		if (n > 0) {
+			received += static_cast<std::size_t>(n);
+			continue;
+		}
+		if (n == 0) {
+			if (received != 0) {
+				handshake_error = std::make_error_code(std::errc::io_error);
+			}
+			break;
+		}
+		if (errno != EINTR) {
+			handshake_error = std::error_code{errno, std::system_category()};
+			break;
+		}
+	}
 	exec_err_pipe[0].reset();
 
-	if (n == static_cast<ssize_t>(sizeof(int))) {
-		::waitpid(pid, nullptr, 0);
+	if (received == sizeof(child_errno) || handshake_error) {
+		while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+		if (handshake_error) {
+			return std::unexpected{handshake_error};
+		}
 		return std::unexpected{
 			std::error_code{child_errno, std::system_category()}
         };

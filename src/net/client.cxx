@@ -66,6 +66,7 @@ struct HttpClientOptions {
 	std::size_t max_idle_connections{8};
 	std::chrono::milliseconds idle_connection_timeout{30000};
 	conflux::http::HttpFields default_headers = conflux::http::HttpFields(true);
+	std::vector<std::string> extra_redirect_sensitive_headers{};
 	void *resolver{nullptr}; // conflux::net::dns::Resolver*; void* avoids exporting dns types
 };
 
@@ -830,8 +831,9 @@ bool recv_chunked(
 }
 [[nodiscard]] std::expected<std::optional<ClientRequest>, HttpError> follow_redirect(
 	ClientRequest const &req,
-	ClientResponse const &resp) {
-	return client_wire::follow_redirect_request(req, resp.head.status, resp.head.headers);
+	ClientResponse const &resp,
+	std::span<std::string const> extra_sensitive_headers) {
+	return client_wire::follow_redirect_request(req, resp.head.status, resp.head.headers, extra_sensitive_headers);
 }
 
 [[nodiscard]] std::optional<HttpError> send_blocking_http1_request(
@@ -1471,7 +1473,8 @@ public:
 				return result;
 			}
 			client_wire::accumulate_telemetry(total_tel, result->telemetry);
-			auto next = client_detail::follow_redirect(current, *result);
+			auto next =
+				client_detail::follow_redirect(current, *result, effective_opts.extra_redirect_sensitive_headers);
 			if (!next) {
 				return std::unexpected(next.error());
 			}
@@ -1481,7 +1484,9 @@ public:
 			}
 			auto redirected = std::move(**next);
 			if (!client_wire::same_origin(current.url(), redirected.url())) {
-				client_wire::strip_redirect_sensitive_request_headers(effective_opts.default_headers);
+				client_wire::strip_redirect_sensitive_request_headers(
+					effective_opts.default_headers,
+					effective_opts.extra_redirect_sensitive_headers);
 			}
 			current = std::move(redirected);
 		}

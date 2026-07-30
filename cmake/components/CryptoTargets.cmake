@@ -6,6 +6,7 @@ conflux_add_module_library(conflux_crypto
 target_link_libraries(conflux_crypto
     PRIVATE conflux_options
     PRIVATE conflux_cpu_features
+    PRIVATE conflux_utils
     PUBLIC  conflux_types
 )
 if(CONFLUX_HAS_AESNI)

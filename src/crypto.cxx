@@ -26,6 +26,7 @@ int conflux_aes_gcm_decrypt_aesni(
 export module conflux.crypto;
 import std;
 import conflux.types;
+import conflux.utils;
 import std.compat;
 
 export namespace conflux::crypto {
@@ -569,6 +570,10 @@ std::expected<std::vector<unsigned char>, std::string> try_aesni_gcm_decrypt(
 
 export namespace conflux::crypto {
 
+struct AesGcmEnvelopeOptions {
+	std::size_t max_plaintext_bytes{16U * 1024U * 1024U};
+};
+
 std::expected<std::vector<unsigned char>, std::string> aes_gcm_encrypt(
 	std::span<unsigned char const> key,
 	std::span<unsigned char const> iv,
@@ -625,6 +630,59 @@ std::expected<std::vector<unsigned char>, std::string> aes_gcm_decrypt(
 #endif
 
 	return aes_gcm_accelerated_backend_required("aes_gcm_decrypt");
+}
+
+std::expected<std::vector<unsigned char>, std::string> aes_gcm_seal(
+	std::span<unsigned char const> key,
+	std::span<unsigned char const> plaintext,
+	std::span<unsigned char const> aad = {},
+	AesGcmEnvelopeOptions const &options = {}) {
+	constexpr unsigned char kVersion = 1;
+	constexpr std::size_t kNonceBytes = 12;
+	constexpr std::size_t kTagBytes = 16;
+	if (plaintext.size() > options.max_plaintext_bytes
+		|| plaintext.size() > std::numeric_limits<std::size_t>::max() - 1 - kNonceBytes - kTagBytes) {
+		return std::unexpected(std::string{"aes_gcm_seal: plaintext exceeds configured limit"});
+	}
+	std::array<unsigned char, kNonceBytes> nonce{};
+	try {
+		conflux::utils::crypto_random_bytes(nonce);
+	} catch (std::system_error const &error) {
+		return std::unexpected(std::format("aes_gcm_seal: nonce generation failed: {}", error.what()));
+	}
+	auto encrypted = aes_gcm_encrypt(key, nonce, plaintext, aad);
+	if (!encrypted) {
+		return std::unexpected{std::move(encrypted.error())};
+	}
+	std::vector<unsigned char> envelope;
+	envelope.reserve(1 + nonce.size() + encrypted->size());
+	envelope.push_back(kVersion);
+	envelope.insert(envelope.end(), nonce.begin(), nonce.end());
+	envelope.insert(envelope.end(), encrypted->begin(), encrypted->end());
+	return envelope;
+}
+
+std::expected<std::vector<unsigned char>, std::string> aes_gcm_open(
+	std::span<unsigned char const> key,
+	std::span<unsigned char const> envelope,
+	std::span<unsigned char const> aad = {},
+	AesGcmEnvelopeOptions const &options = {}) {
+	constexpr unsigned char kVersion = 1;
+	constexpr std::size_t kNonceBytes = 12;
+	constexpr std::size_t kTagBytes = 16;
+	constexpr std::size_t kOverhead = 1 + kNonceBytes + kTagBytes;
+	if (envelope.size() < kOverhead) {
+		return std::unexpected(std::string{"aes_gcm_open: truncated envelope"});
+	}
+	if (envelope.front() != kVersion) {
+		return std::unexpected(std::string{"aes_gcm_open: unsupported envelope version"});
+	}
+	if (envelope.size() - kOverhead > options.max_plaintext_bytes) {
+		return std::unexpected(std::string{"aes_gcm_open: envelope exceeds configured limit"});
+	}
+	auto const nonce = envelope.subspan(1, kNonceBytes);
+	auto const ciphertext_and_tag = envelope.subspan(1 + kNonceBytes);
+	return aes_gcm_decrypt(key, nonce, ciphertext_and_tag, aad);
 }
 
 } // namespace conflux::crypto

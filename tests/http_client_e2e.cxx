@@ -83,10 +83,14 @@ void ensure_redirect_servers() {
 		target.get("/echo-headers", [](conflux::http::OwnedRequest const &req) {
 			return conflux::http::Response::text(
 				std::format(
-					"auth={}\ncookie={}\nproxy-authorization={}\nhost={}",
+					"auth={}\ncookie={}\nproxy-authorization={}\nx-api-key={}\nx-api-token={}\n"
+					"x-tenant-token={}\nhost={}",
 					std::string{req.headers["authorization"]},
 					std::string{req.headers["cookie"]},
 					std::string{req.headers["proxy-authorization"]},
+					std::string{req.headers["x-api-key"]},
+					std::string{req.headers["x-api-token"]},
+					std::string{req.headers["x-tenant-token"]},
 					std::string{req.headers["host"]}));
 		});
 		target.post("/echo-redirect", echo_redirect);
@@ -96,10 +100,11 @@ void ensure_redirect_servers() {
 		source.get("/echo-headers", [](conflux::http::OwnedRequest const &req) {
 			return conflux::http::Response::text(
 				std::format(
-					"auth={}\ncookie={}\nproxy-authorization={}\nhost={}",
+					"auth={}\ncookie={}\nproxy-authorization={}\nx-api-token={}\nhost={}",
 					std::string{req.headers["authorization"]},
 					std::string{req.headers["cookie"]},
 					std::string{req.headers["proxy-authorization"]},
+					std::string{req.headers["x-api-token"]},
 					std::string{req.headers["host"]}));
 		});
 		source.get("/echo-redirect", echo_redirect);
@@ -538,12 +543,16 @@ TEST_CASE(
 TEST_CASE(
 	"http client: follow_redirects strips sensitive headers across host changes") {
 	ensure_redirect_servers();
-	HttpClient client{};
+	HttpClientOptions opts{};
+	opts.extra_redirect_sensitive_headers.emplace_back("X-Tenant-Token");
+	HttpClient client{opts};
 	auto response = client.blocking_send(
 		chttp::ClientRequest::get(std::format("http://127.0.0.1:{}/cross", g_redirect_source_port))
 			.header("Authorization", "Bearer secret")
 			.header("Cookie", "session=abc")
 			.header("Proxy-Authorization", "Basic proxy")
+			.header("X-Api-Key", "api-secret")
+			.header("X-Tenant-Token", "tenant-secret")
 			.follow_redirects(2));
 	REQUIRE(response);
 	CHECK(response->head.status == 200);
@@ -553,6 +562,8 @@ TEST_CASE(
 	CHECK(response->body.find("Bearer secret") == std::string::npos);
 	CHECK(response->body.find("session=abc") == std::string::npos);
 	CHECK(response->body.find("Basic proxy") == std::string::npos);
+	CHECK(response->body.find("api-secret") == std::string::npos);
+	CHECK(response->body.find("tenant-secret") == std::string::npos);
 	CHECK(response->body.find(std::format("host=127.0.0.1:{}", g_redirect_target_port)) != std::string::npos);
 }
 
@@ -563,6 +574,7 @@ TEST_CASE(
 	opts.default_headers["Authorization"] = "Bearer default-secret";
 	opts.default_headers["Cookie"] = "session=default-cookie";
 	opts.default_headers["Proxy-Authorization"] = "Basic default-proxy";
+	opts.default_headers["X-Api-Token"] = "default-api-secret";
 	HttpClient client{opts};
 	auto response = client.blocking_send(
 		chttp::ClientRequest::get(std::format("http://127.0.0.1:{}/same", g_redirect_source_port)).follow_redirects(2));
@@ -571,6 +583,7 @@ TEST_CASE(
 	CHECK(response->body.find("auth=Bearer default-secret") != std::string::npos);
 	CHECK(response->body.find("cookie=session=default-cookie") != std::string::npos);
 	CHECK(response->body.find("Basic default-proxy") == std::string::npos);
+	CHECK(response->body.find("x-api-token=default-api-secret") != std::string::npos);
 	CHECK(response->body.find(std::format("host=127.0.0.1:{}", g_redirect_source_port)) != std::string::npos);
 }
 
@@ -581,6 +594,7 @@ TEST_CASE(
 	opts.default_headers["Authorization"] = "Bearer default-secret";
 	opts.default_headers["Cookie"] = "session=default-cookie";
 	opts.default_headers["Proxy-Authorization"] = "Basic default-proxy";
+	opts.default_headers["X-Api-Token"] = "default-api-secret";
 	HttpClient client{opts};
 	auto response = client.blocking_send(
 		chttp::ClientRequest::get(std::format("http://127.0.0.1:{}/cross", g_redirect_source_port))
@@ -593,6 +607,7 @@ TEST_CASE(
 	CHECK(response->body.find("Bearer default-secret") == std::string::npos);
 	CHECK(response->body.find("session=default-cookie") == std::string::npos);
 	CHECK(response->body.find("Basic default-proxy") == std::string::npos);
+	CHECK(response->body.find("default-api-secret") == std::string::npos);
 	CHECK(response->body.find(std::format("host=127.0.0.1:{}", g_redirect_target_port)) != std::string::npos);
 }
 

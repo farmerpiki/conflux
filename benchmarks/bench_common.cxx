@@ -32,6 +32,11 @@ export [[nodiscard]] inline std::size_t bench_ceil_div(
 	return d == 0 ? n : (n + d - 1) / d;
 }
 
+export [[nodiscard]] inline std::size_t bench_warmup_iterations(
+	std::size_t iterations) noexcept {
+	return iterations / 5 + static_cast<std::size_t>(iterations % 5 != 0);
+}
+
 export struct BenchSamplePlan {
 	std::size_t samples = 1;
 	std::size_t batch = 1;
@@ -197,6 +202,7 @@ export struct BenchStats {
 	std::string_view config;
 	std::string_view variant;
 	std::size_t iterations{};
+	std::size_t warmup_iterations{};
 	std::uint64_t total_ns{};
 	double ns_per_iter{};
 	double best_ns_per_iter{};
@@ -215,46 +221,47 @@ export inline void bench_apply_sample_plan(
 	BenchSamplePlan const &plan) noexcept {
 	s.sample_count = plan.samples;
 	s.batch = plan.batch;
+	s.warmup_iterations = plan.warmup_iterations;
 	s.timer_sample_ns = plan.timer_sample_ns;
 	s.timer_overhead_pct = bench_timer_overhead_percent(plan, s.total_ns);
 }
 
 export template<typename F>
-	BenchStats bench_measure_batched(
-		F &&fn,
-		BenchSamplePlan const &plan,
-		std::size_t bytes = 0) {
-		if (plan.samples == 0 || plan.batch == 0) {
-			throw std::invalid_argument{"benchmark sample plan must have nonzero samples and batch"};
+BenchStats bench_measure_batched(
+	F &&fn,
+	BenchSamplePlan const &plan,
+	std::size_t bytes = 0) {
+	if (plan.samples == 0 || plan.batch == 0) {
+		throw std::invalid_argument{"benchmark sample plan must have nonzero samples and batch"};
+	}
+	for (std::size_t i = 0; i < plan.warmup_samples; ++i) {
+		for (std::size_t j = 0; j < plan.batch; ++j) {
+			fn();
 		}
-		for (std::size_t i = 0; i < plan.warmup_samples; ++i) {
-			for (std::size_t j = 0; j < plan.batch; ++j) {
-				fn();
-			}
+	}
+	std::vector<std::uint64_t> samples(plan.samples);
+	std::uint64_t total_ns = 0;
+	for (std::size_t i = 0; i < plan.samples; ++i) {
+		std::uint64_t const t0 = bench_now_ns();
+		for (std::size_t j = 0; j < plan.batch; ++j) {
+			fn();
 		}
-		std::vector<std::uint64_t> samples(plan.samples);
-		std::uint64_t total_ns = 0;
-		for (std::size_t i = 0; i < plan.samples; ++i) {
-			std::uint64_t const t0 = bench_now_ns();
-			for (std::size_t j = 0; j < plan.batch; ++j) {
-				fn();
-			}
-			std::uint64_t const elapsed = bench_now_ns() - t0;
-			total_ns += elapsed;
-			samples[i] = elapsed;
-		}
-		if (samples.empty()) {
-			throw std::logic_error{"benchmark sample collection produced no samples"};
-		}
-		std::ranges::sort(samples);
+		std::uint64_t const elapsed = bench_now_ns() - t0;
+		total_ns += elapsed;
+		samples[i] = elapsed;
+	}
+	if (samples.empty()) {
+		throw std::logic_error{"benchmark sample collection produced no samples"};
+	}
+	std::ranges::sort(samples);
 	auto percentile_ns = [&](std::size_t numerator, std::size_t denominator) {
 		std::size_t const last = samples.size() - 1;
 		std::size_t const index = (last * numerator + denominator - 1) / denominator;
 		return static_cast<double>(samples[index]) / static_cast<double>(plan.batch);
 	};
-		double const best_ns = static_cast<double>(samples[0]) / static_cast<double>(plan.batch);
-		double const p10_ns = percentile_ns(10, 100);
-		double const p50_ns = static_cast<double>(samples[samples.size() / 2]) / static_cast<double>(plan.batch);
+	double const best_ns = static_cast<double>(samples[0]) / static_cast<double>(plan.batch);
+	double const p10_ns = percentile_ns(10, 100);
+	double const p50_ns = static_cast<double>(samples[samples.size() / 2]) / static_cast<double>(plan.batch);
 	double const p99_ns = percentile_ns(99, 100);
 	double const mbs =
 		bytes > 0 && p50_ns > 0.0 ? static_cast<double>(bytes) / (p50_ns / 1e9) / (1024.0 * 1024.0) : 0.0;
@@ -279,13 +286,15 @@ export void bench_print(
 	std::size_t const batch = s.batch == 0 ? std::max<std::size_t>(s.iterations, 1) : s.batch;
 	if (json_out) {
 		std::println(
-			"{{\"config\":\"{}\",\"variant\":\"{}\",\"iterations\":{},\"total_ns\":{},\"ns_per_iter\":{:.2f},"
+			"{{\"config\":\"{}\",\"variant\":\"{}\",\"iterations\":{},\"warmup_iterations\":{},\"total_ns\":{},"
+			"\"ns_per_iter\":{:.2f},"
 			"\"best_ns_per_iter\":{:.2f},\"p10_ns_per_iter\":{:.2f},\"p50_ns_per_iter\":{:.2f},"
 			"\"p99_ns_per_iter\":{:.2f},"
 			"\"sample_count\":{},\"batch\":{},\"timer_sample_ns\":{},\"timer_overhead_pct\":{:.4f}}}",
 			s.config,
 			s.variant,
 			s.iterations,
+			s.warmup_iterations,
 			s.total_ns,
 			s.ns_per_iter,
 			s.best_ns_per_iter,

@@ -66,6 +66,20 @@ Additional authenticated data may be empty but must match for decryption. The
 current implementation requires its accelerated AES-GCM backend and reports an
 error when that backend is unavailable.
 
+Application sealing should use the nonce-owning envelope API:
+
+```cpp
+auto sealed = aes_gcm_seal(key, plaintext, aad);
+auto plaintext = aes_gcm_open(key, *sealed, aad);
+```
+
+The returned byte vector encodes `version || 12-byte nonce || ciphertext ||
+16-byte tag`. `aes_gcm_seal` generates a fresh nonce internally.
+`AesGcmEnvelopeOptions::max_plaintext_bytes` defaults to 16 MiB and bounds both
+sealing and envelope parsing. Unknown versions, truncated envelopes, incorrect
+AAD, and authentication failures are rejected. Use the nonce-managed primitive
+only for protocols that already define nonce generation and transport.
+
 ## OpenSSL ownership
 
 The `conflux.crypto` value API does not expose OpenSSL contexts or transfer

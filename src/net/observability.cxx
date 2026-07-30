@@ -246,68 +246,7 @@ void append_headers_json(
 void append_pressure_metrics(
 	std::string &out,
 	HttpPressureMetrics const &pressure) {
-	out += "# HELP http_pressure_connections_active Active HTTP connections under pressure accounting\n";
-	out += "# TYPE http_pressure_connections_active gauge\n";
-	append_prometheus_sample(out, "http_pressure_connections_active", {}, std::uint64_t{0});
-	out += "# HELP http_pressure_requests_inflight In-flight HTTP requests under pressure accounting\n";
-	out += "# TYPE http_pressure_requests_inflight gauge\n";
-	append_prometheus_sample(out, "http_pressure_requests_inflight", {}, std::uint64_t{0});
-	out += "# HELP http_pressure_response_backlog conflux::http::Response backlog under pressure accounting\n";
-	out += "# TYPE http_pressure_response_backlog gauge\n";
-	append_prometheus_sample(out, "http_pressure_response_backlog", {}, pressure.response_backpressure_events);
-	out += "# HELP http_pressure_slow_clients Slow clients under pressure accounting\n";
-	out += "# TYPE http_pressure_slow_clients gauge\n";
-	append_prometheus_sample(out, "http_pressure_slow_clients", {}, pressure.drain_forced_close);
-	out += "# HELP http_pressure_overflow_total HTTP pressure overflow events\n";
-	out += "# TYPE http_pressure_overflow_total counter\n";
-	append_prometheus_sample(
-		out,
-		"http_pressure_overflow_total",
-		{
-			{  "kind", "accept"},
-			{"policy", "reject"}
-    },
-		pressure.accept_rejected);
-	append_prometheus_sample(
-		out,
-		"http_pressure_overflow_total",
-		{
-			{  "kind", "connection"},
-			{"policy",      "close"}
-    },
-		pressure.connections_closed_for_pressure);
-	append_prometheus_sample(
-		out,
-		"http_pressure_overflow_total",
-		{
-			{  "kind",         "sse"},
-			{"policy", "drop_newest"}
-    },
-		pressure.sse_dropped_newest);
-	append_prometheus_sample(
-		out,
-		"http_pressure_overflow_total",
-		{
-			{  "kind",         "sse"},
-			{"policy", "drop_oldest"}
-    },
-		pressure.sse_dropped_oldest);
-	append_prometheus_sample(
-		out,
-		"http_pressure_overflow_total",
-		{
-			{  "kind",        "sse"},
-			{"policy", "disconnect"}
-    },
-		pressure.sse_disconnected_for_pressure);
-	append_prometheus_sample(
-		out,
-		"http_pressure_overflow_total",
-		{
-			{  "kind", "websocket"},
-			{"policy",     "close"}
-    },
-		pressure.websocket_closed_for_pressure);
+	out += format_pressure_metrics_prometheus(pressure);
 }
 
 [[nodiscard]] std::uint64_t saturating_sub(
@@ -326,8 +265,6 @@ void append_work_pool_metrics(
 	out += "# TYPE work_pool_queue_depth gauge\n";
 	out += "# HELP work_pool_queue_stats_enabled Whether WorkPool queue counters were compiled into this build\n";
 	out += "# TYPE work_pool_queue_stats_enabled gauge\n";
-	out += "# HELP work_pool_running Running workers, reported when available\n";
-	out += "# TYPE work_pool_running gauge\n";
 	out += "# HELP work_pool_rejected_total Work-pool enqueue rejections\n";
 	out += "# TYPE work_pool_rejected_total counter\n";
 	out += "# HELP work_pool_completed_total Work-pool completed jobs\n";
@@ -348,13 +285,6 @@ void append_work_pool_metrics(
 				{"pool", name}
         },
 			pending);
-		append_prometheus_sample(
-			out,
-			"work_pool_running",
-			{
-				{"pool", name}
-        },
-			std::uint64_t{0});
 		append_prometheus_sample(
 			out,
 			"work_pool_rejected_total",
@@ -387,12 +317,6 @@ void append_task_allocation_metrics(
 	out += "# HELP work_task_frame_allocations_total Task coroutine frame allocation calls\n";
 	out += "# TYPE work_task_frame_allocations_total counter\n";
 	append_prometheus_sample(out, "work_task_frame_allocations_total", {}, stats.coroutine_frame_allocations);
-	out += "# HELP work_task_frame_pool_hits_total Task frame pool hits\n";
-	out += "# TYPE work_task_frame_pool_hits_total counter\n";
-	append_prometheus_sample(out, "work_task_frame_pool_hits_total", {}, std::uint64_t{0});
-	out += "# HELP work_task_frame_pool_misses_total Task frame pool misses\n";
-	out += "# TYPE work_task_frame_pool_misses_total counter\n";
-	append_prometheus_sample(out, "work_task_frame_pool_misses_total", {}, stats.coroutine_frame_allocations);
 }
 
 void append_json_arena_metrics(
@@ -682,8 +606,8 @@ struct ObservabilityMiddleware {
 
 [[nodiscard]] ObservabilityMiddleware observability(
 	ObservabilityOptions options = {}) {
-	auto state = std::shared_ptr<observability_detail::ObservabilityState>{
-		new observability_detail::ObservabilityState()};
+	auto state =
+		std::shared_ptr<observability_detail::ObservabilityState>{new observability_detail::ObservabilityState()};
 	state->options = options;
 	state->sinks.access_logs = options.access_log_sink;
 	state->sinks.pressure_metrics = options.pressure_metrics_source;
@@ -698,8 +622,8 @@ struct ObservabilityMiddleware {
 [[nodiscard]] ObservabilityMiddleware observability(
 	ObservabilityOptions options,
 	ObservabilitySinks sinks) {
-	auto state = std::shared_ptr<observability_detail::ObservabilityState>{
-		new observability_detail::ObservabilityState()};
+	auto state =
+		std::shared_ptr<observability_detail::ObservabilityState>{new observability_detail::ObservabilityState()};
 	state->options = options;
 	state->sinks = std::move(sinks);
 	state->sensitive = observability_detail::sensitive_headers(options);

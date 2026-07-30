@@ -335,5 +335,8 @@ void Ring::handle_shutdown() {
 		}
 		drain->streams_closed.fetch_add(closed, std::memory_order_relaxed);
 	}
+	if (drain != nullptr && handle_drain_deadline(std::chrono::steady_clock::now())) {
+		return;
+	}
 	arm_timer();
 }

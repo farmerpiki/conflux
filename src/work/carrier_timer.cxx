@@ -46,13 +46,20 @@ public:
 			if (cqe->res == -ECANCELED) {
 				return;
 			}
+			if (!heap_.empty()) {
+				fail_all_("TimerService: timerfd read CQE error");
+				return;
+			}
 			root::emit_carrier_diagnostic("TimerService: timerfd read CQE error");
 			submit_read_();
 			return;
 		}
 		fire_expired_();
 		if (!heap_.empty()) {
-			rearm_();
+			if (!rearm_()) {
+				fail_all_("TimerService: timerfd_settime failed");
+				return;
+			}
 		}
 		submit_read_();
 	}
@@ -79,6 +86,7 @@ private:
 	std::uint64_t read_buf_{};
 	bool read_submitted_ = false;
 	bool read_prepared_ = false;
+	bool terminal_ = false;
 	std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap_;
 	std::uint64_t tombstone_count_ = 0;
 	std::uint64_t cancel_count_ = 0;
@@ -87,11 +95,18 @@ private:
 		std::function<void()> fn) {
 		check_thread_();
 		auto gen = std::make_shared<std::uint64_t>(0);
+		if (terminal_) {
+			invoke_(fn);
+			return gen;
+		}
 		bool const was_empty = heap_.empty();
 		bool const is_new_min = !was_empty && deadline < heap_.top().deadline;
 		heap_.push(Entry{deadline, 0, gen, std::move(fn)});
 		if (was_empty || is_new_min) {
-			rearm_();
+			if (!rearm_()) {
+				fail_all_("TimerService: timerfd_settime failed");
+				return gen;
+			}
 		}
 		submit_read_();
 		maybe_compact_();
@@ -108,9 +123,9 @@ private:
 		++cancel_count_;
 		maybe_compact_();
 	}
-	void rearm_() noexcept {
+	[[nodiscard]] bool rearm_() noexcept {
 		if (heap_.empty()) {
-			return;
+			return true;
 		}
 		auto const &top = heap_.top();
 		auto const now = std::chrono::steady_clock::now();
@@ -126,7 +141,32 @@ private:
 		if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
 			its.it_value.tv_nsec = 1;
 		}
-		::timerfd_settime(tfd_, 0, &its, nullptr);
+		return ::timerfd_settime(tfd_, 0, &its, nullptr) == 0;
+	}
+	static void invoke_(
+		std::function<void()> &fn) noexcept {
+		if (!fn) {
+			return;
+		}
+		try {
+			fn();
+		} catch (...) {
+			root::emit_carrier_diagnostic("TimerService: timer callback threw — std::exception swallowed");
+		}
+	}
+	void fail_all_(
+		char const *diagnostic) noexcept {
+		terminal_ = true;
+		root::emit_carrier_diagnostic(diagnostic);
+		while (!heap_.empty()) {
+			auto entry = std::move(const_cast<Entry &>(heap_.top()));
+			heap_.pop();
+			if (*entry.gen == entry.expected_gen) {
+				invoke_(entry.fn);
+			}
+		}
+		tombstone_count_ = 0;
+		cancel_count_ = 0;
 	}
 	void fire_expired_() noexcept {
 		auto const now = std::chrono::steady_clock::now();
@@ -138,13 +178,7 @@ private:
 			if (*top.gen == top.expected_gen) {
 				auto fn = std::move(top.fn);
 				heap_.pop();
-				if (fn) {
-					try {
-						fn();
-					} catch (...) {
-						root::emit_carrier_diagnostic("TimerService: timer callback threw — std::exception swallowed");
-					}
-				}
+				invoke_(fn);
 			} else {
 				heap_.pop();
 			}
@@ -176,16 +210,28 @@ private:
 		cancel_count_ = 0;
 	}
 	void submit_read_() noexcept {
-		if (read_submitted_) {
+		if (read_submitted_ || terminal_) {
 			return;
 		}
 		if (!read_prepared_) {
 			io_uring_sqe *sqe = io_uring_get_sqe(ring_);
 			if (sqe == nullptr) {
-				io_uring_submit(ring_);
+				int submit_result = 0;
+				do {
+					submit_result = io_uring_submit(ring_);
+				} while (submit_result == -EINTR);
+				if (submit_result < 0 && !heap_.empty()) {
+					fail_all_("TimerService: io_uring_submit failed");
+					return;
+				}
 				sqe = io_uring_get_sqe(ring_);
 				if (sqe == nullptr) {
-					root::emit_carrier_diagnostic("TimerService: io_uring_get_sqe failed — timerfd read pending retry");
+					if (!heap_.empty()) {
+						fail_all_("TimerService: io_uring_get_sqe failed");
+					} else {
+						root::emit_carrier_diagnostic(
+							"TimerService: io_uring_get_sqe failed — timerfd read pending retry");
+					}
 					return;
 				}
 			}
@@ -194,9 +240,15 @@ private:
 				.user_data(conflux::uring::UserData{cqe_tag_});
 			read_prepared_ = true;
 		}
-		if (io_uring_submit(ring_) >= 0) {
+		int submit_result = 0;
+		do {
+			submit_result = io_uring_submit(ring_);
+		} while (submit_result == -EINTR);
+		if (submit_result >= 0) {
 			read_submitted_ = true;
 			read_prepared_ = false;
+		} else if (!heap_.empty()) {
+			fail_all_("TimerService: io_uring_submit failed");
 		}
 	}
 	void check_thread_() noexcept {

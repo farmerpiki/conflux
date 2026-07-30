@@ -102,8 +102,7 @@ namespace conflux::http::proxy_detail {
 	builder.timeouts(client.options().default_timeouts);
 	auto result = client.blocking_send(std::move(builder).build());
 	if (!result) {
-		return conflux::http::Response::bad_gateway(
-			format("proxy: {} ({})", result.error().message, static_cast<int>(result.error().kind)));
+		return conflux::http::Response::bad_gateway();
 	}
 	return build_response(std::move(*result));
 }
@@ -122,8 +121,7 @@ namespace conflux::http::proxy_detail {
 	builder.timeouts(client.options().default_timeouts);
 	auto result = co_await http::async_send(client, ring, std::move(builder).build());
 	if (!result) {
-		co_return conflux::http::Response::bad_gateway(
-			format("proxy: {} ({})", result.error().message, static_cast<int>(result.error().kind)));
+		co_return conflux::http::Response::bad_gateway();
 	}
 	co_return build_response(std::move(*result));
 }

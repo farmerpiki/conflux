@@ -9,6 +9,18 @@ import conflux.types;
 
 namespace conflux::json {
 
+namespace {
+
+struct ObjHashTableDeleter {
+	void operator ()(
+		ObjHashTable *value) const noexcept {
+		ObjHashTable::destroy(value);
+	}
+};
+using UniqueObjHashTable = std::unique_ptr<ObjHashTable, ObjHashTableDeleter>;
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // JsonPath::from_pointer (after JsonError definition)
 // ---------------------------------------------------------------------------
@@ -300,22 +312,22 @@ std::optional<NodeRef> ObjectView::find_member(
 	if (ht == nullptr) {
 		std::uint32_t const cap = detail::clamped_capacity(static_cast<std::uint32_t>(mem_count_));
 		bool build_ok = false;
-		ObjHashTable *owned = nullptr;
+		UniqueObjHashTable owned;
 		if (cap > 0) {
-			owned = ObjHashTable::create(
-				cap,
-				static_cast<std::uint32_t>(mem_count_),
-				detail::make_hash_seed(),
-				storage_->hash_mr_);
+			owned.reset(
+				ObjHashTable::create(
+					cap,
+					static_cast<std::uint32_t>(mem_count_),
+					detail::make_hash_seed(),
+					storage_->hash_mr_));
 			if (owned != nullptr && detail::build_table(*owned, storage_, mem_start_, mem_count_)) {
 				ObjHashTable *expected_null = nullptr; // NOLINT(misc-const-correctness)
 				if (ref.compare_exchange_strong(
 						expected_null,
-						owned,
+						owned.get(),
 						std::memory_order_release,
 						std::memory_order_acquire)) {
-					ht = owned;
-					owned = nullptr;
+					ht = owned.release();
 					build_ok = true;
 				} else {
 					ht = (expected_null == kHashBuildFailedSentinel) ? nullptr : expected_null;
@@ -331,7 +343,6 @@ std::optional<NodeRef> ObjectView::find_member(
 				std::memory_order_release,
 				std::memory_order_acquire);
 		}
-		ObjHashTable::destroy(owned);
 	}
 	if (ht != nullptr) {
 		return to_ref(detail::lookup_in(*ht, storage_, mem_start_, mem_count_, name));
@@ -591,7 +602,7 @@ bool NodeIdentityEqual::operator ()(
 				.code = JsonIssueCode::resource_exhausted,
 				.message = "object std::hash index unavailable (cached failure)"});
 	}
-	ObjHashTable *owned = nullptr;
+	UniqueObjHashTable owned;
 	auto stash_failure_sentinel = [&] {
 		ObjHashTable *expected_null = nullptr; // NOLINT(misc-const-correctness)
 		auto _ = ref.compare_exchange_strong(
@@ -610,11 +621,12 @@ bool NodeIdentityEqual::operator ()(
 					.code = JsonIssueCode::resource_exhausted,
 					.message = "object exceeds std::hash-index std::byte budget"});
 		}
-		owned = ObjHashTable::create(
-			cap,
-			static_cast<std::uint32_t>(ov.mem_count_),
-			detail::make_hash_seed(),
-			storage->hash_mr_);
+		owned.reset(
+			ObjHashTable::create(
+				cap,
+				static_cast<std::uint32_t>(ov.mem_count_),
+				detail::make_hash_seed(),
+				storage->hash_mr_));
 		if (owned == nullptr) {
 			stash_failure_sentinel();
 			return std::unexpected(
@@ -624,7 +636,6 @@ bool NodeIdentityEqual::operator ()(
 					.message = "OOM building object std::hash index"});
 		}
 		if (!detail::build_table(*owned, storage, ov.mem_start_, ov.mem_count_)) {
-			ObjHashTable::destroy(owned);
 			stash_failure_sentinel();
 			return std::unexpected(
 				JsonError{
@@ -633,19 +644,21 @@ bool NodeIdentityEqual::operator ()(
 					.message = "object std::hash build exceeded probe-chain cap"});
 		}
 		ObjHashTable *expected_null = nullptr; // NOLINT(misc-const-correctness)
-		if (!ref.compare_exchange_strong(expected_null, owned, std::memory_order_release, std::memory_order_acquire)) {
-			ObjHashTable::destroy(owned); // lost race — other std::thread published first
+		if (ref.compare_exchange_strong(
+				expected_null,
+				owned.get(),
+				std::memory_order_release,
+				std::memory_order_acquire)) {
+			owned.release();
 		}
 		return {};
 	} catch (std::bad_alloc const &) {
-		ObjHashTable::destroy(owned);
 		return std::unexpected(
 			JsonError{
 				.stage = JsonStage::lookup,
 				.code = JsonIssueCode::resource_exhausted,
 				.message = "OOM building object std::hash index"});
 	} catch (...) {
-		ObjHashTable::destroy(owned);
 		assert(false && "warm_member_index: std::unexpected std::exception from no-user-code build path");
 		return std::unexpected(
 			JsonError{

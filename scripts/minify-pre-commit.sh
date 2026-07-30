@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-minifier=/home/claudiu/minify/minify.py
+minifier=${CONFLUX_MINIFIER:-}
 anchor=src/types_api.cxx
 
-if [[ ! -f "$minifier" ]]; then
-	printf 'minifier not found: %s\n' "$minifier" >&2
+if [[ -z "$minifier" || ! -f "$minifier" ]]; then
+	printf 'set CONFLUX_MINIFIER to the minify.py path\n' >&2
 	exit 1
 fi
 
@@ -19,9 +19,10 @@ for file in "${files[@]}"; do
 		continue
 	fi
 	if [[ "$file" == "$anchor" ]]; then
-		python "$minifier" -i "$file"
+		python3 "$minifier" -i "$file"
 	else
-		python "$minifier" -i "$file" -t "$anchor"
+		python3 "$minifier" -i "$file" -t "$anchor"
 	fi
-	git add -- "$file"
 done
+
+printf 'minified working-tree files; review and stage them explicitly\n'

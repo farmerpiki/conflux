@@ -16,6 +16,7 @@ void require_aes_gcm_available(
 	std::expected<std::vector<unsigned char>, std::string> const &result) {
 	if (!result.has_value()) {
 		REQUIRE(aes_gcm_backend_unavailable(result.error()));
+		SKIP(result.error());
 	}
 }
 
@@ -482,4 +483,47 @@ TEST_CASE(
 	std::array<unsigned char, 8> short_iv{};
 	auto r = conflux::crypto::aes_gcm_encrypt(key, short_iv, {}, {});
 	CHECK(!r.has_value());
+}
+TEST_CASE(
+	"crypto: aes_gcm envelope owns nonce and validates its framing",
+	"[crypto]") {
+	std::array<unsigned char, 32> key{};
+	key.fill(0x42);
+	std::string_view const message = "sealed payload";
+	std::string_view const aad = "context";
+	auto const message_bytes = std::span{reinterpret_cast<unsigned char const *>(message.data()), message.size()};
+	auto const aad_bytes = std::span{reinterpret_cast<unsigned char const *>(aad.data()), aad.size()};
+
+	auto first = conflux::crypto::aes_gcm_seal(key, message_bytes, aad_bytes);
+	require_aes_gcm_available(first);
+	REQUIRE(first);
+	auto second = conflux::crypto::aes_gcm_seal(key, message_bytes, aad_bytes);
+	REQUIRE(second);
+	REQUIRE(*first != *second);
+
+	auto opened = conflux::crypto::aes_gcm_open(key, *first, aad_bytes);
+	REQUIRE(opened);
+	CHECK(std::string{opened->begin(), opened->end()} == message);
+
+	auto truncated = std::span<unsigned char const>{*first}.first(28);
+	CHECK_FALSE(conflux::crypto::aes_gcm_open(key, truncated, aad_bytes));
+
+	auto unknown_version = *first;
+	unknown_version.front() = 2;
+	CHECK_FALSE(conflux::crypto::aes_gcm_open(key, unknown_version, aad_bytes));
+
+	auto tampered = *first;
+	tampered.back() ^= 1;
+	CHECK_FALSE(conflux::crypto::aes_gcm_open(key, tampered, aad_bytes));
+
+	std::string_view const wrong_aad = "wrong";
+	CHECK_FALSE(
+		conflux::crypto::aes_gcm_open(
+			key,
+			*first,
+			std::span{reinterpret_cast<unsigned char const *>(wrong_aad.data()), wrong_aad.size()}));
+
+	auto const bounded = conflux::crypto::AesGcmEnvelopeOptions{.max_plaintext_bytes = message.size() - 1};
+	CHECK_FALSE(conflux::crypto::aes_gcm_seal(key, message_bytes, aad_bytes, bounded));
+	CHECK_FALSE(conflux::crypto::aes_gcm_open(key, *first, aad_bytes, bounded));
 }

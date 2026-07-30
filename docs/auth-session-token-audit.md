@@ -20,9 +20,10 @@ from substituting an unsigned value.
 
 ## JWT policy
 
-`conflux::http::JwtOptions` now separates compatibility defaults from stricter session-token policy knobs.
-Use `JwtOptions::public_server()` or the config-derived `jwt_options_from_config(...)`
-default when a token is accepted by HTTP middleware or other public-server entrypoints.
+`conflux::http::JwtOptions` defaults to the bounded public-server policy.
+`JwtOptions::public_server()` names the same policy explicitly, while
+`JwtOptions::compatibility()` opts into tokens without required lifetime claims.
+The config-derived `jwt_options_from_config(...)` default is also bounded.
 
 - `verify_exp`: reject expired tokens when `exp` exists.
 - `verify_nbf`: reject not-yet-valid tokens when `nbf` exists.
@@ -48,7 +49,12 @@ Long-lived refresh tokens should use a different secret/config slot from short-l
 
 ## Expiry
 
-Raw default-constructed `JwtOptions` still accept tokens without `exp` for compatibility tests and non-session uses. `jwt_options_from_config(...)` defaults to `JwtOptions::public_server()`, which requires `exp` and `iat` and caps token lifetime at 15 minutes unless the caller explicitly supplies a different policy. `max_token_lifetime` rejects missing `exp`/`iat`, rejects negative registered timestamps, rejects `exp < iat`, and caps the token lifetime even when `exp` is far in the future.
+Default-constructed `JwtOptions` and `JwtOptions::public_server()` require
+`exp` and `iat` and cap token lifetime at 15 minutes. Protocols that
+intentionally accept tokens without those claims must start from
+`JwtOptions::compatibility()`. `max_token_lifetime` rejects missing `exp`/`iat`,
+rejects negative registered timestamps, rejects `exp < iat`, and caps the token
+lifetime even when `exp` is far in the future.
 
 ## Revocation
 

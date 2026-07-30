@@ -34,6 +34,12 @@ std::string make_jwt(
 	std::string_view payload_json) {
 	return conflux::http::jwt_sign_unchecked(payload_json, g_jwt_secret);
 }
+conflux::http::JwtOptions compatibility_jwt_options(
+	std::string_view secret) {
+	auto opts = conflux::http::JwtOptions::compatibility();
+	opts.secrets = single_secret_rotation(secret, 3);
+	return opts;
+}
 std::string make_jwt_with_header(
 	std::string_view header_json,
 	std::string_view payload_json,
@@ -56,7 +62,7 @@ TEST_CASE(
 	ensure_jwt_server();
 	auto now =
 		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	auto token = make_jwt(std::format(R"({{"sub":"user42","exp":{}}})", now + 3600));
+	auto token = make_jwt(std::format(R"({{"sub":"user42","iat":{},"exp":{}}})", now, now + 600));
 	auto resp = http_get_on(g_jwt_port, "/api/protected", std::format("Authorization: Bearer {}\r\n", token));
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	auto hdr_end = resp.find("\r\n\r\n");
@@ -94,7 +100,9 @@ TEST_CASE(
 TEST_CASE(
 	"jwt: lowercase bearer scheme returns 200") {
 	ensure_jwt_server();
-	auto token = make_jwt(R"({"sub":"user42","exp":9999999999})");
+	auto const now =
+		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	auto token = make_jwt(std::format(R"({{"sub":"user42","iat":{},"exp":{}}})", now, now + 600));
 	auto resp = http_get_on(g_jwt_port, "/api/protected", std::format("Authorization: bearer {}\r\n", token));
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 }
@@ -102,9 +110,7 @@ TEST_CASE(
 	"jwt_middleware: injected claim params override route params") {
 	Config const cfg{.port = 0, .rings = 1};
 	conflux::http::Router router;
-	router.use(
-		conflux::http::jwt_middleware(
-			conflux::http::JwtOptions{.secrets = single_secret_rotation("sec", 3), .verify_exp = false}));
+	router.use(conflux::http::jwt_middleware(compatibility_jwt_options("sec")));
 	router.get("/api/protected/{jwt_sub}", [](conflux::http::OwnedRequest const &req) {
 		return conflux::http::Response::json(std::format(R"({{"sub":"{}"}})", req.params["jwt_sub"]));
 	});
@@ -118,7 +124,7 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: valid token with no exp returns claims") {
-	conflux::http::JwtOptions const opts{.secrets = single_secret_rotation("sec", 3), .verify_exp = false};
+	auto const opts = compatibility_jwt_options("sec");
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"alice","iss":"test"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(result.has_value());
@@ -127,10 +133,8 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: issuer mismatch returns error") {
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.issuer = "expected",
-		.verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.issuer = "expected";
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"x","iss":"other"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -138,20 +142,16 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: audience std::string match") {
-	conflux::http::JwtOptions opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.audience = "myapp",
-		.verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.audience = "myapp";
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"u","aud":"myapp"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(result.has_value());
 }
 TEST_CASE(
 	"jwt_decode: audience mismatch returns error") {
-	conflux::http::JwtOptions opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.audience = "myapp",
-		.verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.audience = "myapp";
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"u","aud":"other"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -159,20 +159,16 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: audience A match") {
-	conflux::http::JwtOptions opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.audience = "myapp",
-		.verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.audience = "myapp";
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"u","aud":["svc","myapp"]})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(result.has_value());
 }
 TEST_CASE(
 	"jwt_decode: accepts JSON whitespace around claim separators") {
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.audience = "myapp",
-		.verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.audience = "myapp";
 	auto token = conflux::http::jwt_sign_unchecked(
 		"{\n\t\"sub\"\t:\t\"u\",\r\n\t\"aud\"\n:\n[\n\t\"svc\",\r\n\t\"myapp\"\n]\n}",
 		"sec");
@@ -182,10 +178,8 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: audience A matches only aud claim") {
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.audience = "expected",
-		.verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.audience = "expected";
 	auto good = conflux::http::jwt_sign_unchecked(R"({"sub":"x","aud":["other","expected"]})", "sec");
 	auto bad = conflux::http::jwt_sign_unchecked(R"({"sub":"expected","aud":["other"]})", "sec");
 	REQUIRE(conflux::http::jwt_decode(good, opts).has_value());
@@ -195,10 +189,8 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: malformed audience array is rejected as invalid JSON") {
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.audience = "expected",
-		.verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.audience = "expected";
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"x","aud":[,"expected"]})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -206,7 +198,7 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: malformed header JSON is rejected") {
-	conflux::http::JwtOptions const opts{.secrets = single_secret_rotation("sec", 3), .verify_exp = false};
+	auto const opts = compatibility_jwt_options("sec");
 	auto token = make_jwt_with_header(R"({"alg":"HS256)", R"({"sub":"x"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -214,7 +206,7 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: malformed numeric claims are rejected") {
-	conflux::http::JwtOptions const opts{.secrets = single_secret_rotation("sec", 3)};
+	auto const opts = compatibility_jwt_options("sec");
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"x","exp":"soon"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -222,10 +214,7 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: malformed nbf claim is rejected") {
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.verify_exp = false,
-		.verify_nbf = false};
+	auto const opts = compatibility_jwt_options("sec");
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"x","nbf":"later"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -233,10 +222,7 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: malformed iat claim is rejected") {
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.verify_exp = false,
-		.verify_nbf = false};
+	auto const opts = compatibility_jwt_options("sec");
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"x","iat":"earlier"})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -246,7 +232,7 @@ TEST_CASE(
 	"jwt_decode: exp equal to now is expired") {
 	auto now =
 		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	conflux::http::JwtOptions const opts{.secrets = single_secret_rotation("sec", 3)};
+	auto const opts = compatibility_jwt_options("sec");
 	auto token = conflux::http::jwt_sign_unchecked(std::format(R"({{"sub":"x","exp":{}}})", now), "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -257,10 +243,8 @@ TEST_CASE(
 	auto far_future =
 		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()
 		+ 9999;
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.verify_exp = false,
-		.verify_nbf = true};
+	auto opts = compatibility_jwt_options("sec");
+	opts.verify_nbf = true;
 	auto token = conflux::http::jwt_sign_unchecked(std::format(R"({{"sub":"x","nbf":{}}})", far_future), "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
@@ -268,17 +252,16 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: nbf in past is accepted") {
-	conflux::http::JwtOptions const opts{
-		.secrets = single_secret_rotation("sec", 3),
-		.verify_exp = false,
-		.verify_nbf = true};
+	auto opts = compatibility_jwt_options("sec");
+	opts.verify_nbf = true;
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"x","nbf":1})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(result.has_value());
 }
 TEST_CASE(
 	"jwt_decode: verify_exp=false allows expired token") {
-	conflux::http::JwtOptions const opts{.secrets = single_secret_rotation("sec", 3), .verify_exp = false};
+	auto opts = compatibility_jwt_options("sec");
+	opts.verify_exp = false;
 	auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"x","exp":1})", "sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(result.has_value());
@@ -290,7 +273,7 @@ TEST_CASE(
 	// {"alg":"RS256","typ":"JWT"} → eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9
 	// {"sub":"x"}                 → eyJzdWIiOiJ4In0
 	std::string_view token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4In0.ZmFrZXNpZw";
-	conflux::http::JwtOptions opts{.secrets = single_secret_rotation("sec", 3)};
+	auto opts = compatibility_jwt_options("sec");
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
 	REQUIRE(result.error().find("HS256") != std::string::npos);

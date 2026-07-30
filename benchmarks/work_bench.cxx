@@ -39,6 +39,7 @@ struct Config {
 struct Stats {
 	std::string_view name;
 	std::size_t iterations{};
+	std::size_t warmup_iterations{};
 	std::uint64_t total_ns{};
 	double ns_per_iter{};
 	double min_ns{};
@@ -125,16 +126,12 @@ bool matches_filter(
 	std::string_view filter) {
 	return filter.empty() || bench.name.contains(filter) || bench.description.contains(filter);
 }
-std::size_t warmup_iterations(
-	std::size_t iterations) {
-	return std::clamp(iterations / 10, std::size_t{1}, std::size_t{1000});
-}
 Stats measure_case(
 	Case const &bench,
 	BenchArgs const &args,
 	std::size_t iterations) {
-	BenchSamplePlan const plan =
-		bench_sample_plan(iterations, warmup_iterations(iterations), args.samples, args.batch, bench.reps);
+	auto const warmup = args.warmup_explicit ? args.warmup : bench_warmup_iterations(iterations);
+	BenchSamplePlan const plan = bench_sample_plan(iterations, warmup, args.samples, args.batch, bench.reps);
 	std::vector<double> times;
 	times.reserve(plan.samples);
 	for (std::size_t i = 0; i < plan.warmup_iterations; ++i) {
@@ -170,6 +167,7 @@ Stats measure_case(
 	return Stats{
 		.name = bench.name,
 		.iterations = plan.iterations,
+		.warmup_iterations = plan.warmup_iterations,
 		.total_ns = total_ns,
 		.ns_per_iter = med_ns,
 		.min_ns = min_ns,
@@ -185,9 +183,10 @@ void print_header(
 	Config::Format format) {
 	if (format == Config::Format::table) {
 		std::println(
-			"{:48} {:>12} {:>10} {:>10} {:>10} {:>10}",
+			"{:48} {:>12} {:>10} {:>10} {:>10} {:>10} {:>10}",
 			"Benchmark",
 			"Iterations",
+			"Warmup",
 			"med ns",
 			"min ns",
 			"p10 ns",
@@ -199,20 +198,23 @@ void print_stats(
 	Config::Format format) {
 	if (format == Config::Format::table) {
 		std::println(
-			"{:48} {:>12} {:>10.1f} {:>10.1f} {:>10.1f} {:>10.1f}",
+			"{:48} {:>12} {:>10} {:>10.1f} {:>10.1f} {:>10.1f} {:>10.1f}",
 			stats.name,
 			stats.iterations,
+			stats.warmup_iterations,
 			stats.ns_per_iter,
 			stats.min_ns,
 			stats.p10_ns,
 			stats.mad_ns);
 	} else {
 		std::println(
-			"{{\"config\":\"\",\"variant\":\"{}\",\"iterations\":{},\"total_ns\":{},\"ns_per_iter\":{:.2f},\"min\":{:."
+			"{{\"config\":\"\",\"variant\":\"{}\",\"iterations\":{},\"warmup_iterations\":{},\"total_ns\":{},"
+			"\"ns_per_iter\":{:.2f},\"min\":{:."
 			"2f},\"p10\":{:.2f},\"mad\":{:.2f},\"sample_count\":{},\"batch\":{},\"timer_sample_ns\":{},"
 			"\"timer_overhead_pct\":{:.4f}}}",
 			stats.name,
 			stats.iterations,
+			stats.warmup_iterations,
 			stats.total_ns,
 			stats.ns_per_iter,
 			stats.min_ns,

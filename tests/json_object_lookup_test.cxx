@@ -96,10 +96,7 @@ TEST_CASE(
 			formerly_colliding_keys.push_back(std::move(s));
 		}
 	}
-	if (formerly_colliding_keys.size() < kTargetCount) {
-		WARN("could not synthesize enough formerly-colliding keys; skipping");
-		return;
-	}
+	REQUIRE(formerly_colliding_keys.size() == kTargetCount);
 	std::string js = "{";
 	for (std::size_t i = 0; i < formerly_colliding_keys.size(); ++i) {
 		if (i > 0) {

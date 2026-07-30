@@ -143,8 +143,7 @@ TEST_CASE(
 	"conflux::http::password_hash: Argon2id path verifies when libargon2 is present",
 	"[auth][conflux::http::password_hash]") {
 	if (!conflux::http::password_hash_argon2id_available()) {
-		SUCCEED("libargon2 backend is not available");
-		return;
+		SKIP("libargon2 backend is not available");
 	}
 
 	conflux::http::PasswordHashOptions opts;

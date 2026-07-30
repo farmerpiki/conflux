@@ -1,7 +1,9 @@
 // Plain TU — not a module unit.
 #include <catch2/catch_test_macros.hpp>
 
+#include <fcntl.h>
 #include <liburing.h>
+#include <unistd.h>
 
 import std;
 import conflux.types;
@@ -81,6 +83,28 @@ TEST_CASE(
 
 	run_until(r, svc, [&fired] { return fired; });
 	REQUIRE(fired);
+}
+TEST_CASE(
+	"TimerService: timerfd rearm failure cancels pending work",
+	"[carrier][timer]") {
+	Ring r;
+	conflux::work::carrier::TimerService svc{&r.ring, TIMER_TAG};
+	auto const timer_fd = svc.timer_fd();
+	REQUIRE(::close(timer_fd) == 0);
+	auto const replacement = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+	REQUIRE(replacement >= 0);
+	if (replacement != timer_fd) {
+		REQUIRE(::dup2(replacement, timer_fd) == timer_fd);
+		REQUIRE(::close(replacement) == 0);
+	}
+
+	bool cancelled = false;
+	conflux::work::carrier::LaneTimerScope<> const scope{
+		svc,
+		std::chrono::steady_clock::now() + std::chrono::hours{1},
+		[&cancelled] { cancelled = true; }};
+
+	REQUIRE(cancelled);
 }
 TEST_CASE(
 	"TimerService: cancel before deadline — no callback",

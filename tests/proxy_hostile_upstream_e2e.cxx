@@ -16,6 +16,15 @@ import conflux.tests.support;
 using namespace conflux::tests;
 namespace {
 
+std::string extract_body(
+	std::string_view response) {
+	auto const split = response.find("\r\n\r\n");
+	if (split == std::string_view::npos) {
+		return {};
+	}
+	return std::string{response.substr(split + 4)};
+}
+
 enum class HostileMode : std::uint8_t {
 	close_mid_header,
 	close_mid_body,
@@ -207,14 +216,13 @@ std::string proxy_get_close(
 
 void check_bad_gateway_for(
 	HostileMode mode,
-	std::string_view expected_detail,
 	int timeout_sec = 2) {
 	HostileUpstream upstream{mode};
 	auto front = proxy_server_for(upstream, timeout_sec);
 	auto const response = proxy_get_close(front.port());
 	REQUIRE(response.starts_with("HTTP/1.1 502 Bad Gateway"));
-	CHECK(response.find("proxy:") != std::string::npos);
-	CHECK(response.find(expected_detail) != std::string::npos);
+	CHECK(extract_body(response) == "Bad Gateway");
+	CHECK(response.find("proxy:") == std::string::npos);
 }
 
 [[nodiscard]] conflux::http::ClientResult client_get_from(
@@ -235,31 +243,31 @@ void check_bad_gateway_for(
 TEST_CASE(
 	"proxy e2e: upstream close mid-header returns bad gateway",
 	"[proxy][e2e][hostile]") {
-	check_bad_gateway_for(HostileMode::close_mid_header, "response headers missing CRLFCRLF");
+	check_bad_gateway_for(HostileMode::close_mid_header);
 }
 
 TEST_CASE(
 	"proxy e2e: upstream close mid-body returns bad gateway",
 	"[proxy][e2e][hostile]") {
-	check_bad_gateway_for(HostileMode::close_mid_body, "failed to receive body");
+	check_bad_gateway_for(HostileMode::close_mid_body);
 }
 
 TEST_CASE(
 	"proxy e2e: upstream malformed chunked body returns bad gateway",
 	"[proxy][e2e][hostile]") {
-	check_bad_gateway_for(HostileMode::malformed_chunked, "failed to receive chunked body");
+	check_bad_gateway_for(HostileMode::malformed_chunked);
 }
 
 TEST_CASE(
 	"proxy e2e: upstream oversized headers return bad gateway",
 	"[proxy][e2e][hostile]") {
-	check_bad_gateway_for(HostileMode::oversized_headers, "response headers exceed");
+	check_bad_gateway_for(HostileMode::oversized_headers);
 }
 
 TEST_CASE(
 	"proxy e2e: slow upstream response returns bad gateway",
 	"[proxy][e2e][hostile][slow]") {
-	check_bad_gateway_for(HostileMode::slow_response, "timed out waiting for response headers", 1);
+	check_bad_gateway_for(HostileMode::slow_response, 1);
 }
 
 TEST_CASE(

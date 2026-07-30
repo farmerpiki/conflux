@@ -228,11 +228,16 @@ TEST_CASE(
 	metrics_req.path = "/metrics";
 	auto metrics = http::router(app).dispatch(metrics_req);
 	auto const body = metrics.text_body();
-	CHECK(body.contains(R"(http_pressure_overflow_total{kind="accept",policy="reject"} 2)"));
-	CHECK(body.contains(R"(http_pressure_overflow_total{kind="sse",policy="drop_newest"} 3)"));
+	CHECK(body.contains(R"(http_pressure_events_total{event="accept_rejected"} 2)"));
+	CHECK(body.contains(R"(http_pressure_events_total{event="sse_dropped_newest"} 3)"));
+	CHECK(body.contains(R"(http_pressure_events_total{event="websocket_closed_for_pressure"} 4)"));
 	CHECK(body.contains(std::format("work_pool_queue_stats_enabled {}", CONFLUX_WORK_QUEUE_STATS ? 1 : 0)));
 	CHECK(body.contains(R"(work_pool_completed_total{pool="default"})"));
 	CHECK(body.contains("work_task_frame_allocations_total"));
+	CHECK_FALSE(body.contains("http_pressure_connections_active"));
+	CHECK_FALSE(body.contains("work_pool_running"));
+	CHECK_FALSE(body.contains("work_task_frame_pool_hits_total"));
+	CHECK_FALSE(body.contains("work_task_frame_pool_misses_total"));
 	CHECK_FALSE(body.contains("json_arena_slabs_total"));
 }
 

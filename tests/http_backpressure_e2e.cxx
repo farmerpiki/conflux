@@ -62,7 +62,7 @@ TEST_CASE(
 	auto const before = srv.metrics();
 	auto report = srv.drain(
 		chttp::DrainOptions{
-			.deadline = std::chrono::milliseconds{1},
+			.deadline = std::chrono::milliseconds{0},
 			.close_idle = false,
 			.finish_requests = true,
 		});

@@ -291,7 +291,7 @@ The first-contact server namespace exposes the canonical request and response vo
 - `http::RunStatus` / `http::ServerMetrics`: server run result and metric snapshot types.
 
 ```cpp
-struct Request {
+struct OwnedRequest {
     std::string method;
     std::string path;
     std::string query_string;
@@ -322,8 +322,10 @@ struct RequestView {
     std::span<UploadedFile const> files;
     std::string_view body;
 
-    Request to_owned() const;
+    OwnedRequest to_owned() const;
 };
+
+using Request = RequestView;
 ```
 
 ### `UploadedFile`

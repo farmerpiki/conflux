@@ -190,8 +190,9 @@ struct TlsStreamRef {
 #endif
 [[nodiscard]] std::expected<std::optional<ClientRequest>, HttpError> follow_redirect(
 	ClientRequest const &req,
-	ClientResponse const &resp) {
-	return client_wire::follow_redirect_request(req, resp.head.status, resp.head.headers);
+	ClientResponse const &resp,
+	std::span<std::string const> extra_sensitive_headers) {
+	return client_wire::follow_redirect_request(req, resp.head.status, resp.head.headers, extra_sensitive_headers);
 }
 
 template<typename T>
@@ -967,7 +968,7 @@ wroot::Task<void> run_async_request_driver(
 				break;
 			}
 			client_wire::accumulate_telemetry(total_tel, result->telemetry);
-			auto next = follow_redirect(current, *result);
+			auto next = follow_redirect(current, *result, effective_opts.extra_redirect_sensitive_headers);
 			if (!next) {
 				auto _ = src->try_set_value(wroot::Success<ClientResult>{std::unexpected(next.error())});
 				break;
@@ -979,7 +980,9 @@ wroot::Task<void> run_async_request_driver(
 			}
 			auto redirected = std::move(**next);
 			if (!client_wire::same_origin(current.url(), redirected.url())) {
-				client_wire::strip_redirect_sensitive_request_headers(effective_opts.default_headers);
+				client_wire::strip_redirect_sensitive_request_headers(
+					effective_opts.default_headers,
+					effective_opts.extra_redirect_sensitive_headers);
 			}
 			current = std::move(redirected);
 		}

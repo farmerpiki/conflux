@@ -749,31 +749,26 @@ void setopt_abort_data(
 	}
 }
 
-[[nodiscard]] bool torture_supported(
+void require_torture_supported(
 	TortureVersion version) {
 	if (version == TortureVersion::Http2) {
 	#if CONFLUX_HAS_HTTP2
 		if (!curl_has_http2()) {
-			WARN("CONFLUX_CURL_TORTURE_HTTP_VERSION=2 requested, but libcurl lacks HTTP/2");
-			return false;
+			SKIP("CONFLUX_CURL_TORTURE_HTTP_VERSION=2 requested, but libcurl lacks HTTP/2");
 		}
 	#else
-		WARN("CONFLUX_CURL_TORTURE_HTTP_VERSION=2 requested, but HTTP/2 is unavailable in this build");
-		return false;
+		SKIP("CONFLUX_CURL_TORTURE_HTTP_VERSION=2 requested, but HTTP/2 is unavailable in this build");
 	#endif
 	}
 	if (version == TortureVersion::Http3) {
 	#if !CONFLUX_HAS_HTTP3 || !defined(CURL_HTTP_VERSION_3ONLY)
-		WARN("CONFLUX_CURL_TORTURE_HTTP_VERSION=3 requested, but HTTP/3 is unavailable in this build");
-		return false;
+		SKIP("CONFLUX_CURL_TORTURE_HTTP_VERSION=3 requested, but HTTP/3 is unavailable in this build");
 	#else
 		if (!curl_has_http3()) {
-			WARN("CONFLUX_CURL_TORTURE_HTTP_VERSION=3 requested, but libcurl lacks HTTP/3");
-			return false;
+			SKIP("CONFLUX_CURL_TORTURE_HTTP_VERSION=3 requested, but libcurl lacks HTTP/3");
 		}
 	#endif
 	}
-	return true;
 }
 
 TEST_CASE(
@@ -781,9 +776,7 @@ TEST_CASE(
 	unsigned const iters = env_uint("CONFLUX_CURL_TORTURE_ITERS", 1000U);
 	bool const fresh = env_bool("CONFLUX_CURL_TORTURE_FRESH_CONNECT", true);
 	TortureVersion const version = env_version();
-	if (!torture_supported(version)) {
-		return;
-	}
+	require_torture_supported(version);
 
 	conflux::http::Router router = make_stress_router();
 	#if CONFLUX_HAS_HTTP3 && defined(CURL_HTTP_VERSION_3ONLY)
@@ -816,9 +809,7 @@ TEST_CASE(
 	// probing keep-alive reuse behavior.
 	bool const fresh = env_bool("CONFLUX_CURL_TORTURE_FRESH_CONNECT", true);
 	TortureVersion const version = env_version();
-	if (!torture_supported(version)) {
-		return;
-	}
+	require_torture_supported(version);
 	if (version == TortureVersion::Http3) {
 		WARN(
 			"multi-interface HTTP/3 stress is intentionally left to curl CLI smoke until local libcurl H3 support is "
@@ -938,9 +929,7 @@ TEST_CASE(
 		WARN("early-close stress uses TLS/TCP; HTTP/3 remains covered by curl --http3-only smoke");
 		return;
 	}
-	if (!torture_supported(version)) {
-		return;
-	}
+	require_torture_supported(version);
 
 	conflux::tests::HttpsServerFixture const fx{make_stress_router()};
 	CurlEasy abort_curl;

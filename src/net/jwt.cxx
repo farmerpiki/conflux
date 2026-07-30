@@ -33,14 +33,15 @@ struct JwtOptions {
 	std::string audience{}; // std::expected aud claim; "" = skip check
 	bool verify_exp{true}; // reject expired tokens when an exp claim is present
 	bool verify_nbf{true}; // reject not-yet-valid tokens when an nbf claim is present
-	bool require_exp{false}; // reject tokens without an exp claim
-	bool require_iat{false}; // reject tokens without an iat claim
+	bool require_exp{true}; // reject tokens without an exp claim
+	bool require_iat{true}; // reject tokens without an iat claim
 	bool require_jti{false}; // reject tokens without a jti claim
-	std::chrono::seconds clock_skew{}; // tolerance for exp/nbf comparisons
-	std::chrono::seconds max_token_lifetime{}; // 0 = disabled; otherwise requires exp+iat and caps exp-iat
+	std::chrono::seconds clock_skew{30}; // tolerance for exp/nbf comparisons
+	std::chrono::seconds max_token_lifetime{std::chrono::minutes{15}}; // otherwise requires exp+iat and caps exp-iat
 	std::function<bool(std::string_view)> revoked_jti{}; // optional revocation lookup; true = reject token
 	std::size_t max_token_bytes{16U * 1024U}; // 0 = disabled; bounds bearer-token abuse before decoding
 
+	[[nodiscard]] static JwtOptions compatibility();
 	[[nodiscard]] static JwtOptions public_server();
 };
 
@@ -368,15 +369,17 @@ export namespace conflux::http {
 std::string jwt_sign_unchecked(std::string_view payload_json, std::string_view secret);
 std::string jwt_sign_unchecked(std::string_view header_json, std::string_view payload_json, std::string_view secret);
 
-JwtOptions JwtOptions::public_server() {
+JwtOptions JwtOptions::compatibility() {
 	JwtOptions opts{};
-	opts.require_exp = true;
-	opts.require_iat = true;
-	opts.verify_exp = true;
-	opts.verify_nbf = true;
-	opts.clock_skew = std::chrono::seconds{30};
-	opts.max_token_lifetime = std::chrono::minutes{15};
+	opts.require_exp = false;
+	opts.require_iat = false;
+	opts.clock_skew = {};
+	opts.max_token_lifetime = {};
 	return opts;
+}
+
+JwtOptions JwtOptions::public_server() {
+	return {};
 }
 
 [[nodiscard]] std::expected<JwtOptions, std::string> jwt_options_from_config(

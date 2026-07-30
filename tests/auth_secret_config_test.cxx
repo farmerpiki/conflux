@@ -93,7 +93,9 @@ session_min_secret_bytes = 16
 	REQUIRE(password_secrets.has_value());
 	CHECK(password_secrets->verifier_secret == "password-pepper-16-bytes");
 
-	auto jwt_opts = conflux::http::jwt_options_from_config(cfg, conflux::http::JwtOptions{.verify_exp = false});
+	auto compatibility_jwt = conflux::http::JwtOptions::compatibility();
+	compatibility_jwt.verify_exp = false;
+	auto jwt_opts = conflux::http::jwt_options_from_config(cfg, std::move(compatibility_jwt));
 	REQUIRE(jwt_opts.has_value());
 	CHECK(jwt_opts->secrets.active == "jwt-active-secret-16-bytes");
 	REQUIRE(jwt_opts->secrets.previous.size() == 1);

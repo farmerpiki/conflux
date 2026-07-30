@@ -238,17 +238,33 @@ struct ParsedResponseHead {
 }
 
 [[nodiscard]] bool is_redirect_sensitive_request_header(
-	std::string_view name) noexcept {
+	std::string_view name,
+	std::span<std::string const> extra_sensitive_headers = {}) noexcept {
 	return ascii_iequals(name, "authorization")
 		|| ascii_iequals(name, "cookie")
-		|| ascii_iequals(name, "proxy-authorization");
+		|| ascii_iequals(name, "proxy-authorization")
+		|| ascii_iequals(name, "x-api-key")
+		|| ascii_iequals(name, "x-api-token")
+		|| ascii_iequals(name, "x-auth-token")
+		|| ascii_iequals(name, "x-csrf-token")
+		|| std::ranges::any_of(extra_sensitive_headers, [&](std::string_view extra) {
+			   return ascii_iequals(name, extra);
+		   });
 }
 
 void strip_redirect_sensitive_request_headers(
-	conflux::http::HttpFields &headers) {
+	conflux::http::HttpFields &headers,
+	std::span<std::string const> extra_sensitive_headers = {}) {
 	headers.erase("authorization");
 	headers.erase("cookie");
 	headers.erase("proxy-authorization");
+	headers.erase("x-api-key");
+	headers.erase("x-api-token");
+	headers.erase("x-auth-token");
+	headers.erase("x-csrf-token");
+	for (auto const &name: extra_sensitive_headers) {
+		headers.erase(name);
+	}
 }
 
 [[nodiscard]] std::optional<Url> resolve_redirect_target(
@@ -312,7 +328,8 @@ void strip_redirect_sensitive_request_headers(
 [[nodiscard]] std::expected<std::optional<ClientRequest>, HttpError> follow_redirect_request(
 	ClientRequest const &req,
 	int status,
-	conflux::http::HttpFields const &response_headers) {
+	conflux::http::HttpFields const &response_headers,
+	std::span<std::string const> extra_sensitive_headers = {}) {
 	if (!is_redirect_status(status)) {
 		return std::nullopt;
 	}
@@ -338,7 +355,7 @@ void strip_redirect_sensitive_request_headers(
 		if (ascii_iequals(k, "host")) {
 			continue;
 		}
-		if (cross_origin && is_redirect_sensitive_request_header(k)) {
+		if (cross_origin && is_redirect_sensitive_request_header(k, extra_sensitive_headers)) {
 			continue;
 		}
 		if (drop_body && (ascii_iequals(k, "content-length") || ascii_iequals(k, "content-type"))) {

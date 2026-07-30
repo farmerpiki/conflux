@@ -523,7 +523,7 @@ void HttpServer::initialize(
 	impl_->shutdown_efds.reserve(impl_->rings);
 	for (unsigned i = 0; i < impl_->rings; ++i) {
 		impl_->ring_vec.emplace_back(std::make_unique<Ring>());
-		int efd = ::eventfd(0, EFD_CLOEXEC);
+		int efd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 		if (efd < 0) {
 			throw std::system_error{errno, std::system_category(), "eventfd (shutdown)"};
 		}
@@ -596,14 +596,10 @@ std::expected<std::unique_ptr<HttpServer>, std::string> HttpServer::try_create(
 void HttpServer::request_shutdown() noexcept {
 	std::uint64_t const v = 1;
 	for (int const efd: impl_->shutdown_efds) {
-		auto const n = ::write(efd, &v, sizeof(v));
-		if (n != static_cast<ssize_t>(sizeof(v))) {
-			auto const ec = errno;
-			try {
-				conflux::utils::eprintln(std::format("http_server.request_shutdown write fd={} errno={}", efd, ec));
-			} catch (...) {
-			} // NOLINT(bugprone-empty-catch): noexcept shutdown must not fail if diagnostic emission fails.
-		}
+		ssize_t n = 0;
+		do {
+			n = ::write(efd, &v, sizeof(v));
+		} while (n < 0 && errno == EINTR);
 	}
 }
 

@@ -330,6 +330,7 @@ struct HttpClientOptions {
     std::size_t  max_idle_connections {8};
     std::chrono::milliseconds idle_connection_timeout {30000};
     HttpFields   default_headers;                // merged into every request, request wins
+    std::vector<std::string> extra_redirect_sensitive_headers;
     void*        resolver{nullptr};              // conflux::net::dns::Resolver*, optional
 };
 
@@ -347,6 +348,11 @@ public:
 `max_buffered_bytes` limits transient buffering while dechunking responses in
 the blocking and async clients. It is not a streaming or backpressure API; the
 response body is still materialized subject to `max_body_bytes`.
+
+Cross-origin redirects strip `Authorization`, `Proxy-Authorization`, `Cookie`,
+`X-Api-Key`, `X-Api-Token`, `X-Auth-Token`, and `X-CSRF-Token` from both
+request-local and default headers. Add application-specific credential header
+names to `extra_redirect_sensitive_headers`; matching is case-insensitive.
 
 ### `blocking_send` contract
 

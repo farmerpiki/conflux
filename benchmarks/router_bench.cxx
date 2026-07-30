@@ -107,10 +107,6 @@ Config parse_args(
 	std::string_view filter) {
 	return filter.empty() || bench.name.contains(filter) || bench.description.contains(filter);
 }
-[[gnu::const]] std::size_t warmup_iterations(
-	std::size_t iterations) {
-	return std::clamp(iterations / 10, std::size_t{1}, std::size_t{1000});
-}
 BenchStats measure_case(
 	Case const &bench,
 	std::size_t warmup,
@@ -132,7 +128,7 @@ void print_list(
 void print_header(
 	Config::Format format) {
 	if (format == Config::Format::table) {
-		std::println("{:32} {:>12} {:>14} {:>14}", "Benchmark", "Iterations", "Total (ms)", "ns/iter");
+		std::println("{:32} {:>12} {:>12} {:>14} {:>14}", "Benchmark", "Iterations", "Warmup", "Total (ms)", "ns/iter");
 	}
 }
 void print_stats(
@@ -140,7 +136,13 @@ void print_stats(
 	Config::Format format) {
 	if (format == Config::Format::table) {
 		auto const total_ms = static_cast<double>(stats.total_ns) / 1'000'000.0;
-		std::println("{:32} {:>12} {:>14.3f} {:>14.1f}", stats.variant, stats.iterations, total_ms, stats.ns_per_iter);
+		std::println(
+			"{:32} {:>12} {:>12} {:>14.3f} {:>14.1f}",
+			stats.variant,
+			stats.iterations,
+			stats.warmup_iterations,
+			total_ms,
+			stats.ns_per_iter);
 	} else {
 		bench_print(stats, true, false);
 	}
@@ -673,8 +675,8 @@ int main(
 		for (auto const *bench: selected) {
 			auto const iterations =
 				cfg.bench_args.iterations == 0 ? bench->default_iterations : cfg.bench_args.iterations;
-			auto const warmup = cfg.bench_args.iterations == 0 ? benchmark_detail::warmup_iterations(iterations) :
-																 cfg.bench_args.warmup;
+			auto const warmup =
+				cfg.bench_args.warmup_explicit ? cfg.bench_args.warmup : bench_warmup_iterations(iterations);
 			auto const stats = benchmark_detail::measure_case(*bench, warmup, iterations, cfg.bench_args);
 			benchmark_detail::print_stats(stats, cfg.format);
 		}
