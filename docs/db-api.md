@@ -128,6 +128,8 @@ spelling when nullability is already known by the caller.
 `Pool::create` rejects `max_connections == 0` and
 `min_connections > max_connections` with `std::invalid_argument`. A lazy pool
 uses `min_connections == 0` with a positive maximum.
+Warmup attempts are bounded by `min_connections`; an immediately failed attempt
+throws `PgError` from `create`, including creation without a current `FileReader`.
 
 ```cpp
 namespace conflux::pg::oids {
@@ -302,6 +304,7 @@ struct PoolConfig {
     size_t                                     max_connections{8};
     std::chrono::milliseconds                  acquire_timeout{std::chrono::seconds{5}};
     std::function<root::Task<void>(Connection&)> on_acquire{};
+    size_t                                     max_waiters{65536};
 };
 ```
 
@@ -333,8 +336,18 @@ complete the task with a `PgError` exception. External cancellation of a queued
 acquire completes the task as cancelled and does not consume the next available
 lease. A successful acquire returns a truthy `Lease`.
 
+`max_waiters` bounds queued acquisitions independently of connection capacity;
+zero rejects acquisitions that would have to queue. Queued acquisitions require
+a current `FileReader`, even when `acquire_timeout` is disabled. Full queues,
+a missing reader, and unavailable acquisition timers fail with `PgError`.
+Timed-out and cancelled waiters release
+their queue slots immediately when processed on the owner lane. Cross-thread
+cancellation wakes that lane; completion and timer cleanup run there when the
+ring is pumped. Lost connection capacity is replaced for queued callers before
+admitting a newer caller. `acquire`, `close`, and `idle` remain owner-lane APIs.
+
 For HTTP-service pressure reviews, the DB pool is application-owned. The public
-capacity knobs are `min_connections`, `max_connections`, and
+capacity knobs are `min_connections`, `max_connections`, `max_waiters`, and
 `PoolConfig::acquire_timeout`; there is no separate public overflow enum. Treat
 `acquire_timeout` as the queue wait bound, export timeout/cancellation counts
 through application metrics, and keep retry policy at the call site.

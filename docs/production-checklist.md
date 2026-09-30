@@ -67,7 +67,7 @@ one small service.
 | SSE channel | Application channel | `drop_newest`, `drop_oldest`, `close_connection` through `SseOverflowPolicy` | Queue capacity, overflow policy, and `SseChannel::pressure_metrics()`. |
 | WebSocket outbound | Application after `WsConn` handoff | chosen `OverflowPolicy` for any app broadcast queue | Queue capacity and close/backpressure policy; server-owned handoff pressure uses `websocket_closed_for_pressure`. |
 | Worker/offload pool | Application executor | bounded queue reject/backpressure through `WorkPoolOptions` | `max_inject_queue`, `local_queue_capacity`, `enqueue(job)` rejection behavior, and `work_pool_rejected_total` / `work_pool_queue_depth` when exported. |
-| DB pool, when enabled | Application DB component | bounded wait through `PoolConfig::acquire_timeout` | `min_connections`, `max_connections`, acquire timeout, queued-acquire cancellation, and timeout/retry policy. |
+| DB pool, when enabled | Application DB component | bounded queue through `PoolConfig::max_waiters` and bounded wait through `PoolConfig::acquire_timeout` | `min_connections`, `max_connections`, `max_waiters`, acquire timeout, queued-acquire cancellation, and timeout/retry policy. |
 | Ring CQ overflow | HTTP server/runtime | fatal overflow reporting | Ring sizing, fatal-overflow handling, and `cq_overflow` reporting. |
 
 ## Observability

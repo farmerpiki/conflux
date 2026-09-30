@@ -56,6 +56,19 @@ void ensure_resp_cache_server() {
 			r.headers["Vary"] = "*";
 			return r;
 		});
+		router.get("/vary-delimiters", [](conflux::http::OwnedRequest const &req) {
+			int const n = ++g_resp_cache_count;
+			auto r =
+				conflux::http::Response::text(std::format("{} a={} b={}", n, req.headers["x-a"], req.headers["x-b"]));
+			r.headers["Vary"] = "X-A, X-B";
+			return r;
+		});
+		router.get("/key", [](conflux::http::OwnedRequest const &) {
+			return conflux::http::Response::text("query path");
+		});
+		router.get("/key|q:1:a1:b", [](conflux::http::OwnedRequest const &) {
+			return conflux::http::Response::text("literal path");
+		});
 		router.get("/private", [](conflux::http::OwnedRequest const &) {
 			int n = ++g_resp_cache_count;
 			auto r = conflux::http::Response::text(std::format("priv {}", n));
@@ -423,4 +436,33 @@ TEST_CASE(
 	REQUIRE(hits.load() == 5);
 
 	srv.stop();
+}
+
+TEST_CASE(
+	"response_cache: delimiter-bearing variants remain distinct on cache hits") {
+	ensure_resp_cache_server();
+	int const before = g_resp_cache_count.load();
+	auto first = http_get_on(g_resp_cache_port, "/vary-delimiters", "X-A: x|x-b=y\r\nX-B: z\r\n");
+	auto second = http_get_on(g_resp_cache_port, "/vary-delimiters", "X-A: x\r\nX-B: y|x-b=z\r\n");
+	auto first_hit = http_get_on(g_resp_cache_port, "/vary-delimiters", "X-A: x|x-b=y\r\nX-B: z\r\n");
+	auto second_hit = http_get_on(g_resp_cache_port, "/vary-delimiters", "X-A: x\r\nX-B: y|x-b=z\r\n");
+	REQUIRE(first.starts_with("HTTP/1.1 200 OK"));
+	REQUIRE(second.starts_with("HTTP/1.1 200 OK"));
+	CHECK(extract_body(first) != extract_body(second));
+	CHECK(extract_body(first) == extract_body(first_hit));
+	CHECK(extract_body(second) == extract_body(second_hit));
+	CHECK(g_resp_cache_count.load() == before + 2);
+}
+
+TEST_CASE(
+	"response_cache: literal paths cannot collide with encoded query fields") {
+	ensure_resp_cache_server();
+	auto query = http_get_on(g_resp_cache_port, "/key?a=b");
+	auto literal = http_get_on(g_resp_cache_port, "/key|q:1:a1:b");
+	REQUIRE(query.starts_with("HTTP/1.1 200 OK"));
+	REQUIRE(literal.starts_with("HTTP/1.1 200 OK"));
+	CHECK(extract_body(query) == "query path");
+	CHECK(extract_body(literal) == "literal path");
+	CHECK(extract_body(http_get_on(g_resp_cache_port, "/key?a=b")) == "query path");
+	CHECK(extract_body(http_get_on(g_resp_cache_port, "/key|q:1:a1:b")) == "literal path");
 }

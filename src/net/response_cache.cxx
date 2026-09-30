@@ -152,7 +152,7 @@ void append_len_field(
 	std::size_t value) {
 	std::array<char, 20> buf{};
 	auto const [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value);
-	(void)ec;
+	auto _ = ec;
 	out.append(buf.data(), static_cast<std::size_t>(ptr - buf.data()));
 	out.push_back(':');
 }
@@ -161,34 +161,48 @@ std::string build_cache_key(
 	conflux::http::HttpFieldsView const &query,
 	std::span<std::string const> vary,
 	conflux::http::HttpFieldsView const &req_headers) {
-	std::size_t capacity = path.size();
-	if (!query.empty()) {
-		capacity += 3;
-		for (auto const &[name, value]: query) {
-			capacity += name.size() + value.size() + 42;
+	if (query.empty() && vary.empty()) {
+		std::string key;
+		key.reserve(path.size() + 1);
+		key.push_back('p');
+		key.append(path.data(), path.size());
+		return key;
+	}
+	auto const field_size = [](std::size_t size) noexcept {
+		std::size_t digits = 1;
+		for (auto remaining = size; remaining >= 10; remaining /= 10) {
+			++digits;
 		}
+		return size + digits + 1;
+	};
+	std::size_t capacity = 1 + field_size(path.size());
+	capacity += field_size(query.size()) - query.size();
+	capacity += field_size(vary.size()) - vary.size();
+	for (auto const &[name, value]: query) {
+		capacity += field_size(name.size()) + field_size(value.size());
 	}
 	for (auto const &h: vary) {
-		capacity += h.size() + req_headers[h].size() + 2;
+		capacity += field_size(h.size()) + field_size(req_headers[h].size());
 	}
 
 	std::string key;
 	key.reserve(capacity);
+	key.push_back('v');
+	append_len_field(key, path.size());
 	key.append(path.data(), path.size());
-	if (!query.empty()) {
-		key += "|q:";
-		for (auto const &[name, value]: query) {
-			append_len_field(key, name.size());
-			key.append(name.data(), name.size());
-			append_len_field(key, value.size());
-			key.append(value.data(), value.size());
-		}
+	append_len_field(key, query.size());
+	for (auto const &[name, value]: query) {
+		append_len_field(key, name.size());
+		key.append(name.data(), name.size());
+		append_len_field(key, value.size());
+		key.append(value.data(), value.size());
 	}
+	append_len_field(key, vary.size());
 	for (auto const &h: vary) {
-		key.push_back('|');
+		append_len_field(key, h.size());
 		key += h;
-		key.push_back('=');
 		auto const header = req_headers[h];
+		append_len_field(key, header.size());
 		key.append(header.data(), header.size());
 	}
 	return key;

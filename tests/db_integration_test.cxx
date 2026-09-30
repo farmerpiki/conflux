@@ -378,8 +378,7 @@ TEST_CASE(
 		co_return std::array{first[0].as<std::int64_t>(0), second[0].as<std::int64_t>(0)};
 	};
 
-	auto result =
-		conflux::file_io::block_on(fx->reader, sequence(conn), std::chrono::seconds{30});
+	auto result = conflux::file_io::block_on(fx->reader, sequence(conn), std::chrono::seconds{30});
 	auto const expected = std::array<std::int64_t, 2>{41, 42};
 	CHECK(result == expected);
 }
@@ -1180,5 +1179,199 @@ TEST_CASE(
 			conflux::file_io::block_on(fx->reader, conn->exec_cached(stmt, std::move(p)), std::chrono::seconds{30});
 		REQUIRE(r.rows() == 1);
 		CHECK(r[0].as<std::int64_t>(0) == 100);
+	}
+}
+
+TEST_CASE(
+	"db: pool warmup propagates immediate connection failures",
+	"[db]") {
+	SECTION("missing owner reader") {
+		conflux::file_io::CurrentFileReaderScope const scope{nullptr};
+		CHECK_THROWS_AS(Pool::create(PoolConfig{}), PgError);
+	}
+	SECTION("invalid libpq parameters") {
+		auto fx = require_ring_fixture();
+		conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+		CHECK_THROWS_AS(Pool::create(PoolConfig{.conn = {.conninfo = "invalid connection parameters"}}), PgError);
+	}
+}
+
+TEST_CASE(
+	"db: queued pool acquisition rejects unavailable deadlines",
+	"[db][integration][pressure]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	auto pool = Pool::create(PoolConfig{.conn = {.conninfo = *ci}, .min_connections = 0, .max_connections = 1});
+	auto held = conflux::file_io::block_on(fx->reader, pool->acquire(), std::chrono::seconds{10});
+	SECTION("missing current reader") {
+		conflux::file_io::CurrentFileReaderScope const absent{nullptr};
+		auto pending = pool->acquire();
+		REQUIRE(pending.control().ready());
+		CHECK_THROWS_AS(conflux::work::root::join_ready(std::move(pending)).value(), PgError);
+	}
+	SECTION("submission queue full") {
+		while (auto *sqe = ::io_uring_get_sqe(&fx->ring)) {
+			::io_uring_prep_nop(sqe);
+			::io_uring_sqe_set_data64(sqe, std::numeric_limits<std::uint64_t>::max());
+		}
+		auto pending = pool->acquire();
+		REQUIRE(pending.control().ready());
+		CHECK_THROWS_AS(conflux::work::root::join_ready(std::move(pending)).value(), PgError);
+	}
+	SECTION("only the wake poll fits") {
+		while (::io_uring_sq_space_left(&fx->ring) > 1) {
+			auto *sqe = ::io_uring_get_sqe(&fx->ring);
+			REQUIRE(sqe != nullptr);
+			::io_uring_prep_nop(sqe);
+			::io_uring_sqe_set_data64(sqe, std::numeric_limits<std::uint64_t>::max());
+		}
+		auto pending = pool->acquire();
+		REQUIRE(pending.control().ready());
+		try {
+			auto _ = conflux::work::root::join_ready(std::move(pending)).value();
+			FAIL("expected timer setup failure");
+		} catch (PgError const &error) {
+			CHECK(std::string_view{error.what()}.find("timer failed") != std::string_view::npos);
+		}
+		REQUIRE(::io_uring_submit(&fx->ring) >= 0);
+		while (fx->completions.pending() != 0) {
+			conflux::file_io::block_on(
+				fx->reader,
+				fx->reader.async_timeout(std::chrono::milliseconds{1}),
+				std::chrono::seconds{1});
+		}
+	}
+	pool->close();
+}
+
+TEST_CASE(
+	"db: pool cancellation from another thread resumes on the owner",
+	"[db][integration][pressure]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	std::chrono::milliseconds acquire_timeout{std::chrono::seconds{60}};
+	SECTION("with acquisition deadline") {}
+	SECTION("without acquisition deadline") {
+		acquire_timeout = std::chrono::milliseconds{0};
+	}
+	auto pool = Pool::create(
+		PoolConfig{
+			.conn = {.conninfo = *ci},
+			.min_connections = 0,
+			.max_connections = 1,
+			.acquire_timeout = acquire_timeout,
+			.max_waiters = 1});
+	auto held = conflux::file_io::block_on(fx->reader, pool->acquire(), std::chrono::seconds{10});
+	auto pending = pool->acquire();
+	auto control = pending.control();
+	auto observed = [](Task<Pool::Lease> task, std::thread::id owner) -> Task<bool> {
+		try {
+			auto lease = co_await std::move(task);
+			co_return false;
+		} catch (conflux::work::root::CancelledError const &) { co_return std::this_thread::get_id() == owner; }
+	}(std::move(pending), std::this_thread::get_id());
+	std::jthread cancel_thread{[control]() mutable { auto _ = control.request_cancel(); }};
+	cancel_thread.join();
+	CHECK(conflux::file_io::block_on(fx->reader, std::move(observed), std::chrono::seconds{1}));
+	auto next = pool->acquire();
+	CHECK_FALSE(next.control().ready());
+	held = Pool::Lease{};
+	auto lease = conflux::file_io::block_on(fx->reader, std::move(next), std::chrono::seconds{1});
+	CHECK(static_cast<bool>(lease));
+	pool->close();
+	while (fx->completions.pending() != 0) {
+		conflux::file_io::block_on(
+			fx->reader,
+			fx->reader.async_timeout(std::chrono::milliseconds{1}),
+			std::chrono::seconds{1});
+	}
+}
+
+TEST_CASE(
+	"db: expired pool waiters release queue capacity while connections stay occupied",
+	"[db][integration][pressure]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	auto pool = Pool::create(
+		PoolConfig{
+			.conn = {.conninfo = *ci},
+			.min_connections = 0,
+			.max_connections = 1,
+			.acquire_timeout = std::chrono::milliseconds{10},
+			.max_waiters = 1});
+	auto held = conflux::file_io::block_on(fx->reader, pool->acquire(), std::chrono::seconds{10});
+	for (int i = 0; i < 4; ++i) {
+		auto pending = pool->acquire();
+		auto rejected = pool->acquire();
+		REQUIRE(rejected.control().ready());
+		try {
+			auto _ = conflux::work::root::join_ready(std::move(rejected)).value();
+			FAIL("expected bounded queue rejection");
+		} catch (PgError const &error) {
+			CHECK(std::string_view{error.what()}.find("queue full") != std::string_view::npos);
+		}
+		try {
+			conflux::file_io::block_on(fx->reader, std::move(pending), std::chrono::seconds{1});
+			FAIL("expected acquire timeout");
+		} catch (PgError const &error) {
+			CHECK(std::string_view{error.what()}.find("acquire timeout") != std::string_view::npos);
+		}
+	}
+	pool->close();
+	while (fx->completions.pending() != 0) {
+		conflux::file_io::block_on(
+			fx->reader,
+			fx->reader.async_timeout(std::chrono::milliseconds{1}),
+			std::chrono::seconds{1});
+	}
+}
+
+TEST_CASE(
+	"db: queued pool acquires recover lost capacity without a new caller",
+	"[db][integration][pressure]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	auto pool = Pool::create(
+		PoolConfig{
+			.conn = {.conninfo = *ci},
+			.min_connections = 0,
+			.max_connections = 1,
+			.acquire_timeout = std::chrono::seconds{10}});
+	std::optional<Pool::Lease> held{conflux::file_io::block_on(fx->reader, pool->acquire(), std::chrono::seconds{10})};
+	auto pending = pool->acquire();
+	SECTION("broken connection returned on owner") {
+		(*held)->close();
+		held.reset();
+	}
+	SECTION("lease dropped on another thread") {
+		std::jthread drop{[lease = std::move(held)]() mutable { lease.reset(); }};
+		drop.join();
+	}
+	auto recovered = conflux::file_io::block_on(fx->reader, std::move(pending), std::chrono::seconds{2});
+	REQUIRE(static_cast<bool>(recovered));
+	auto result = conflux::file_io::block_on(fx->reader, recovered->query("SELECT 42::int8"), std::chrono::seconds{2});
+	CHECK(result[0].as<std::int64_t>(0) == 42);
+	pool->close();
+	while (fx->completions.pending() != 0) {
+		conflux::file_io::block_on(
+			fx->reader,
+			fx->reader.async_timeout(std::chrono::milliseconds{1}),
+			std::chrono::seconds{1});
 	}
 }
