@@ -15,6 +15,7 @@ consumers should use `conflux.file_io_sync` instead.
 ```cpp
 class FileReader {
 public:
+    std::shared_ptr<work::RingLane> owner_lane();
     root::Task<FileHandle> async_open(int dir_fd, std::string path,
                                       int flags, mode_t mode = 0);
     root::JoinTask<std::size_t> read_into(FileHandle const& fh,
@@ -39,6 +40,18 @@ live operation terminates instead of silently detaching. `async_send_zc(...)`
 waits for the zero-copy notification before the
 task resolves; `async_unsafe_send_zc_sent(...)` resolves on the first send CQE
 and requires the caller to keep storage alive by other means.
+
+`owner_lane()` lazily creates a shared executor on the reader's owning thread.
+Foreign-thread submissions wake the ring with `io_uring_register_sync_msg` and
+run when its completion table is dispatched; they do not write to the ring's
+submission queue. This handoff requires host support for that syscall. Obtain
+the lane on the owner before sharing it with other threads. Stop producers and
+drain accepted jobs before destroying the reader, ring, or completion table.
+Destroy the reader after its owner has stopped using it, while the ring and
+completion table remain live. Destruction stops new lane submissions; it does
+not execute queued jobs.
+Persistent wake notifications are excluded from `CompletionTable::pending()`
+and `cancel_all()`; the reader releases its notification at destruction.
 
 ## Cancellation And Timeouts
 

@@ -134,3 +134,37 @@ TEST_CASE(
 	CHECK(fired);
 	CHECK(table.cancel_all());
 }
+
+TEST_CASE(
+	"file_io: persistent notifications survive dispatch growth and cancellation",
+	"[file_io][unit]") {
+	CompletionTable table{1};
+	int notifications = 0;
+	auto [slot, gen] = table.reserve_notification([&](IoResult) {
+		++notifications;
+		for (int i = 0; i < 100; ++i) {
+			auto _ = table.reserve([](IoResult) {});
+		}
+	});
+	CHECK(table.pending() == 0);
+	table.dispatch(slot, gen, 0, conflux::uring::CqeFlags{});
+	CHECK(notifications == 1);
+	CHECK(table.pending() == 100);
+	CHECK(table.cancel_all());
+	CHECK(table.pending() == 0);
+	CHECK(notifications == 1);
+	table.dispatch(slot, gen, 0, conflux::uring::CqeFlags{});
+	CHECK(notifications == 2);
+	CHECK(table.cancel_all());
+	table.release_notification(slot, gen);
+	table.dispatch(slot, gen, 0, conflux::uring::CqeFlags{});
+	CHECK(notifications == 2);
+	auto [reused, next_gen] = table.reserve_notification([&](IoResult) { ++notifications; });
+	CHECK(reused == slot);
+	CHECK(next_gen != gen);
+	table.release_notification(reused, gen);
+	table.dispatch(reused, next_gen, 0, conflux::uring::CqeFlags{});
+	CHECK(notifications == 3);
+	table.release_notification(reused, next_gen);
+	CHECK(table.pending() == 0);
+}

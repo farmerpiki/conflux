@@ -56,6 +56,9 @@ export class FileReader {
 	io_uring *ring_;
 	CompletionTable *completions_;
 	UserDataFn encode_ud_;
+	std::shared_ptr<conflux::work::RingLane> owner_lane_{};
+	std::uint32_t owner_slot_{};
+	std::uint32_t owner_generation_{};
 	template<typename T>
 	struct PreparedSqe {
 		root::Task<T> task;
@@ -160,7 +163,27 @@ public:
 	FileReader &operator =(FileReader const &) = delete;
 	FileReader(FileReader &&) = delete;
 	FileReader &operator =(FileReader &&) = delete;
-	~FileReader() = default;
+	~FileReader() {
+		if (owner_lane_) {
+			owner_lane_->stop();
+			completions_->release_notification(owner_slot_, owner_generation_);
+		}
+	}
+	[[nodiscard]] std::shared_ptr<conflux::work::RingLane> owner_lane() {
+		if (!owner_lane_) {
+			auto [slot, gen] = completions_->reserve_notification([this](IoResult) { auto _ = owner_lane_->drain(); });
+			try {
+				owner_lane_ = std::make_shared<conflux::work::RingLane>(
+					conflux::work::RingLaneOptions{.ring_fd = ring_->ring_fd, .wake_user_data = encode_ud_(slot, gen)});
+			} catch (...) {
+				completions_->release_notification(slot, gen);
+				throw;
+			}
+			owner_slot_ = slot;
+			owner_generation_ = gen;
+		}
+		return owner_lane_;
+	}
 	[[nodiscard]] io_uring *ring() const noexcept { return ring_; }
 	[[nodiscard]] CompletionTable *completions() const noexcept { return completions_; }
 	[[nodiscard]] std::uint64_t encode_ud(

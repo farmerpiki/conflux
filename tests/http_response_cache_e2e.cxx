@@ -466,3 +466,138 @@ TEST_CASE(
 	CHECK(extract_body(http_get_on(g_resp_cache_port, "/key?a=b")) == "query path");
 	CHECK(extract_body(http_get_on(g_resp_cache_port, "/key|q:1:a1:b")) == "literal path");
 }
+
+TEST_CASE(
+	"response_cache: cache preserves raw query identity") {
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/raw", [](conflux::http::OwnedRequest const &req) {
+		return conflux::http::Response::text(std::string{req.query_string});
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	CHECK(extract_body(http_get_on(srv.port(), "/raw?flag")) == "flag");
+	CHECK(extract_body(http_get_on(srv.port(), "/raw?flag=")) == "flag=");
+	srv.stop();
+}
+TEST_CASE(
+	"response_cache: cache partitions hosts") {
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/host", [](conflux::http::OwnedRequest const &req) {
+		return conflux::http::Response::text(std::string{req.headers["host"]});
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	CHECK(extract_body(http_get_on_host(srv.port(), "a.example", "/host")) == "a.example");
+	CHECK(extract_body(http_get_on_host(srv.port(), "b.example", "/host")) == "b.example");
+	srv.stop();
+}
+
+TEST_CASE(
+	"response_cache: query specific vary keeps cache hits") {
+	std::atomic<int> hits{0};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/mixed", [&](conflux::http::OwnedRequest const &req) {
+		++hits;
+		auto resp = conflux::http::Response::text("ok");
+		if (req.query["kind"] == "variant") {
+			resp.headers["Vary"] = "Accept-Language";
+		}
+		return resp;
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	for (int i = 0; i < 3; ++i) {
+		auto a = http_get_on(srv.port(), "/mixed?kind=plain");
+		auto b = http_get_on(srv.port(), "/mixed?kind=variant", "Accept-Language: en\r\n");
+	}
+	CHECK(hits.load() == 2);
+	srv.stop();
+}
+
+TEST_CASE(
+	"response_cache: cache hits retain elapsed freshness") {
+	std::atomic<int> hits{0};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/age", [&](conflux::http::OwnedRequest const &) {
+		++hits;
+		auto response = conflux::http::Response::text("ok");
+		response.headers["Cache-Control"] = "max-age=60";
+		response.headers["Age"] = "7";
+		return response;
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	auto first = http_get_on(srv.port(), "/age");
+	CHECK(first.find("Age: 7\r\n") != std::string::npos);
+	std::this_thread::sleep_for(std::chrono::milliseconds{1100});
+	auto hit = http_get_on(srv.port(), "/age");
+	CHECK(hit.find("Age: 8\r\n") != std::string::npos);
+	CHECK(hits.load() == 1);
+	srv.stop();
+}
+TEST_CASE(
+	"response_cache: already stale responses are not stored") {
+	std::atomic<int> hits{0};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/stale", [&](conflux::http::OwnedRequest const &) {
+		++hits;
+		auto response = conflux::http::Response::text("ok");
+		response.headers["Cache-Control"] = "max-age=60";
+		response.headers["Age"] = "60";
+		return response;
+	});
+	router.get("/old-date", [&](conflux::http::OwnedRequest const &) {
+		++hits;
+		auto response = conflux::http::Response::text("ok");
+		response.headers["Cache-Control"] = "max-age=60";
+		response.headers["Date"] = "Sun, 06 Nov 1994 08:49:37 GMT";
+		return response;
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	for (int i = 0; i < 2; ++i) {
+		auto a = http_get_on(srv.port(), "/stale");
+		auto b = http_get_on(srv.port(), "/old-date");
+	}
+	CHECK(hits.load() == 4);
+	srv.stop();
+}
+
+TEST_CASE(
+	"response_cache: concurrent hits survive variant eviction") {
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware({.max_entries = 2, .max_bytes = 4 * 1024 * 1024}));
+	router.get("/large", [](conflux::http::OwnedRequest const &req) {
+		auto response =
+			conflux::http::Response::text(std::string(256 * 1024, req.headers["x-variant"] == "a" ? 'a' : 'b'));
+		response.headers["Vary"] = "X-Variant";
+		return response;
+	});
+	router.get("/other", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("other"); });
+	auto cfg = mw_config();
+	cfg.rings = 2;
+	ScopedTestServer srv{cfg, std::move(router)};
+	auto initial = http_get_on(srv.port(), "/large", "X-Variant: a\r\n");
+	REQUIRE(extract_body(initial) == std::string(256 * 1024, 'a'));
+	std::atomic_bool valid{true};
+	std::vector<std::jthread> clients;
+	for (int i = 0; i < 4; ++i) {
+		clients.emplace_back([&, i] {
+			auto const variant = i % 2 == 0 ? "X-Variant: a\r\n" : "X-Variant: b\r\n";
+			auto const expected = std::string(256 * 1024, i % 2 == 0 ? 'a' : 'b');
+			for (int j = 0; j < 8; ++j) {
+				auto response = http_get_on(srv.port(), "/large", variant);
+				if (extract_body(response) != expected) {
+					valid.store(false);
+				}
+				auto other = http_get_on(srv.port(), "/other?key=" + std::to_string(j));
+				if (extract_body(other) != "other") {
+					valid.store(false);
+				}
+			}
+		});
+	}
+	clients.clear();
+	CHECK(valid.load());
+	srv.stop();
+}

@@ -1,9 +1,5 @@
 module;
-#include <cerrno>
 #include <memory>
-#include <poll.h>
-#include <sys/eventfd.h>
-#include <unistd.h>
 
 export module conflux.pg.pool;
 
@@ -67,35 +63,6 @@ inline std::chrono::milliseconds retry_backoff(
 }
 inline void ignore_best_effort_failure() noexcept {}
 
-struct PoolWake {
-	conflux::file_io_sync::UniqueFd fd;
-	explicit PoolWake()
-		: fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)} {
-		if (!fd) {
-			throw std::system_error{errno, std::generic_category(), "conflux.pg: eventfd"};
-		}
-	}
-	void notify() const noexcept {
-		std::uint64_t const value = 1;
-		while (::write(fd.fd(), &value, sizeof(value)) < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			if (errno != EAGAIN) {
-				std::array<char, 128> message{};
-				auto _ = std::format_to_n(
-					message.data(),
-					message.size() - 1,
-					"conflux.pg: eventfd write fd={} errno={}",
-					fd.fd(),
-					errno);
-				root::emit_carrier_diagnostic(message.data());
-			}
-			break;
-		}
-	}
-};
-
 } // namespace detail
 export struct PoolConfig {
 	ConnectParams conn{};
@@ -119,7 +86,9 @@ public:
 			, conn_{std::move(c)} {}
 		void release_() noexcept {
 			if (pool_ && conn_) {
-				pool_->return_(std::move(conn_));
+				auto pool = std::move(pool_);
+				auto *owner = pool.get();
+				owner->return_(std::move(conn_), std::move(pool));
 			}
 			pool_.reset();
 		}
@@ -172,13 +141,16 @@ private:
 	explicit Pool(
 		PoolConfig cfg)
 		: cfg_{std::move(cfg)}
-		, owner_{std::this_thread::get_id()} {}
-	void return_(std::shared_ptr<Connection> conn) noexcept;
+		, owner_{std::this_thread::get_id()} {
+		if (auto *reader = conflux::file_io::current_file_reader()) {
+			owner_lane_ = reader->owner_lane();
+		}
+	}
+	void return_(std::shared_ptr<Connection> conn, std::shared_ptr<Pool> keep_alive) noexcept;
 	void try_dispatch_waiters_();
 	void grow_if_needed_();
 	void start_connection_(std::shared_ptr<root::TaskSource<Lease>> src = {});
 	void remove_waiter_(std::shared_ptr<Waiter> const &waiter) noexcept;
-	[[nodiscard]] bool arm_owner_wake_(conflux::file_io::FileReader &reader);
 	void cancel_waiter_(std::shared_ptr<Waiter> const &waiter) noexcept;
 	void cancel_waiter_timeout_(std::shared_ptr<Waiter> const &waiter) noexcept;
 	void dispatch_lease_(
@@ -189,8 +161,7 @@ private:
 	std::thread::id owner_{};
 	std::vector<std::shared_ptr<Connection>> idle_{};
 	std::list<std::shared_ptr<Waiter>> waiters_{};
-	std::shared_ptr<detail::PoolWake> wake_{std::make_shared<detail::PoolWake>()};
-	bool wake_armed_{false};
+	std::shared_ptr<conflux::work::RingLane> owner_lane_{};
 	bool dispatching_{false};
 	std::atomic_size_t total_{0};
 	bool closed_{false};
@@ -319,6 +290,10 @@ root::Task<Pool::Lease> Pool::acquire() {
 	}
 	if (!waiters_.empty()) {
 		try_dispatch_waiters_();
+		if (closed_) {
+			auto _ = shared_src->try_set_exception(std::make_exception_ptr(PgError{"conflux.pg: pool closed"}));
+			return std::move(task);
+		}
 	}
 	if (!idle_.empty()) {
 		auto conn = std::move(idle_.back());
@@ -344,12 +319,7 @@ root::Task<Pool::Lease> Pool::acquire() {
 	waiter->reader = reader;
 	waiter->position = waiters_.insert(waiters_.end(), waiter);
 	waiter->queued = true;
-	if (!arm_owner_wake_(*reader)) {
-		remove_waiter_(waiter);
-		auto _ =
-			shared_src->try_set_exception(std::make_exception_ptr(PgError{"conflux.pg: acquire owner wake SQ full"}));
-		return std::move(task);
-	}
+	owner_lane_ = reader->owner_lane();
 	std::weak_ptr<Pool> const weak_pool{shared_from_this()};
 	std::weak_ptr<Waiter> const weak_waiter{waiter};
 	if (cfg_.acquire_timeout.count() > 0) {
@@ -383,30 +353,47 @@ root::Task<Pool::Lease> Pool::acquire() {
 		}(weak_pool, waiter, std::move(armed.task))
 																									  .detach();
 	}
-	auto wake = wake_;
-	auto _ =
-		shared_src->install_cancel_hook([weak_pool, weak_waiter, wake, owner = owner_](root::CancelReason) noexcept {
-			if (auto waiter = weak_waiter.lock()) {
-				waiter->cancel_requested.store(true, std::memory_order_release);
-				if (std::this_thread::get_id() == owner) {
-					if (auto pool = weak_pool.lock()) {
-						pool->cancel_waiter_(waiter);
-					}
-				} else {
-					wake->notify();
+	auto _ = shared_src->install_cancel_hook([weak_pool, weak_waiter, lane = owner_lane_](root::CancelReason) noexcept {
+		if (auto waiter = weak_waiter.lock()) {
+			waiter->cancel_requested.store(true, std::memory_order_release);
+			bool const queued = lane->enqueue([weak_pool, waiter] {
+				if (auto pool = weak_pool.lock()) {
+					pool->cancel_waiter_(waiter);
 				}
+			});
+			if (!queued) {
+				root::emit_carrier_diagnostic("conflux.pg: acquire cancellation owner enqueue failed");
+				std::terminate();
 			}
-		});
+		}
+	});
 	return std::move(task);
 }
 // NOLINTNEXTLINE(bugprone-exception-escape) — try-block guards the only throwing call.
 void Pool::return_(
-	std::shared_ptr<Connection> conn) noexcept {
+	std::shared_ptr<Connection> conn,
+	std::shared_ptr<Pool> keep_alive) noexcept {
 	if (std::this_thread::get_id() != owner_) {
 		if (conn) {
-			conn->close();
-			total_.fetch_sub(1, std::memory_order_acq_rel);
-			wake_->notify();
+			struct ReturnState {
+				std::shared_ptr<Pool> pool;
+				std::shared_ptr<Connection> conn;
+			};
+			auto pending = std::make_shared<ReturnState>(ReturnState{std::move(keep_alive), std::move(conn)});
+			auto lane = owner_lane_;
+			bool const queued = lane->enqueue([pending]() mutable {
+				auto self = std::move(pending->pool);
+				auto conn = std::move(pending->conn);
+				conn->close();
+				if (self.use_count() == 1) {
+					self->close();
+				}
+				self->return_(std::move(conn), self);
+			});
+			if (!queued) {
+				root::emit_carrier_diagnostic("conflux.pg: lease return owner enqueue failed");
+				std::terminate();
+			}
 		}
 		return;
 	}
@@ -433,9 +420,6 @@ void Pool::remove_waiter_(
 	}
 	waiter->queued = false;
 	waiters_.erase(waiter->position);
-	if (waiters_.empty() && wake_armed_) {
-		wake_->notify();
-	}
 }
 void Pool::cancel_waiter_(
 	std::shared_ptr<Waiter> const &waiter) noexcept {
@@ -445,62 +429,6 @@ void Pool::cancel_waiter_(
 	remove_waiter_(waiter);
 	cancel_waiter_timeout_(waiter);
 	auto _ = waiter->src->try_set_cancelled(root::work_errc::cancelled_requested);
-}
-bool Pool::arm_owner_wake_(
-	conflux::file_io::FileReader &reader) {
-	if (wake_armed_) {
-		return true;
-	}
-	std::weak_ptr<Pool> const weak_pool{shared_from_this()};
-	auto wake = wake_;
-	wake_armed_ = reader.poll_add_oneshot(
-		wake->fd.fd(),
-		POLLIN,
-		[weak_pool, wake, reader = &reader](conflux::uring::IoResult result) {
-			std::uint64_t value{};
-			ssize_t rc{};
-			do {
-				rc = ::read(wake->fd.fd(), &value, sizeof(value));
-			} while (rc < 0 && errno == EINTR);
-			int const read_error = rc < 0 ? errno : 0;
-			auto pool = weak_pool.lock();
-			if (!pool) {
-				return;
-			}
-			pool->wake_armed_ = false;
-			if (result.res < 0 || (rc < 0 && read_error != EAGAIN)) {
-				std::array<char, 160> message{};
-				auto _ = std::format_to_n(
-					message.data(),
-					message.size() - 1,
-					"conflux.pg: owner wake fd={} cqe={} read_errno={}",
-					wake->fd.fd(),
-					result.res,
-					read_error);
-				root::emit_carrier_diagnostic(message.data());
-				pool->close();
-				return;
-			}
-			std::list<std::shared_ptr<Waiter>> cancelled;
-			for (auto it = pool->waiters_.begin(); it != pool->waiters_.end();) {
-				if ((*it)->cancel_requested.load(std::memory_order_acquire)) {
-					(*it)->queued = false;
-					auto current = it++;
-					cancelled.splice(cancelled.end(), pool->waiters_, current);
-				} else {
-					++it;
-				}
-			}
-			for (auto const &waiter: cancelled) {
-				pool->cancel_waiter_(waiter);
-			}
-			pool->try_dispatch_waiters_();
-			if (!pool->waiters_.empty() && !pool->arm_owner_wake_(*reader)) {
-				root::emit_carrier_diagnostic("conflux.pg: owner wake rearm SQ full");
-				pool->close();
-			}
-		});
-	return wake_armed_;
 }
 void Pool::try_dispatch_waiters_() {
 	if (dispatching_ || closed_) {
@@ -554,6 +482,11 @@ void Pool::cancel_waiter_timeout_(
 }
 void Pool::start_connection_(
 	std::shared_ptr<root::TaskSource<Lease>> src) {
+	if (!owner_lane_) {
+		if (auto *reader = conflux::file_io::current_file_reader()) {
+			owner_lane_ = reader->owner_lane();
+		}
+	}
 	auto task = Connection::connect(cfg_.conn);
 	if (!src && task.control().ready()) {
 		auto conn = root::join_ready(std::move(task)).value();

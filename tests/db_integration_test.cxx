@@ -718,6 +718,10 @@ TEST_CASE(
 
 	std::jthread off_owner_drop{[lease = std::move(held)]() mutable { lease.reset(); }};
 	off_owner_drop.join();
+	conflux::file_io::block_on(
+		fx->reader,
+		fx->reader.async_timeout(std::chrono::milliseconds{1}),
+		std::chrono::seconds{1});
 
 	CHECK(pool->total() == 0);
 	CHECK(pool->idle() == 0);
@@ -1057,13 +1061,18 @@ TEST_CASE(
 	auto conn = connect_or_skip(*fx, *ci);
 
 	QueryOptions const opts{.deadline = std::chrono::milliseconds{200}};
-	try {
-		(void)conflux::file_io::block_on(
-			fx->reader,
-			conn->query("SELECT pg_sleep(10)", Params{}, opts),
-			std::chrono::seconds{30});
-		FAIL("expected deadline cancellation");
-	} catch (PgError const &e) { CHECK(e.sqlstate == "57014"); }
+	auto observed = [](Task<Result> query, std::thread::id owner) -> Task<bool> {
+		try {
+			auto result = co_await std::move(query);
+			co_return false;
+		} catch (PgError const &error) {
+			if (error.sqlstate != "57014") {
+				throw;
+			}
+			co_return std::this_thread::get_id() == owner;
+		}
+	}(conn->query("SELECT pg_sleep(10)", Params{}, opts), std::this_thread::get_id());
+	CHECK(conflux::file_io::block_on(fx->reader, std::move(observed), std::chrono::seconds{30}));
 }
 
 TEST_CASE(
@@ -1222,22 +1231,17 @@ TEST_CASE(
 		REQUIRE(pending.control().ready());
 		CHECK_THROWS_AS(conflux::work::root::join_ready(std::move(pending)).value(), PgError);
 	}
-	SECTION("only the wake poll fits") {
-		while (::io_uring_sq_space_left(&fx->ring) > 1) {
-			auto *sqe = ::io_uring_get_sqe(&fx->ring);
-			REQUIRE(sqe != nullptr);
+	SECTION("cancellation wake works with a full submission queue") {
+		auto pending = pool->acquire();
+		while (auto *sqe = ::io_uring_get_sqe(&fx->ring)) {
 			::io_uring_prep_nop(sqe);
 			::io_uring_sqe_set_data64(sqe, std::numeric_limits<std::uint64_t>::max());
 		}
-		auto pending = pool->acquire();
-		REQUIRE(pending.control().ready());
-		try {
-			auto _ = conflux::work::root::join_ready(std::move(pending)).value();
-			FAIL("expected timer setup failure");
-		} catch (PgError const &error) {
-			CHECK(std::string_view{error.what()}.find("timer failed") != std::string_view::npos);
-		}
+		auto control = pending.control();
+		std::jthread cancel{[control]() mutable { auto _ = control.request_cancel(); }};
+		cancel.join();
 		REQUIRE(::io_uring_submit(&fx->ring) >= 0);
+		CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, std::move(pending), std::chrono::seconds{1}), Cancelled);
 		while (fx->completions.pending() != 0) {
 			conflux::file_io::block_on(
 				fx->reader,
@@ -1245,6 +1249,7 @@ TEST_CASE(
 				std::chrono::seconds{1});
 		}
 	}
+
 	pool->close();
 }
 
@@ -1373,5 +1378,157 @@ TEST_CASE(
 			fx->reader,
 			fx->reader.async_timeout(std::chrono::milliseconds{1}),
 			std::chrono::seconds{1});
+	}
+}
+
+TEST_CASE(
+	"db: cancellation bursts preserve pool capacity",
+	"[db][integration][pressure]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = RingFixture::make(8);
+	REQUIRE(fx);
+	conflux::file_io::CurrentFileReaderScope scope{&fx->reader};
+	auto pool = Pool::create(
+		PoolConfig{
+			.conn = {.conninfo = *ci},
+			.min_connections = 0,
+			.max_connections = 1,
+			.acquire_timeout = std::chrono::milliseconds{500}});
+	auto held = conflux::file_io::block_on(fx->reader, pool->acquire(), std::chrono::seconds{5});
+	std::vector<Task<Pool::Lease>> tasks;
+	for (int i = 0; i < 9; ++i) {
+		tasks.push_back(pool->acquire());
+		REQUIRE(::io_uring_submit(&fx->ring) >= 0);
+	}
+	std::jthread cancel{[&] {
+		for (std::size_t i = 0; i < 8; ++i) {
+			auto control = tasks[i].control();
+			auto _ = control.request_cancel();
+		}
+	}};
+	cancel.join();
+	conflux::file_io::block_on(
+		fx->reader,
+		fx->reader.async_timeout(std::chrono::milliseconds{10}),
+		std::chrono::seconds{1});
+	for (std::size_t i = 0; i < 8; ++i) {
+		REQUIRE(tasks[i].control().ready());
+		CHECK_THROWS_AS(
+			conflux::work::root::join_ready(std::move(tasks[i])).value(),
+			conflux::work::root::CancelledError);
+	}
+	CHECK_FALSE(tasks.back().control().ready());
+	held = Pool::Lease{};
+	auto lease = conflux::file_io::block_on(fx->reader, std::move(tasks.back()), std::chrono::seconds{1});
+	CHECK(static_cast<bool>(lease));
+	pool->close();
+	while (fx->completions.pending() != 0) {
+		conflux::file_io::block_on(
+			fx->reader,
+			fx->reader.async_timeout(std::chrono::milliseconds{10}),
+			std::chrono::seconds{2});
+	}
+}
+TEST_CASE(
+	"db: last foreign lease destroys pool on owner",
+	"[db][integration][pressure]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope scope{&fx->reader};
+	auto pool = Pool::create(PoolConfig{.conn = {.conninfo = *ci}, .min_connections = 0, .max_connections = 1});
+	auto held = conflux::file_io::block_on(fx->reader, pool->acquire(), std::chrono::seconds{5});
+	auto observed = [](Task<Pool::Lease> pending, std::thread::id owner) -> Task<bool> {
+		try {
+			auto lease = co_await std::move(pending);
+			co_return false;
+		} catch (conflux::work::root::CancelledError const &) { co_return std::this_thread::get_id() == owner; }
+	}(pool->acquire(), std::this_thread::get_id());
+	pool.reset();
+	std::jthread drop{[lease = std::move(held)]() mutable { lease = Pool::Lease{}; }};
+	SECTION("producer finishes before the owner pumps") {
+		drop.join();
+	}
+	SECTION("owner pumps concurrently with the producer") {}
+	CHECK_FALSE(observed.control().ready());
+	CHECK(conflux::file_io::block_on(fx->reader, std::move(observed), std::chrono::seconds{1}));
+	if (drop.joinable()) {
+		drop.join();
+	}
+	while (fx->completions.pending() != 0) {
+		conflux::file_io::block_on(
+			fx->reader,
+			fx->reader.async_timeout(std::chrono::milliseconds{10}),
+			std::chrono::seconds{2});
+	}
+}
+TEST_CASE(
+	"db: acquire rechecks close after inline waiter completion",
+	"[db][integration][pressure]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope scope{&fx->reader};
+	int acquisitions = 0;
+	auto [hook_task, hook_source] =
+		conflux::work::root::make_task_source<void>(conflux::work::root::SubmitOptions{.enable_cancellation = false});
+	auto pool = Pool::create(
+		PoolConfig{
+			.conn = {.conninfo = *ci},
+			.min_connections = 0,
+			.max_connections = 1,
+			.on_acquire = [&](Connection &) -> Task<void> {
+				if (++acquisitions == 2) {
+					co_await std::move(hook_task);
+				}
+				co_return;
+			}});
+	auto held = conflux::file_io::block_on(fx->reader, pool->acquire(), std::chrono::seconds{5});
+	auto rejected = [](Task<Pool::Lease> pending, std::shared_ptr<Pool> pool) -> Task<bool> {
+		try {
+			auto lease = co_await std::move(pending);
+			co_return false;
+		} catch (PgError const &) {}
+		auto next = pool->acquire();
+		if (!next.control().ready()) {
+			co_return false;
+		}
+		try {
+			auto lease = conflux::work::root::join_ready(std::move(next)).value();
+			co_return false;
+		} catch (PgError const &) { co_return true; }
+	}(pool->acquire(), pool);
+	auto pending = pool->acquire();
+	auto control = pending.control();
+	auto closer = [](Task<Pool::Lease> pending, std::shared_ptr<Pool> pool) -> Task<void> {
+		try {
+			auto lease = co_await std::move(pending);
+		} catch (conflux::work::root::CancelledError const &) { pool->close(); }
+		co_return;
+	}(std::move(pending), pool);
+	std::jthread cancel{[control]() mutable { auto _ = control.request_cancel(); }};
+	cancel.join();
+	held = Pool::Lease{};
+	auto _ = hook_source.try_set_exception(std::make_exception_ptr(PgError{"acquire hook failure"}));
+	REQUIRE(rejected.control().ready());
+	CHECK(conflux::work::root::join_ready(std::move(rejected)).value());
+	REQUIRE(closer.control().ready());
+	conflux::work::root::join_ready(std::move(closer)).value();
+	conflux::file_io::block_on(
+		fx->reader,
+		fx->reader.async_timeout(std::chrono::milliseconds{1}),
+		std::chrono::seconds{1});
+	while (fx->completions.pending() != 0) {
+		conflux::file_io::block_on(
+			fx->reader,
+			fx->reader.async_timeout(std::chrono::milliseconds{10}),
+			std::chrono::seconds{2});
 	}
 }

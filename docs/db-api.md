@@ -46,6 +46,9 @@ struct QueryOptions {
 ```
 
 `deadline == nullopt` or `deadline <= 0` means no per-query deadline.
+Deadline cancellation runs blocking libpq cancellation on a worker. Cleanup and
+public task completion run together on the reader's owner lane, so awaiting
+code can issue the next query or roll back a transaction on that same lane.
 
 ### `Connection`
 
@@ -329,6 +332,13 @@ public:
 ```
 
 `Lease` is move-only. The destructor returns the connection to the pool; do not use the connection after the `Lease` is destroyed.
+Dropping a lease on another thread queues connection disposal and capacity
+release on the owning reader's lane. The queued job retains the pool, including
+when the lease held its final reference. Keep pumping that ring until these
+returns and pending acquisitions complete before destroying its reader.
+A rejected owner handoff for lease destruction, queued-acquire cancellation,
+or query-deadline cleanup terminates after emitting a diagnostic, because
+completing that cleanup off-owner is unsafe.
 
 `acquire()` suspends until a connection is available or `acquire_timeout`
 elapses. Pool closed, off-owner acquire, connection failure, and acquire timeout

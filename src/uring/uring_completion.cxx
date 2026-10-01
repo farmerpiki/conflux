@@ -22,6 +22,7 @@ class CompletionTable {
 		single,
 		multishot,
 		zc_send,
+		notification,
 	};
 	struct Slot {
 		std::uint32_t gen{0};
@@ -33,6 +34,7 @@ class CompletionTable {
 	};
 	std::vector<Slot> slots_{};
 	std::vector<std::uint32_t> free_{};
+	std::size_t notifications_{};
 
 public:
 	explicit CompletionTable(
@@ -78,6 +80,29 @@ public:
 		slots_[slot].mode = SlotMode::zc_send;
 		return {slot, gen};
 	}
+	[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> reserve_notification(
+		CompletionFn fn) {
+		auto [slot, gen] = reserve(std::move(fn));
+		slots_[slot].mode = SlotMode::notification;
+		++notifications_;
+		return {slot, gen};
+	}
+	void release_notification(
+		std::uint32_t slot,
+		std::uint32_t gen) noexcept {
+		if (slot >= slots_.size()) {
+			return;
+		}
+		auto &s = slots_[slot];
+		if (!s.in_use || s.gen != gen || s.mode != SlotMode::notification) {
+			return;
+		}
+		s.fn = {};
+		s.in_use = false;
+		++s.gen;
+		--notifications_;
+		free_.push_back(slot);
+	}
 	void dispatch(
 		// NOLINT(bugprone-exception-escape) — callbacks are noexcept by contract
 		std::uint32_t slot,
@@ -89,6 +114,16 @@ public:
 		}
 		auto &s = slots_[slot];
 		if (!s.in_use || s.gen != gen) {
+			return;
+		}
+		if (s.mode == SlotMode::notification) {
+			auto fn = std::move(s.fn);
+			if (fn) {
+				fn(IoResult{.res = res, .flags = flags});
+			}
+			if (slots_[slot].in_use && slots_[slot].gen == gen) {
+				slots_[slot].fn = std::move(fn);
+			}
 			return;
 		}
 		if (s.mode == SlotMode::multishot && res >= 0 && flags.any(conflux::uring::cqe_flags::more)) {
@@ -134,7 +169,7 @@ public:
 		std::uint32_t const n = static_cast<std::uint32_t>(slots_.size()); // cache before callbacks can grow slots_
 		for (std::uint32_t slot = 0; slot < n; ++slot) {
 			auto &s = slots_[slot];
-			if (!s.in_use) {
+			if (!s.in_use || s.mode == SlotMode::notification) {
 				continue;
 			}
 			auto fn = std::move(s.fn);
@@ -151,7 +186,7 @@ public:
 		}
 		return true;
 	}
-	[[nodiscard]] std::size_t pending() const noexcept { return slots_.size() - free_.size(); }
+	[[nodiscard]] std::size_t pending() const noexcept { return slots_.size() - free_.size() - notifications_; }
 };
 
 } // namespace conflux::uring

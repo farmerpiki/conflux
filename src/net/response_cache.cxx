@@ -29,73 +29,94 @@ struct ResponseCacheOptions {
 // Internal cache entry type (not exported; module-scope to avoid GCC TU-local error).
 struct RespCacheEntry {
 	conflux::http::Response resp;
+	std::string base_key;
+	std::shared_ptr<std::vector<std::string> const> vary;
+	std::chrono::steady_clock::time_point stored_at;
 	std::chrono::steady_clock::time_point expires;
+	std::chrono::seconds initial_age{};
 };
 
-// LRU cache: module-scope (not exported, not anonymous-namespace).
 class RespLruCache {
+	struct Variants {
+		std::shared_ptr<std::vector<std::string> const> headers;
+		std::size_t entries{};
+	};
+
 public:
 	explicit RespLruCache(
 		std::size_t max_entries,
 		std::size_t max_bytes)
 		: max_(max_entries)
 		, max_bytes_(max_bytes)
-		, entries_(std::max<std::size_t>(max_entries, 1))
-		, path_vary_(std::max<std::size_t>(max_entries, 1)) {}
-	// Returns pointer to cached entry (nullptr if absent or expired).
-	RespCacheEntry const *get(
+		, entries_(std::max<std::size_t>(max_entries, 1)) {}
+	std::shared_ptr<RespCacheEntry const> get(
 		std::string_view key) {
 		auto *entry = entries_.find(key);
 		if (entry == nullptr) {
-			return nullptr;
+			return {};
 		}
-		if (std::chrono::steady_clock::now() < entry->expires) {
-			return entry;
+		if (std::chrono::steady_clock::now() < (*entry)->expires) {
+			return *entry;
 		}
-		total_bytes_ -= entry->resp.text_body().size();
-		(void)entries_.erase(key);
-		return nullptr;
+		forget_(**entry);
+		auto _ = entries_.erase(key);
+		return {};
 	}
 	[[nodiscard]] bool put(
 		std::string_view key,
-		RespCacheEntry entry) {
+		std::shared_ptr<RespCacheEntry const> entry) {
 		if (max_ == 0) {
 			return false;
 		}
-		std::size_t const entry_bytes = entry.resp.text_body().size();
-		if (max_bytes_ > 0 && entry_bytes > max_bytes_) {
+		auto const bytes = entry->resp.text_body().size();
+		if (max_bytes_ > 0 && bytes > max_bytes_) {
 			return false;
 		}
-		if (auto *existing = entries_.find(key); existing != nullptr) {
-			total_bytes_ -= existing->resp.text_body().size();
-			(void)entries_.erase(key);
+		if (auto it = variants_.find(entry->base_key); it != variants_.end() && *it->second.headers != *entry->vary) {
+			auto _ = entries_.erase_if([&](std::string_view, auto const &old) {
+				if (old->base_key != entry->base_key) {
+					return false;
+				}
+				forget_(*old);
+				return true;
+			});
 		}
-		while ((max_bytes_ > 0 && total_bytes_ + entry_bytes > max_bytes_) || entries_.size() >= max_) {
-			if (!entries_.evict_lru(
-					[this](std::string_view, RespCacheEntry &old) { total_bytes_ -= old.resp.text_body().size(); })) {
+		if (auto *old = entries_.find(key)) {
+			forget_(**old);
+			auto _ = entries_.erase(key);
+		}
+		while ((max_bytes_ > 0 && bytes > max_bytes_ - total_bytes_) || entries_.size() >= max_) {
+			if (!entries_.evict_lru([this](std::string_view, auto const &old) { forget_(*old); })) {
 				return false;
 			}
 		}
-		total_bytes_ += entry_bytes;
-		(void)entries_.insert_or_assign(key, std::move(entry));
+		auto [group, inserted] = variants_.try_emplace(entry->base_key, Variants{entry->vary, 0});
+		auto _ = inserted;
+		auto stored = entries_.insert_or_assign(key, std::move(entry));
+		++group->second.entries;
+		total_bytes_ += (*stored)->resp.text_body().size();
 		return true;
 	}
-	[[nodiscard]] std::vector<std::string> const *vary_for(
-		std::string_view path) {
-		return path_vary_.find(path);
-	}
-	void set_vary(
-		std::string_view path,
-		std::vector<std::string> headers) {
-		auto _ = path_vary_.insert_or_assign(path, std::move(headers));
+	[[nodiscard]] std::shared_ptr<std::vector<std::string> const> vary_for(
+		std::string_view base_key) const {
+		auto it = variants_.find(base_key);
+		return it == variants_.end() ? nullptr : it->second.headers;
 	}
 
 private:
+	void forget_(
+		RespCacheEntry const &entry) noexcept {
+		total_bytes_ -= entry.resp.text_body().size();
+		auto it = variants_.find(entry.base_key);
+		if (it != variants_.end() && --it->second.entries == 0) {
+			variants_.erase(it);
+		}
+	}
 	std::size_t max_;
 	std::size_t max_bytes_;
-	std::size_t total_bytes_{0};
-	conflux::support::StringLruMap<RespCacheEntry> entries_;
-	conflux::support::StringLruMap<std::vector<std::string>> path_vary_;
+	std::size_t total_bytes_{};
+	conflux::support::StringLruMap<std::shared_ptr<RespCacheEntry const>> entries_;
+	conflux::support::TransparentStringMap<Variants> variants_;
 };
 namespace response_cache_detail {
 
@@ -156,56 +177,114 @@ void append_len_field(
 	out.append(buf.data(), static_cast<std::size_t>(ptr - buf.data()));
 	out.push_back(':');
 }
-std::string build_cache_key(
-	std::string_view path,
-	conflux::http::HttpFieldsView const &query,
+std::size_t field_size(
+	std::size_t size) noexcept {
+	std::size_t digits = 1;
+	for (auto remaining = size; remaining >= 10; remaining /= 10) {
+		++digits;
+	}
+	return size + digits + 1;
+}
+std::string build_base_key(
+	conflux::http::RequestView const &req) {
+	auto const host = req.headers["host"];
+	std::string key;
+	key.reserve(2 + field_size(host.size()) + field_size(req.path.size()) + req.query_string.size());
+	key.push_back('b');
+	key.push_back(req.is_tls ? 's' : 'h');
+	append_len_field(key, host.size());
+	key.append(host);
+	append_len_field(key, req.path.size());
+	key.append(req.path);
+	key.append(req.query_string);
+	return key;
+}
+std::string build_variant_key(
+	std::string_view base,
 	std::span<std::string const> vary,
-	conflux::http::HttpFieldsView const &req_headers) {
-	if (query.empty() && vary.empty()) {
-		std::string key;
-		key.reserve(path.size() + 1);
-		key.push_back('p');
-		key.append(path.data(), path.size());
-		return key;
+	HttpFieldsView const &headers) {
+	std::size_t capacity = 1 + field_size(base.size()) + field_size(vary.size()) - vary.size();
+	for (auto const &name: vary) {
+		capacity += field_size(name.size()) + field_size(headers[name].size());
 	}
-	auto const field_size = [](std::size_t size) noexcept {
-		std::size_t digits = 1;
-		for (auto remaining = size; remaining >= 10; remaining /= 10) {
-			++digits;
-		}
-		return size + digits + 1;
-	};
-	std::size_t capacity = 1 + field_size(path.size());
-	capacity += field_size(query.size()) - query.size();
-	capacity += field_size(vary.size()) - vary.size();
-	for (auto const &[name, value]: query) {
-		capacity += field_size(name.size()) + field_size(value.size());
-	}
-	for (auto const &h: vary) {
-		capacity += field_size(h.size()) + field_size(req_headers[h].size());
-	}
-
 	std::string key;
 	key.reserve(capacity);
 	key.push_back('v');
-	append_len_field(key, path.size());
-	key.append(path.data(), path.size());
-	append_len_field(key, query.size());
-	for (auto const &[name, value]: query) {
-		append_len_field(key, name.size());
-		key.append(name.data(), name.size());
-		append_len_field(key, value.size());
-		key.append(value.data(), value.size());
-	}
+	append_len_field(key, base.size());
+	key.append(base);
 	append_len_field(key, vary.size());
-	for (auto const &h: vary) {
-		append_len_field(key, h.size());
-		key += h;
-		auto const header = req_headers[h];
-		append_len_field(key, header.size());
-		key.append(header.data(), header.size());
+	for (auto const &name: vary) {
+		append_len_field(key, name.size());
+		key.append(name);
+		auto const value = headers[name];
+		append_len_field(key, value.size());
+		key.append(value);
 	}
 	return key;
+}
+std::optional<std::chrono::seconds> initial_age(
+	HttpFields const &headers) {
+	using namespace std::chrono;
+	seconds age{};
+	auto const age_header = headers["Age"];
+	if (!age_header.empty()) {
+		seconds::rep value{};
+		auto [end, error] = std::from_chars(age_header.data(), age_header.data() + age_header.size(), value);
+		if (error != std::errc{} || end != age_header.data() + age_header.size() || value < 0) {
+			return {};
+		}
+		age = seconds{value};
+	}
+	auto const date = headers["Date"];
+	if (date.empty()) {
+		return age;
+	}
+	if (date.size() != 29
+		|| date.substr(3, 2) != ", "
+		|| date[7] != ' '
+		|| date[11] != ' '
+		|| date[16] != ' '
+		|| date[19] != ':'
+		|| date[22] != ':'
+		|| date.substr(25) != " GMT") {
+		return {};
+	}
+	constexpr std::array<std::string_view, 12>
+		months{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+	auto month_it = std::ranges::find(months, date.substr(8, 3));
+	std::array<int, 5> fields{};
+	constexpr std::array<std::pair<std::size_t, std::size_t>, 5> ranges{
+		{{5, 2}, {12, 4}, {17, 2}, {20, 2}, {23, 2}}
+    };
+	for (std::size_t i = 0; i < fields.size(); ++i) {
+		auto const part = date.substr(ranges[i].first, ranges[i].second);
+		auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), fields[i]);
+		if (error != std::errc{} || end != part.data() + part.size()) {
+			return {};
+		}
+	}
+	if (month_it == months.end()
+		|| fields[0] < 1
+		|| fields[0] > 31
+		|| fields[1] < 1
+		|| fields[1] > 9999
+		|| fields[2] < 0
+		|| fields[2] > 23
+		|| fields[3] < 0
+		|| fields[3] > 59
+		|| fields[4] < 0
+		|| fields[4] > 59) {
+		return {};
+	}
+	year_month_day const calendar{
+		year{fields[1]},
+		month{static_cast<unsigned>(month_it - months.begin()) + 1},
+		day{static_cast<unsigned>(fields[0])}};
+	if (!calendar.ok()) {
+		return {};
+	}
+	auto const timestamp = sys_days{calendar} + hours{fields[2]} + minutes{fields[3]} + seconds{fields[4]};
+	return std::max(age, std::max(seconds{0}, floor<seconds>(system_clock::now()) - timestamp));
 }
 
 } // namespace response_cache_detail
@@ -233,22 +312,36 @@ Router::Middleware response_cache_middleware(
 			return next(req);
 		}
 
-		std::string_view const path{req.path};
-
+		auto const base_key = response_cache_detail::build_base_key(req);
+		std::shared_ptr<RespCacheEntry const> entry;
+		std::shared_ptr<std::vector<std::string> const> vary;
 		{
-			std::scoped_lock const lk{*mtx};
-			auto const *vary = cache->vary_for(path);
-			std::span<std::string const> const vary_headers =
-				vary ? std::span<std::string const>{*vary} : std::span<std::string const>{};
-			auto const lookup_key = response_cache_detail::build_cache_key(path, req.query, vary_headers, req.headers);
-			auto const *entry = cache->get(lookup_key);
-			if (entry != nullptr) {
-				auto resp = entry->resp;
-				if (is_head) {
-					resp.head_only = true;
-				}
-				return resp;
+			std::scoped_lock const lock{*mtx};
+			entry = cache->get(base_key);
+			if (!entry) {
+				vary = cache->vary_for(base_key);
 			}
+		}
+		if (!entry && vary && !vary->empty()) {
+			auto const key = response_cache_detail::build_variant_key(base_key, *vary, req.headers);
+			std::scoped_lock const lock{*mtx};
+			entry = cache->get(key);
+		}
+		if (entry) {
+			auto resp = entry->resp;
+			auto const resident_age =
+				std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - entry->stored_at);
+			std::array<char, 20> age_buffer{};
+			auto const [end, error] = std::to_chars(
+				age_buffer.data(),
+				age_buffer.data() + age_buffer.size(),
+				(entry->initial_age + resident_age).count());
+			auto _ = error;
+			resp.headers["Age"] = std::string{age_buffer.data(), end};
+			if (is_head) {
+				resp.head_only = true;
+			}
+			return resp;
 		}
 
 		auto resp = next(req);
@@ -289,12 +382,26 @@ Router::Middleware response_cache_middleware(
 			ttl = opts.default_ttl;
 		}
 
+		auto const age = response_cache_detail::initial_age(std::as_const(resp.headers));
+		if (!age || ttl <= *age) {
+			return resp;
+		}
+		auto const stored_at = std::chrono::steady_clock::now();
+		ttl = std::min(
+			ttl - *age,
+			std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::time_point::max() - stored_at));
+		auto store_key =
+			vary_list.empty() ? base_key : response_cache_detail::build_variant_key(base_key, vary_list, req.headers);
+		auto stored = std::make_shared<RespCacheEntry const>(RespCacheEntry{
+			.resp = resp,
+			.base_key = base_key,
+			.vary = std::make_shared<std::vector<std::string> const>(std::move(vary_list)),
+			.stored_at = stored_at,
+			.expires = stored_at + ttl,
+			.initial_age = *age});
 		{
-			std::scoped_lock const lk{*mtx};
-			auto store_key = response_cache_detail::build_cache_key(path, req.query, vary_list, req.headers);
-			if (cache->put(store_key, {.resp = resp, .expires = std::chrono::steady_clock::now() + ttl})) {
-				cache->set_vary(path, vary_list);
-			}
+			std::scoped_lock const lock{*mtx};
+			auto _ = cache->put(store_key, std::move(stored));
 		}
 		return resp;
 	};

@@ -64,6 +64,17 @@ HTTP lifecycle tests; configuration defaults live in `tests/config_test.cxx`.
   coverage verifies incomplete-header `header_timeout` and incomplete-body
   `body_timeout` rejection responses.
 
+## Response cache isolation and freshness
+
+`tests/http_response_cache_e2e.cxx` covers host isolation, exact raw query
+identity, delimiter-bearing keys, and query-specific `Vary` rules. Cache keys
+include the request's TLS scheme, Host authority, path, and raw query. Variant
+metadata belongs to that complete request identity and is removed with its last
+cached response. Hits retain elapsed freshness through `Age`, including the
+origin's supplied age and apparent age from `Date`; already stale responses
+are not stored. Cached responses are immutable snapshots, so body copies run
+outside the shared LRU mutex and remain valid across eviction.
+
 ## Maintenance rule
 
 When changing HTTP parser behavior, add the smallest raw-wire request here first,

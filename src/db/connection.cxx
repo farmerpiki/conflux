@@ -284,9 +284,10 @@ private:
 	Connection(
 		PGConnPtr conn,
 		conflux::file_io::FileReader *reader,
-		std::shared_ptr<WorkPool> cancel_pool) noexcept
+		std::shared_ptr<WorkPool> cancel_pool)
 		: conn_{std::move(conn)}
 		, reader_{reader}
+		, owner_lane_{reader->owner_lane()}
 		, cancel_pool_{std::move(cancel_pool)}
 		, owner_{std::this_thread::get_id()} {}
 	void enqueue_job_(std::function<void()> job);
@@ -333,13 +334,11 @@ private:
 	}
 	void op_done_();
 	[[nodiscard]] std::uint64_t begin_operation_() noexcept;
-	root::Task<bool> cancel_if_active_(std::uint64_t generation, WorkPool &cancel_pool);
-	root::Task<bool> cancel_if_active_(std::uint64_t generation);
-	root::Task<void> release_deadline_cancel_hold_() noexcept;
 	void deadline_cancel_done_() noexcept;
 
 	PGConnPtr conn_;
 	conflux::file_io::FileReader *reader_{nullptr};
+	std::shared_ptr<conflux::work::RingLane> owner_lane_{};
 	std::shared_ptr<WorkPool> cancel_pool_{};
 	std::thread::id owner_{};
 	bool closed_{false};
@@ -586,40 +585,6 @@ std::uint64_t Connection::begin_operation_() noexcept {
 	}
 	active_operation_generation_.store(next, std::memory_order_release);
 	return next;
-}
-root::Task<bool> Connection::cancel_if_active_(
-	std::uint64_t generation,
-	WorkPool &wpool) {
-	auto expected = generation;
-	if (!active_operation_generation_.compare_exchange_strong(
-			expected,
-			kCancellingOperationGeneration,
-			std::memory_order_acq_rel,
-			std::memory_order_acquire)) {
-		co_return false;
-	}
-	deadline_cancel_holds_.fetch_add(1, std::memory_order_acq_rel);
-	try {
-		auto cancel = cancel_inflight(wpool);
-		co_await std::move(cancel);
-	} catch (...) {} // NOLINT(bugprone-empty-catch): deadline cancellation cleanup is best effort.
-	co_await release_deadline_cancel_hold_();
-	co_return true;
-}
-root::Task<bool> Connection::cancel_if_active_(
-	std::uint64_t generation) {
-	if (cancel_pool_ == nullptr) {
-		cancel_pool_ = detail::make_default_cancel_pool();
-	}
-	co_return co_await cancel_if_active_(generation, *cancel_pool_);
-}
-root::Task<void> Connection::release_deadline_cancel_hold_() noexcept {
-	if (reader_ != nullptr) {
-		try {
-			co_await reader_->async_timeout(std::chrono::milliseconds{0});
-		} catch (...) {} // NOLINT(bugprone-empty-catch): fallback below still releases the hold.
-	}
-	deadline_cancel_done_();
 }
 void Connection::deadline_cancel_done_() noexcept {
 	auto const prev = deadline_cancel_holds_.fetch_sub(1, std::memory_order_acq_rel);
@@ -913,8 +878,7 @@ void Connection::after_send_drive_flush_(
 			return;
 		}
 		if (r.res < 0) {
-			auto error =
-				std::make_exception_ptr(PgError{std::format("conflux.pg: poll write: {}", strerror(-r.res))});
+			auto error = std::make_exception_ptr(PgError{std::format("conflux.pg: poll write: {}", strerror(-r.res))});
 			self->op_done_();
 			auto _ = dst->try_set_exception(std::move(error));
 			return;
@@ -998,8 +962,7 @@ void Connection::drive_consume_loop_(
 			return;
 		}
 		if (r.res < 0) {
-			auto error =
-				std::make_exception_ptr(PgError{std::format("conflux.pg: poll read: {}", strerror(-r.res))});
+			auto error = std::make_exception_ptr(PgError{std::format("conflux.pg: poll read: {}", strerror(-r.res))});
 			self->op_done_();
 			auto _ = dst->try_set_exception(std::move(error));
 			return;
@@ -1084,11 +1047,29 @@ root::Task<Result> Connection::query(
 			   root::Task<void> tt) -> root::Task<void> {
 				try {
 					co_await std::move(tt);
-					auto keep_alive = std::move(s);
-					auto cancel = keep_alive->cancel_if_active_(operation_generation);
-					if (co_await std::move(cancel)) {
-						[[maybe_unused]] auto const committed = src->try_set_exception(
+					auto expected = operation_generation;
+					if (!s->active_operation_generation_.compare_exchange_strong(
+							expected,
+							kCancellingOperationGeneration,
+							std::memory_order_acq_rel,
+							std::memory_order_acquire)) {
+						co_return;
+					}
+					s->deadline_cancel_holds_.fetch_add(1, std::memory_order_acq_rel);
+					try {
+						co_await s->cancel_inflight();
+					} catch (...) { root::emit_carrier_diagnostic("conflux.pg: deadline cancellation failed"); }
+					auto lane = s->owner_lane_;
+					auto pending = std::make_shared<std::shared_ptr<Connection>>(std::move(s));
+					bool const queued = lane->enqueue([pending, src] {
+						auto self = std::move(*pending);
+						self->deadline_cancel_done_();
+						auto _ = src->try_set_exception(
 							std::make_exception_ptr(PgError{"conflux.pg: query deadline exceeded", "57014"}));
+					});
+					if (!queued) {
+						root::emit_carrier_diagnostic("conflux.pg: deadline cleanup owner enqueue failed");
+						std::terminate();
 					}
 				} catch (...) {
 				} // NOLINT(bugprone-empty-catch): async cleanup is best-effort after primary error propagation.
