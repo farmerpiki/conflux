@@ -1,7 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 import std;
@@ -82,13 +84,80 @@ struct TempDir {
 
 } // namespace
 TEST_CASE(
-	"file_io_sync: conflux::file_io_sync::blocking_open_tmpfile creates writable unnamed temp",
+	"file_io_sync: temporary move assignment removes the replaced staging file",
+	"[file_io_sync][review-regression]") {
+	auto first_dir = TempDir::create();
+	auto second_dir = TempDir::create();
+	std::string source_name;
+	{
+		auto destination = conflux::file_io_sync::blocking_open_tmpfile(
+			first_dir.fd,
+			conflux::file_io_sync::TempFileOptions{.prefer_otmpfile = false});
+		auto source = conflux::file_io_sync::blocking_open_tmpfile(
+			second_dir.fd,
+			conflux::file_io_sync::TempFileOptions{.prefer_otmpfile = false});
+		REQUIRE(destination.has_value());
+		REQUIRE(source.has_value());
+		auto const replaced_name = std::string{destination->staging_name()};
+		source_name = source->staging_name();
+		*destination = std::move(*source);
+		CHECK_FALSE(first_dir.file_exists(replaced_name));
+		CHECK(second_dir.file_exists(source_name));
+		CHECK(source->staging_name().empty());
+		CHECK(source->fd() == -1);
+		auto &self = *destination;
+		*destination = std::move(self);
+		CHECK(second_dir.file_exists(source_name));
+		REQUIRE(::write(destination->fd(), "ok", 2) == 2);
+		CHECK(second_dir.read_file(source_name) == "ok");
+	}
+	CHECK_FALSE(second_dir.file_exists(source_name));
+}
+
+TEST_CASE(
+	"file_map: a FIFO without a writer is rejected without waiting",
+	"[file_io_sync][review-regression]") {
+	auto dir = TempDir::create();
+	REQUIRE(::mkfifoat(dir.fd, "pipe", 0600) == 0);
+	auto const pid = ::fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		auto result = conflux::file_map::blocking_map_file_readonly(dir.fd, "pipe");
+		::_exit(!result && result.error().code().value() == EISDIR ? 0 : 1);
+	}
+	int status = 0;
+	pid_t waited = 0;
+	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+	while ((waited = ::waitpid(pid, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+	}
+	if (waited == 0) {
+		REQUIRE(::kill(pid, SIGKILL) == 0);
+		REQUIRE(::waitpid(pid, &status, 0) == pid);
+	}
+	REQUIRE(waited == pid);
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
+}
+TEST_CASE(
+	"file_io_sync: conflux::file_io_sync::blocking_open_tmpfile follows filesystem capabilities",
 	"[file_io_sync][unit]") {
 	auto dir = TempDir::create();
+	int const probe = ::openat(dir.fd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0644);
+	bool const unnamed_supported = probe >= 0;
+	if (unnamed_supported) {
+		REQUIRE(::close(probe) == 0);
+	} else {
+		int const error = errno;
+		bool const unsupported =
+			error == EOPNOTSUPP || error == EISDIR || error == EINVAL || error == ENOSYS || error == EPERM;
+		REQUIRE(unsupported);
+	}
 	auto result = conflux::file_io_sync::blocking_open_tmpfile(dir.fd);
 	REQUIRE(result.has_value());
 	CHECK(result->fd() >= 0);
-	CHECK(result->unnamed());
+	CHECK(result->unnamed() == unnamed_supported);
+	REQUIRE(::write(result->fd(), "ok", 2) == 2);
 }
 TEST_CASE(
 	"file_io_sync: conflux::file_io_sync::blocking_write_file_atomic_at creates new file",

@@ -23,7 +23,7 @@ public:
 	TemplateWatcher(TemplateWatcher const &) = delete;
 	TemplateWatcher &operator =(TemplateWatcher const &) = delete;
 	TemplateWatcher(TemplateWatcher &&) noexcept = default;
-	TemplateWatcher &operator =(TemplateWatcher &&) noexcept = default;
+	TemplateWatcher &operator =(TemplateWatcher &&other) noexcept;
 
 	void on_reload(std::function<void()> cb);
 	void on_reload_failed(std::function<void(TemplateBuildReport const &)> cb);
@@ -252,6 +252,15 @@ TemplateWatcher::TemplateWatcher(
 
 TemplateWatcher::~TemplateWatcher() {
 	stop();
+}
+
+TemplateWatcher &TemplateWatcher::operator =(
+	TemplateWatcher &&other) noexcept {
+	if (this != &other) {
+		stop();
+		impl_ = std::move(other.impl_);
+	}
+	return *this;
 }
 
 void TemplateWatcher::on_reload(

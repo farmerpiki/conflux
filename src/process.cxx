@@ -328,6 +328,7 @@ struct SpawnStdioPlan {
 	PipeFds in_pipe{};
 	PipeFds out_pipe{};
 	PipeFds err_pipe{};
+	std::array<OwnedFd, 3> preserved_sources{};
 	int parent_in{-1};
 	int parent_out{-1};
 	int parent_err{-1};
@@ -384,6 +385,23 @@ void close_stdio_pipes(
 		auto const err = errno;
 		close_stdio_pipes(stdio.in_pipe, stdio.out_pipe, stdio.err_pipe);
 		stdio.error = std::error_code{err, std::system_category()};
+		return stdio;
+	}
+
+	auto const sources = std::array{stdio.child_in, stdio.child_out, stdio.child_err};
+	auto const targets = std::array{&stdio.child_in, &stdio.child_out, &stdio.child_err};
+	for (std::size_t dst = 1; dst < targets.size(); ++dst) {
+		int const src = sources[dst];
+		auto const source_index = static_cast<std::size_t>(src);
+		if (src >= 0 && source_index < dst && sources[source_index] != -1 && sources[source_index] != src) {
+			int const copy = ::fcntl(src, F_DUPFD_CLOEXEC, 3);
+			if (copy < 0) {
+				stdio.error = std::error_code{errno, std::system_category()};
+				return stdio;
+			}
+			stdio.preserved_sources[dst].reset(copy);
+			*targets[dst] = copy;
+		}
 	}
 
 	return stdio;

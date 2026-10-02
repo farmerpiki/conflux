@@ -11,6 +11,15 @@ import conflux.json;
 
 namespace templates = conflux::templates;
 using namespace templates;
+
+TEST_CASE(
+	"template: min filter selects an element",
+	"[template][review-regression]") {
+	auto env = Environment{"/nonexistent"};
+	CHECK(env.render_string("{{ values | min }}", R"({"values":[3,1,2]})") == "1");
+	CHECK(env.render_string("{{ values | min }}", R"({"values":["z","a","m"]})") == "a");
+	CHECK(env.render_string("{{ values | min }}", R"({"values":[]})").empty());
+}
 static Environment make_env() {
 	return Environment{"/nonexistent"};
 }

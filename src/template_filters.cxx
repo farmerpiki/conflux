@@ -307,7 +307,7 @@ TmplValue Environment::Impl::apply_filter(
 	if (name == "last") {
 		return apply_last_filter(val);
 	}
-	if (name == "std::min") {
+	if (name == "min") {
 		return apply_min_filter(val);
 	}
 	if (name == "list") {

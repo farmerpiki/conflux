@@ -32,6 +32,42 @@ std::string drain_stdout(
 
 } // namespace
 TEST_CASE(
+	"process: stdio swaps preserve their original sources",
+	"[process][review-regression]") {
+	std::array<int, 2> first{};
+	std::array<int, 2> second{};
+	REQUIRE(::pipe2(first.data(), O_CLOEXEC) == 0);
+	REQUIRE(::pipe2(second.data(), O_CLOEXEC) == 0);
+	auto const pid = ::fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		if (::dup2(first[1], STDOUT_FILENO) < 0 || ::dup2(second[1], STDERR_FILENO) < 0) {
+			::_exit(1);
+		}
+		conflux::process::SpawnOptions opts;
+		opts.stdout_ = conflux::process::Stdio::from_fd(STDERR_FILENO);
+		opts.stderr_ = conflux::process::Stdio::from_fd(STDOUT_FILENO);
+		auto process = conflux::process::spawn("/bin/sh", {"-c", "echo out; echo err >&2"}, opts);
+		::_exit(process && process->wait() == 0 ? 0 : 1);
+	}
+	REQUIRE(::close(first[1]) == 0);
+	REQUIRE(::close(second[1]) == 0);
+	std::array<char, 32> first_output{};
+	std::array<char, 32> second_output{};
+	auto const first_size = ::read(first[0], first_output.data(), first_output.size());
+	auto const second_size = ::read(second[0], second_output.data(), second_output.size());
+	REQUIRE(::close(first[0]) == 0);
+	REQUIRE(::close(second[0]) == 0);
+	int status = 0;
+	REQUIRE(::waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+	REQUIRE(first_size >= 0);
+	REQUIRE(second_size >= 0);
+	CHECK(std::string_view{first_output.data(), static_cast<std::size_t>(first_size)} == "err\n");
+	CHECK(std::string_view{second_output.data(), static_cast<std::size_t>(second_size)} == "out\n");
+}
+TEST_CASE(
 	"process: run echo",
 	"[process]") {
 	auto result = conflux::process::run("/bin/echo", {"hello"});

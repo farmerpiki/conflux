@@ -112,8 +112,23 @@ public:
 		, unnamed_{false}
 		, staging_name_{std::move(staging_name)}
 		, parent_fd_{parent_fd} {}
-	BlockingTemporaryFile(BlockingTemporaryFile &&) noexcept = default;
-	BlockingTemporaryFile &operator =(BlockingTemporaryFile &&) noexcept = default;
+	BlockingTemporaryFile(
+		BlockingTemporaryFile &&other) noexcept
+		: fd_{std::move(other.fd_)}
+		, unnamed_{std::exchange(other.unnamed_, false)}
+		, staging_name_{std::exchange(other.staging_name_, {})}
+		, parent_fd_{std::exchange(other.parent_fd_, -1)} {}
+	BlockingTemporaryFile &operator =(
+		BlockingTemporaryFile &&other) noexcept {
+		if (this != &other) {
+			BlockingTemporaryFile replacement{std::move(other)};
+			std::swap(fd_, replacement.fd_);
+			std::swap(unnamed_, replacement.unnamed_);
+			staging_name_.swap(replacement.staging_name_);
+			std::swap(parent_fd_, replacement.parent_fd_);
+		}
+		return *this;
+	}
 	~BlockingTemporaryFile() noexcept {
 		if (!staging_name_.empty() && parent_fd_ >= 0) {
 			::unlinkat(parent_fd_, staging_name_.c_str(), 0);

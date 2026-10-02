@@ -36,7 +36,7 @@ export std::expected<MappedFileLease, FileMapError> blocking_map_file_readonly(
 	std::string_view relative,
 	std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) noexcept {
 	open_how how{};
-	how.flags = O_RDONLY | O_CLOEXEC;
+	how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
 	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
 	std::string rel{relative};
 	int const fd = static_cast<int>(::syscall(SYS_openat2, dir_fd, rel.c_str(), &how, sizeof(how)));
