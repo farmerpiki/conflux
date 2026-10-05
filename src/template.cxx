@@ -350,6 +350,7 @@ std::size_t find_top_level_char(std::string_view haystack, char needle) noexcept
 std::vector<std::pair<std::string, std::optional<TmplValue>>>
 save_scope(TmplValue const &ctx, std::span<std::string const> names);
 void restore_scope(TmplValue &ctx, std::vector<std::pair<std::string, std::optional<TmplValue>>> const &saved);
+std::partial_ordering compare_ordered_template_values(TmplValue const &left, TmplValue const &right);
 
 // ---------------------------------------------------------------------------
 // Impl
@@ -368,7 +369,12 @@ struct Environment::Impl {
 	};
 	Template parse(std::string const &name, std::string const &source) const;
 	TmplValue eval_expr(std::string const &expr, TmplValue const &context) const;
-	TmplValue eval_expr(CompiledExpr const &expr, TmplValue const &context) const;
+	TmplValue eval_expr(CompiledExpr const &expr, TmplValue const &context, bool *html_safe = nullptr) const;
+	void apply_filters(
+		TmplValue &value,
+		std::span<CompiledFilter const> filters,
+		TmplValue const &context,
+		bool &html_safe) const;
 	TmplValue eval_fallback_base(std::string const &base, TmplValue const &context) const;
 	std::optional<TmplValue> eval_fallback_literal(std::string_view base) const;
 	std::optional<TmplValue> eval_fallback_collection(std::string_view base, TmplValue const &context) const;
@@ -411,7 +417,8 @@ struct Environment::Impl {
 		TmplValue const &val,
 		std::vector<std::string> const &args,
 		TmplValue const &context) const;
-	TmplValue apply_filter(CompiledFilter const &filter, TmplValue const &val, TmplValue const &context) const;
+	TmplValue
+	apply_filter(CompiledFilter const &filter, TmplValue const &val, TmplValue const &context, bool &html_safe) const;
 	static std::string value_to_string(TmplValue const &v);
 	static bool is_truthy(TmplValue const &v);
 	static constexpr int kMaxTemplateDepth = 256;

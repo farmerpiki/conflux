@@ -368,24 +368,17 @@ TmplValue compare_template_values(
 	case CompiledCompareOp::lt:
 	case CompiledCompareOp::gt:
 		{
-			double const lv = left.is_int()   ? static_cast<double>(left.as<std::int64_t>()) :
-							  left.is_uint()  ? static_cast<double>(left.as<std::uint64_t>()) :
-							  left.is_float() ? left.as<double>() :
-												0.0;
-			double const rv = right.is_int()   ? static_cast<double>(right.as<std::int64_t>()) :
-							  right.is_uint()  ? static_cast<double>(right.as<std::uint64_t>()) :
-							  right.is_float() ? right.as<double>() :
-												 0.0;
+			auto const order = compare_ordered_template_values(left, right);
 			if (op == CompiledCompareOp::le) {
-				return TmplValue{lv <= rv};
+				return TmplValue{order <= 0};
 			}
 			if (op == CompiledCompareOp::ge) {
-				return TmplValue{lv >= rv};
+				return TmplValue{order >= 0};
 			}
 			if (op == CompiledCompareOp::lt) {
-				return TmplValue{lv < rv};
+				return TmplValue{order < 0};
 			}
-			return TmplValue{lv > rv};
+			return TmplValue{order > 0};
 		}
 	case CompiledCompareOp::in:
 		if (right.is_array()) {
@@ -461,8 +454,10 @@ std::optional<TmplValue> Environment::Impl::eval_fallback_literal(
 		return TmplValue{};
 	}
 
-	if ((b.front() == '"' && b.back() == '"') || (b.front() == '\'' && b.back() == '\'')) {
-		return TmplValue{b.substr(1, b.size() - 2)};
+	if (b.front() == '"' || b.front() == '\'') {
+		if (auto literal = parse_template_literal(b); literal && literal->kind == CompiledLiteralKind::string) {
+			return TmplValue{std::move(literal->string)};
+		}
 	}
 
 	if (std::isdigit(static_cast<unsigned char>(b[0])) || (b[0] == '-' && b.size() > 1)) {
@@ -720,7 +715,11 @@ TmplValue Environment::Impl::eval_fallback_path(
 
 TmplValue Environment::Impl::eval_expr(
 	CompiledExpr const &expr,
-	TmplValue const &context) const {
+	TmplValue const &context,
+	bool *html_safe) const {
+	if (html_safe) {
+		*html_safe = false;
+	}
 	if (expr.base.empty()) {
 		return {};
 	}
@@ -728,11 +727,25 @@ TmplValue Environment::Impl::eval_expr(
 	TmplValue result =
 		expr.compiled_base ? this->eval_base(*expr.compiled_base, context) : eval_fallback_base(expr.base, context);
 
-	for (auto const &filter: expr.filters) {
-		result = apply_filter(filter, result, context);
+	if (expr.filters.empty()) {
+		return result;
 	}
-
+	bool safe = false;
+	apply_filters(result, expr.filters, context, safe);
+	if (html_safe) {
+		*html_safe = safe;
+	}
 	return result;
+}
+
+void Environment::Impl::apply_filters(
+	TmplValue &value,
+	std::span<CompiledFilter const> filters,
+	TmplValue const &context,
+	bool &html_safe) const {
+	for (auto const &filter: filters) {
+		value = apply_filter(filter, value, context, html_safe);
+	}
 }
 
 } // namespace conflux::templates

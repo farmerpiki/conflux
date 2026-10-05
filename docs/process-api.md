@@ -45,6 +45,9 @@ exits are the negative signal number.
 Other `SpawnOptions`, including the working directory, environment, standard
 input, descriptor mappings, and the pre-exec hook, still apply.
 
+When standard input is `Stdio::piped()`, `run` closes its unused writer immediately
+so the child receives EOF. Use `spawn` to supply input through a caller-owned pipe.
+
 `SpawnOptions::fd_map` is applied before the default inherited-descriptor
 cleanup. Every mapped destination remains open when `close_other_fds` is true,
 including mappings above standard input/output/error. Mapping cycles are

@@ -294,7 +294,17 @@ static bool is_quote(
 }
 static bool is_quoted_string(
 	std::string_view s) noexcept {
-	return s.size() >= 2 && is_quote(s.front()) && s.back() == s.front();
+	if (s.size() < 2 || !is_quote(s.front())) {
+		return false;
+	}
+	for (std::size_t i = 1; i < s.size(); ++i) {
+		if (s[i] == '\\') {
+			++i;
+		} else if (s[i] == s.front()) {
+			return i == s.size() - 1;
+		}
+	}
+	return false;
 }
 std::size_t find_matching_pair(
 	std::string_view s,
@@ -723,9 +733,7 @@ CompiledExpr compile_expr(
 		}
 		compiled.filters.push_back(std::move(compiled_filter));
 	}
-	if (compiled.filters.empty()) {
-		compiled.macro_call = compile_macro_call(compiled.base);
-	}
+	compiled.macro_call = compile_macro_call(compiled.base);
 	return compiled;
 }
 TmplValue const *obj_find(

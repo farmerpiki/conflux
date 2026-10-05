@@ -790,6 +790,8 @@ export std::expected<RunResult, std::error_code> run(
 	if (!process) {
 		return std::unexpected{process.error()};
 	}
+	OwnedFd stdin_fd{process->take_stdin_fd()};
+	stdin_fd.reset();
 
 	OwnedFd stdout_fd{process->take_stdout_fd()};
 	OwnedFd stderr_fd{process->take_stderr_fd()};

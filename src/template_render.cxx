@@ -23,27 +23,30 @@ std::string Environment::Impl::render_expr_node(
 	std::unordered_map<std::string, MacroBinding> *macros,
 	bool autoescape,
 	int depth) const {
+	bool html_safe = false;
+	TmplValue value;
 	if (node.compiled.macro_call && macros) {
 		auto const &call = *node.compiled.macro_call;
 		auto it = macros->find(call.name);
 		if (it != macros->end()) {
-			std::vector<CompiledExprPtr> pos_args;
-			std::unordered_map<std::string, CompiledExprPtr> kw_args;
+			std::vector<TmplValue> pos_args;
+			std::unordered_map<std::string, TmplValue> kw_args;
 			pos_args.reserve(call.args.size());
 			for (auto const &arg: call.args) {
+				auto argument = arg.compiled ? eval_expr(*arg.compiled, context) : TmplValue{};
 				if (arg.keyword) {
-					kw_args[arg.name] = arg.compiled;
+					kw_args[arg.name] = std::move(argument);
 				} else {
-					pos_args.push_back(arg.compiled);
+					pos_args.push_back(std::move(argument));
 				}
 			}
 			auto &[params, defaults, body] = it->second;
 			auto saved = save_scope(context, params);
 			for (std::size_t i = 0; i < params.size(); ++i) {
-				if (i < pos_args.size() && pos_args[i]) {
-					context.set(params[i], eval_expr(*pos_args[i], context));
-				} else if (auto kit = kw_args.find(params[i]); kit != kw_args.end() && kit->second) {
-					context.set(params[i], eval_expr(*kit->second, context));
+				if (i < pos_args.size()) {
+					context.set(params[i], std::move(pos_args[i]));
+				} else if (auto kit = kw_args.find(params[i]); kit != kw_args.end()) {
+					context.set(params[i], std::move(kit->second));
 				} else if (i < defaults.size() && !defaults[i].base.empty()) {
 					context.set(params[i], eval_expr(defaults[i], context));
 				} else {
@@ -52,19 +55,19 @@ std::string Environment::Impl::render_expr_node(
 			}
 			auto rendered = render_nodes(body, context, active_cache, blocks, macros, autoescape, depth + 1);
 			restore_scope(context, saved);
-			return rendered;
+			if (node.compiled.filters.empty()) {
+				return rendered;
+			}
+			html_safe = autoescape;
+			value = TmplValue{std::move(rendered)};
+			apply_filters(value, node.compiled.filters, context, html_safe);
+			auto output = value.is_string() ? std::get<std::string>(std::move(value.data)) : value_to_string(value);
+			return autoescape && !html_safe ? html_escape(output) : std::move(output);
 		}
 	}
-	auto rendered = value_to_string(eval_expr(node.compiled, context));
-	if (!autoescape) {
-		return rendered;
-	}
-	for (auto const &filter: node.compiled.filters) {
-		if (filter.name == "e" || filter.name == "escape" || filter.name == "raw" || filter.name == "safe") {
-			return rendered;
-		}
-	}
-	return html_escape(rendered);
+	value = eval_expr(node.compiled, context, &html_safe);
+	auto rendered = value.is_string() ? std::get<std::string>(std::move(value.data)) : value_to_string(value);
+	return autoescape && !html_safe ? html_escape(rendered) : std::move(rendered);
 }
 
 std::string Environment::Impl::render_block_node(

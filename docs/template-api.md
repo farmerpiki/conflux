@@ -45,12 +45,28 @@ Loaded templates support expressions, filters, conditionals, loops, includes,
 inheritance/blocks, macros, and imports. See
 `examples/advanced/template_pages.cxx` for an HTTP integration example.
 
+Macro arguments are evaluated in the caller's scope before parameters are bound.
+Defaults can refer to parameters bound earlier in the macro declaration. Filters
+on a macro call apply to its rendered result and evaluate their arguments in the
+caller's scope.
+
+Ordered comparisons, `sort`, and `min` compare numbers numerically and strings
+lexicographically. Signed and unsigned integers retain their precision, including
+when compared with floating-point values. Booleans order `false` before `true`,
+and two null values compare as equivalent. Other mixed types, arrays, objects,
+and NaN values are rejected with `std::runtime_error` when ordering is required.
+
 ## Escaping
 
 Loaded `.html` and `.htm` templates HTML-escape expression output by default.
 Escaping covers `&`, `<`, `>`, double quotes, and single quotes. The `escape`/`e`
 filters are idempotent with the default render step; `raw`/`safe` explicitly opt
 one expression out of automatic escaping.
+
+Safety follows the current value through a filter chain. A `default` fallback
+uses the fallback expression's safety; selecting a new value does not inherit a
+previous escape. Replacements in an escaped value escape unmarked search and
+replacement arguments. Repeated `escape` filters do not escape that value again.
 
 Loaded non-HTML templates and `render_string` retain raw expression output.
 Set `EnvironmentOptions::autoescape_html` to `false` only when the application

@@ -23,6 +23,77 @@ TEST_CASE(
 static Environment make_env() {
 	return Environment{"/nonexistent"};
 }
+
+TEST_CASE(
+	"template: macro arguments use the caller scope before binding",
+	"[template][fresh-review]") {
+	auto env = make_env();
+	auto const context = R"({"a":"original"})";
+	auto const macro = std::string{"{% macro pair(a,b=a) %}{{a}}:{{b}}{% endmacro %}"};
+	CHECK(env.render_string(macro + "{{ pair('replacement', a) }}|{{a}}", context) == "replacement:original|original");
+	CHECK(
+		env.render_string(macro + "{{ pair(a='replacement', b=a) }}|{{a}}", context)
+		== "replacement:original|original");
+	CHECK(env.render_string(macro + "{{ pair('replacement') }}", context) == "replacement:replacement");
+}
+
+TEST_CASE(
+	"template: filters apply to macro results",
+	"[template][fresh-review]") {
+	auto env = make_env();
+	auto const macro = std::string{"{% macro greeting(name='hello') %}{{name}}{% endmacro %}"};
+	CHECK(env.render_string(macro + "{{ greeting() | upper }}", "{}") == "HELLO");
+	CHECK(env.render_string(macro + "{{ greeting('hello') | upper | replace('H', 'Y') }}", "{}") == "YELLO");
+	CHECK(env.render_string(macro + "{{ greeting() | length }}", "{}") == "5");
+}
+
+TEST_CASE(
+	"template: ordered comparisons preserve scalar types and numeric precision",
+	"[template][fresh-review]") {
+	auto env = make_env();
+	CHECK(
+		env.render_string(
+			"{{ 'apple' < 'banana' }}|{{ 'apple' >= 'banana' }}|{{ 'apple' <= 'apple' }}|{{ 'banana' > 'apple' }}",
+			"{}")
+		== "True|False|True|True");
+	auto const context =
+		R"({"a":9007199254740993,"b":9007199254740992,"f":9007199254740992.0,"u":18446744073709551615,"s":9223372036854775807,"topu":18446744073709551616.0,"tops":9223372036854775808.0,"lo":-9223372036854775808,"lof":-9223372036854775808.0,"zero":0,"neg":-0.5})";
+	CHECK(
+		env.render_string(
+			"{{ a > b }}|{{ a > f }}|{{ f < a }}|{{ u < topu }}|{{ s < tops }}|{{ u > lo }}|{{ zero > neg }}|{{ lo <= "
+			"lof }}|{{ f >= b }}",
+			context)
+		== "True|True|True|True|True|True|True|True|True");
+	CHECK(env.render_string("{{ false < true }}|{{ none >= none }}", "{}") == "True|True");
+	CHECK_THROWS_AS(env.render_string("{{ 'apple' < 1 }}", "{}"), std::runtime_error);
+	CHECK_THROWS_AS(env.render_string("{{ missing < 1 }}", "{}"), std::runtime_error);
+	CHECK_THROWS_AS(env.render_string("{{ values >= values }}", R"({"values":[1]})"), std::runtime_error);
+}
+
+TEST_CASE(
+	"template: sort and min compare values without JSON lexical ordering",
+	"[template][fresh-review]") {
+	auto env = make_env();
+	auto const context = R"({"values":[10,2,-3,-1.5]})";
+	CHECK(env.render_string("{{ values | min }}", context) == "-3");
+	CHECK(env.render_string("{{ values | sort | join(',') }}", context) == "-3,-1.5,2,10");
+	CHECK(env.render_string("{{ values | min }}", R"({"values":[2,10]})") == "2");
+	CHECK(
+		env.render_string(
+			"{{ values | sort | join(',') }}",
+			R"({"values":[9007199254740993,9007199254740992.0,18446744073709551615]})")
+		== "9007199254740992,9007199254740993,18446744073709551615");
+	CHECK(env.render_string("{{ values | sort | join(',') }}", R"({"values":[" ","\n"]})") == "\n, ");
+	CHECK_THROWS_AS(env.render_string("{{ values | min }}", R"({"values":[1,"2"]})"), std::runtime_error);
+	CHECK_THROWS_AS(env.render_string("{{ values | sort }}", R"({"values":[1,"2"]})"), std::runtime_error);
+	TmplValue nonfinite{TmplValue::Object{}};
+	nonfinite.set(
+		"values",
+		TmplValue{
+			TmplValue::Array{TmplValue{std::numeric_limits<double>::quiet_NaN()}, TmplValue{std::int64_t{1}}}
+    });
+	CHECK_THROWS_AS(env.render_string("{{ values | sort }}", nonfinite), std::runtime_error);
+}
 // ---------------------------------------------------------------------------
 // Basic rendering
 // ---------------------------------------------------------------------------
@@ -444,6 +515,40 @@ TEST_CASE(
 
 	dir.rm("main.html");
 	dir.rm("main.txt");
+}
+
+TEST_CASE(
+	"template: HTML filter chains preserve final value escaping",
+	"[template][fresh-review]") {
+	TmplDir dir;
+	dir.write(
+		"main.html",
+		"{{ missing | escape | default(payload) }}|{{ 'x' | escape | replace('x', payload) }}|{{ payload | escape | "
+		"escape }}|{{ payload | escape | default(other) }}|{{ missing | escape | default(payload | escape) }}|{{ "
+		"missing | raw | default(payload) }}|{{ missing | escape | default(payload) | raw }}|{{ payload | escape | "
+		"replace(payload, 'ok') }}");
+	auto env = dir.make();
+	env.load_all();
+	auto const context = R"({"payload":"<b>&\"'","other":"unused"})";
+	auto const escaped = std::string{"&lt;b&gt;&amp;&quot;&#39;"};
+	CHECK(
+		env.render("main.html", context)
+		== escaped + "|" + escaped + "|" + escaped + "|" + escaped + "|" + escaped + "|" + escaped + "|<b>&\"'|ok");
+	dir.rm("main.html");
+}
+
+TEST_CASE(
+	"template: filtered HTML macros retain escaped body and caller filter arguments",
+	"[template][fresh-review]") {
+	TmplDir dir;
+	dir.write(
+		"main.html",
+		"{% macro mark(payload) %}<b>{{payload}}</b>{% endmacro %}{{ mark('x') | replace('x', payload) }}|{{ "
+		"mark(payload) | escape }}");
+	auto env = dir.make();
+	env.load_all();
+	CHECK(env.render("main.html", R"({"payload":"<i>"})") == "<b>&lt;i&gt;</b>|<b>&lt;i&gt;</b>");
+	dir.rm("main.html");
 }
 TEST_CASE(
 	"template: missing include fails checked load before publication",

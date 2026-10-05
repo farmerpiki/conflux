@@ -233,6 +233,8 @@ struct TemplateWatcher::Impl {
 			cv.notify_all();
 			if (worker.get_id() != std::this_thread::get_id()) {
 				worker.join();
+			} else {
+				worker.detach();
 			}
 		}
 		watcher.reset();

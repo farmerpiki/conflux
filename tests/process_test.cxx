@@ -77,6 +77,21 @@ TEST_CASE(
 	CHECK(result->stderr_out.empty());
 	CHECK(result->stop_reason == conflux::process::RunResult::StopReason::ProcessExited);
 }
+
+TEST_CASE(
+	"process: run closes unused piped stdin",
+	"[process][fresh-review]") {
+	auto result = conflux::process::run(
+		"/bin/cat",
+		{},
+		conflux::process::SpawnOptions{.stdin_ = conflux::process::Stdio::piped()},
+		conflux::process::RunLimits{.timeout = std::chrono::seconds{1}});
+	REQUIRE(result.has_value());
+	CHECK(result->exit_code == 0);
+	CHECK(result->stop_reason == conflux::process::RunResult::StopReason::ProcessExited);
+	CHECK(result->stdout_out.empty());
+	CHECK(result->stderr_out.empty());
+}
 TEST_CASE(
 	"process: run exit code",
 	"[process]") {

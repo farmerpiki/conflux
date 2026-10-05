@@ -140,7 +140,7 @@ TmplValue apply_sort_filter(
 	}
 	TmplValue result{val.as_array()};
 	std::sort(result.as_array().begin(), result.as_array().end(), [](TmplValue const &a, TmplValue const &b) {
-		return a.dump() < b.dump();
+		return compare_ordered_template_values(a, b) < 0;
 	});
 	return result;
 }
@@ -171,7 +171,7 @@ TmplValue apply_min_filter(
 	}
 	TmplValue const *m = arr.data();
 	for (std::size_t i = 1; i < arr.size(); ++i) {
-		if (arr[i].dump() < m->dump()) {
+		if (compare_ordered_template_values(arr[i], *m) < 0) {
 			m = &arr[i];
 		}
 	}
@@ -257,14 +257,18 @@ TmplValue apply_escape_filter(
 TmplValue Environment::Impl::apply_filter(
 	CompiledFilter const &filter,
 	TmplValue const &val,
-	TmplValue const &context) const {
+	TmplValue const &context,
+	bool &html_safe) const {
 	auto const &name = filter.name;
 	auto const &args = filter.args;
-	auto eval_arg = [&](std::size_t idx) -> TmplValue {
-		if (idx < filter.compiled_args.size() && filter.compiled_args[idx]) {
-			return eval_expr(*filter.compiled_args[idx], context);
+	auto eval_arg = [&](std::size_t idx, bool *arg_safe = nullptr) -> TmplValue {
+		if (arg_safe) {
+			*arg_safe = false;
 		}
-		return idx < args.size() ? eval_expr(args[idx], context) : TmplValue{};
+		if (idx < filter.compiled_args.size() && filter.compiled_args[idx]) {
+			return eval_expr(*filter.compiled_args[idx], context, arg_safe);
+		}
+		return idx < args.size() ? eval_expr(compile_expr(args[idx]), context, arg_safe) : TmplValue{};
 	};
 	auto value_to_string_fn = [](TmplValue const &v) { return value_to_string(v); };
 	auto is_truthy_fn = [](TmplValue const &v) { return is_truthy(v); };
@@ -290,39 +294,69 @@ TmplValue Environment::Impl::apply_filter(
 		return apply_title_filter(val, value_to_string_fn);
 	}
 	if (name == "replace") {
-		return apply_replace_filter(val, args.size(), eval_arg, value_to_string_fn);
+		auto replacement_arg = [&](std::size_t idx) {
+			bool arg_safe = false;
+			auto arg = eval_arg(idx, &arg_safe);
+			return html_safe && !arg_safe ? TmplValue{html_escape(value_to_string(arg))} : std::move(arg);
+		};
+		return apply_replace_filter(val, args.size(), replacement_arg, value_to_string_fn);
 	}
 	if (name == "default" || name == "d") {
-		return apply_default_filter(val, args.size(), eval_arg, is_truthy_fn);
+		return apply_default_filter(
+			val,
+			args.size(),
+			[&](std::size_t idx) { return eval_arg(idx, &html_safe); },
+			is_truthy_fn);
 	}
 	if (name == "join") {
+		if (val.is_array()) {
+			html_safe = false;
+		}
 		return apply_join_filter(val, args.size(), eval_arg, value_to_string_fn);
 	}
 	if (name == "sort") {
+		if (val.is_array()) {
+			html_safe = false;
+		}
 		return apply_sort_filter(val);
 	}
 	if (name == "reverse") {
+		if (val.is_array()) {
+			html_safe = false;
+		}
 		return apply_reverse_filter(val);
 	}
 	if (name == "last") {
+		html_safe = false;
 		return apply_last_filter(val);
 	}
 	if (name == "min") {
+		if (val.is_array()) {
+			html_safe = false;
+		}
 		return apply_min_filter(val);
 	}
 	if (name == "list") {
+		html_safe = false;
 		return apply_list_filter(val);
 	}
 	if (name == "selectattr") {
+		html_safe = false;
 		return apply_selectattr_filter(val, args.size(), eval_arg, value_to_string_fn);
 	}
 	if (name == "attr") {
+		html_safe = false;
 		return apply_attr_filter(val, args.size(), eval_arg, value_to_string_fn);
 	}
 	if (name == "e" || name == "escape") {
+		if (html_safe) {
+			return val;
+		}
+		html_safe = true;
 		return apply_escape_filter(val, value_to_string_fn);
 	}
 	if (name == "raw" || name == "safe") {
+		html_safe = true;
 		return val;
 	}
 	return val;
