@@ -121,21 +121,23 @@ public:
 	// Destructor closes pipe fds.  Does NOT wait() — zombie reaping is caller's job.
 	~Process() { close_pipes(); }
 	[[nodiscard]] pid_t pid() const noexcept { return pid_; }
-	// Wait for process exit.  Returns: WEXITSTATUS on normal exit, -(signal) on signal kill.
-	// Loops on EINTR.
-	int wait() noexcept {
+	std::expected<int, std::error_code> wait() noexcept {
 		if (pid_ < 0) {
-			return -1;
+			return std::unexpected{std::make_error_code(std::errc::no_child_process)};
 		}
 		int status = 0;
 		pid_t r = 0;
 		do {
 			r = ::waitpid(pid_, &status, 0);
 		} while (r < 0 && errno == EINTR);
-		pid_ = -1;
 		if (r < 0) {
-			return -1;
+			auto const error = std::error_code{errno, std::system_category()};
+			if (errno == ECHILD) {
+				pid_ = -1;
+			}
+			return std::unexpected{error};
 		}
+		pid_ = -1;
 		if (WIFEXITED(status)) {
 			return WEXITSTATUS(status);
 		}
@@ -144,10 +146,9 @@ public:
 		}
 		return -1;
 	}
-	// Non-blocking wait.  Returns std::nullopt if still running.
-	[[nodiscard]] std::optional<int> try_wait() noexcept {
+	[[nodiscard]] std::expected<std::optional<int>, std::error_code> try_wait() noexcept {
 		if (pid_ < 0) {
-			return std::nullopt;
+			return std::unexpected{std::make_error_code(std::errc::no_child_process)};
 		}
 		int status = 0;
 		pid_t r = 0;
@@ -158,7 +159,11 @@ public:
 			return std::nullopt;
 		}
 		if (r < 0) {
-			return std::nullopt;
+			auto const error = std::error_code{errno, std::system_category()};
+			if (errno == ECHILD) {
+				pid_ = -1;
+			}
+			return std::unexpected{error};
 		}
 		pid_ = -1;
 		if (WIFEXITED(status)) {
@@ -498,7 +503,7 @@ void close_fd_map_sources(
 	ChildFdMapPlan plan;
 	std::vector<int> destinations;
 	destinations.reserve(opts.fd_map.size());
-	int highest_fd = std::max(exec_err_pipe[0].get(), exec_err_pipe[1].get());
+	int highest_fd = std::max({STDERR_FILENO, exec_err_pipe[0].get(), exec_err_pipe[1].get()});
 	for (auto const &[src, dst]: opts.fd_map) {
 		if (src < 0 || dst < 0 || std::ranges::find(destinations, dst) != destinations.end()) {
 			plan.error = std::make_error_code(std::errc::invalid_argument);
@@ -510,7 +515,8 @@ void close_fd_map_sources(
 	for (int const fd: {stdio.child_in, stdio.child_out, stdio.child_err}) {
 		highest_fd = std::max(highest_fd, fd);
 	}
-	if (std::ranges::find(destinations, exec_err_pipe[1].get()) != destinations.end()) {
+	if (exec_err_pipe[1].get() <= STDERR_FILENO
+		|| std::ranges::find(destinations, exec_err_pipe[1].get()) != destinations.end()) {
 		int const relocated = ::fcntl(exec_err_pipe[1].get(), F_DUPFD_CLOEXEC, highest_fd + 1);
 		if (relocated < 0) {
 			plan.error = std::error_code{errno, std::system_category()};
@@ -865,7 +871,14 @@ export std::expected<RunResult, std::error_code> run(
 
 	while (stdout_fd || stderr_fd || !process_exit_code) {
 		if (!stdout_fd && !stderr_fd && !process_exit_code) {
-			process_exit_code = process->try_wait();
+			auto const status = process->try_wait();
+			if (!status) {
+				if (status.error() == std::errc::no_child_process) {
+					return std::unexpected{status.error()};
+				}
+				return abort(status.error());
+			}
+			process_exit_code = *status;
 		}
 		if (!stdout_fd && !stderr_fd && process_exit_code) {
 			break;
@@ -928,13 +941,18 @@ export std::expected<RunResult, std::error_code> run(
 		auto const kill_error = kill_spawned_process(spawned_pid, true);
 		stdout_fd.reset();
 		stderr_fd.reset();
-		result.exit_code = process_exit_code ? *process_exit_code : process->wait();
+		auto const status =
+			process_exit_code ? std::expected<int, std::error_code>{*process_exit_code} : process->wait();
 		if (kill_error) {
 			return std::unexpected{kill_error};
 		}
+		if (!status) {
+			return std::unexpected{status.error()};
+		}
+		result.exit_code = *status;
 		return result;
 	}
-	result.exit_code = process_exit_code ? *process_exit_code : process->wait();
+	result.exit_code = *process_exit_code;
 	return result;
 }
 export template<typename Target>
@@ -959,7 +977,7 @@ export template<typename Target>
 export template<typename Target>
 [[nodiscard]] auto async_wait_in(
 	Target &target,
-	Process proc) -> conflux::work::root::Task<int> {
+	Process proc) -> conflux::work::root::Task<std::expected<int, std::error_code>> {
 	return async_run_on(target, [proc = std::move(proc)]() mutable { return proc.wait(); });
 }
 

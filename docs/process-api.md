@@ -36,10 +36,15 @@ started through a shell, so they cannot keep the capture operation alive after
 the limit is reached. Captured output in the result is the partial output
 retained before termination.
 
-Spawn, exec, pipe, polling, and termination failures are returned as
+Spawn, exec, pipe, polling, waiting, and termination failures are returned as
 `std::unexpected(std::error_code)`. A child process's non-zero or signal exit is
 represented by `RunResult::exit_code`; normal exits are non-negative and signal
 exits are the negative signal number.
+
+If `SIGCHLD` is ignored, `SA_NOCLDWAIT` is enabled, or another reaper consumes the
+child's status, `run` returns `std::errc::no_child_process` instead of waiting
+indefinitely or reporting a timeout. It requires exclusive ownership of child
+reaping to return an exit status.
 
 `run` always manages standard output and standard error as captured pipes.
 Other `SpawnOptions`, including the working directory, environment, standard
@@ -61,5 +66,13 @@ another lifecycle policy. It returns a move-only `Process`. The caller must
 eventually call `wait`, arrange equivalent reaping, or explicitly call `detach`
 and take responsibility for reaping the child.
 
+`wait()` returns `std::expected<int, std::error_code>`; `try_wait()` returns
+`std::expected<std::optional<int>, std::error_code>`. A successful empty optional
+means the child is still running. Both operations retry interrupted waits and
+report other wait errors separately from exit codes. A missing or already-reaped
+child reports `std::errc::no_child_process` and clears the stored PID.
+
 `async_spawn_in` and `async_wait_in` move those blocking operations onto a work
-target without changing ownership or lifecycle semantics.
+target without changing ownership or lifecycle semantics. `async_wait_in`
+returns a task containing the same expected result as `wait()`. See the
+[wait-result migration note](migration/process-wait-errors.md) for call-site changes.

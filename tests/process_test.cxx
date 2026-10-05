@@ -1,5 +1,6 @@
 // Plain TU — not a module unit.
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -91,6 +92,95 @@ TEST_CASE(
 	CHECK(result->stop_reason == conflux::process::RunResult::StopReason::ProcessExited);
 	CHECK(result->stdout_out.empty());
 	CHECK(result->stderr_out.empty());
+}
+
+TEST_CASE(
+	"process: run reports unavailable child status",
+	"[process][review-regression]") {
+	bool ignore_signal = true;
+	conflux::process::RunLimits limits;
+	bool output_limit = false;
+	SECTION("ignored SIGCHLD without a deadline") {}
+	SECTION("SA_NOCLDWAIT without a deadline") {
+		ignore_signal = false;
+	}
+	SECTION("ignored SIGCHLD with a deadline") {
+		limits.timeout = std::chrono::seconds{1};
+	}
+	SECTION("ignored SIGCHLD after output limit termination") {
+		limits.max_combined_output_bytes = 1;
+		output_limit = true;
+	}
+	auto const pid = ::fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		if (::alarm(5) != 0) {
+			::_exit(3);
+		}
+		struct sigaction action{};
+		action.sa_handler = ignore_signal ? SIG_IGN : SIG_DFL;
+		action.sa_flags = ignore_signal ? 0 : SA_NOCLDWAIT;
+		if (::sigemptyset(&action.sa_mask) < 0 || ::sigaction(SIGCHLD, &action, nullptr) < 0) {
+			::_exit(1);
+		}
+		auto const result =
+			output_limit ? conflux::process::run("/bin/sh", {"-c", "while :; do printf output; done"}, {}, limits) :
+						   conflux::process::run("/bin/echo", {"hello"}, {}, limits);
+		::_exit(!result && result.error() == std::errc::no_child_process ? 0 : 2);
+	}
+	int status = 0;
+	pid_t waited = 0;
+	do {
+		waited = ::waitpid(pid, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	REQUIRE(waited == pid);
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE(
+	"process: closed standard descriptors preserve spawn errors",
+	"[process][review-regression]") {
+	unsigned closed = 3;
+	bool success = false;
+	SECTION("stdin and stdout closed") {}
+	SECTION("stdout and stderr closed") {
+		closed = 6;
+	}
+	SECTION("all standard descriptors closed") {
+		closed = 7;
+	}
+	SECTION("successful exec with standard descriptors closed") {
+		closed = 7;
+		success = true;
+	}
+	auto const pid = ::fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		if (::alarm(5) != 0) {
+			::_exit(3);
+		}
+		for (int fd = 0; fd <= STDERR_FILENO; ++fd) {
+			if ((closed & (1U << fd)) != 0 && ::close(fd) < 0) {
+				::_exit(1);
+			}
+		}
+		conflux::process::SpawnOptions opts;
+		opts.stdout_ = conflux::process::Stdio::null();
+		opts.stderr_ = conflux::process::Stdio::null();
+		auto process = conflux::process::spawn(success ? "/bin/true" : "/nonexistent/binary_xyz", {}, opts);
+		bool const correct = success ? process && process->wait() == 0 :
+									   !process && process.error() == std::errc::no_such_file_or_directory;
+		::_exit(correct ? 0 : 2);
+	}
+	int status = 0;
+	pid_t waited = 0;
+	do {
+		waited = ::waitpid(pid, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	REQUIRE(waited == pid);
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
 }
 TEST_CASE(
 	"process: run exit code",
@@ -187,7 +277,8 @@ TEST_CASE(
 	auto proc = conflux::process::spawn("/bin/sleep", {"0"}, opts);
 	REQUIRE(proc.has_value());
 	CHECK(proc->pid() > 0);
-	int const code = proc->wait();
+	auto const code = proc->wait();
+	REQUIRE(code.has_value());
 	CHECK(code == 0);
 }
 TEST_CASE(
@@ -239,7 +330,8 @@ TEST_CASE(
 	[[maybe_unused]] auto wr1 = ::write(in_fd, msg.data(), msg.size());
 	::close(in_fd);
 
-	int const code = proc->wait();
+	auto const code = proc->wait();
+	REQUIRE(code.has_value());
 	CHECK(code == 0);
 }
 TEST_CASE(
@@ -350,9 +442,41 @@ TEST_CASE(
 	auto proc = conflux::process::spawn("/bin/sleep", {"5"});
 	REQUIRE(proc.has_value());
 	auto r = proc->try_wait();
-	CHECK(!r.has_value()); // still running
+	REQUIRE(r.has_value());
+	CHECK_FALSE(r->has_value());
 	proc->terminate();
 	proc->wait();
+}
+
+TEST_CASE(
+	"process: waits distinguish externally reaped children from running processes",
+	"[process][review-regression]") {
+	auto proc = conflux::process::spawn("/bin/true", {});
+	REQUIRE(proc.has_value());
+	int status = 0;
+	pid_t waited = 0;
+	do {
+		waited = ::waitpid(proc->pid(), &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	REQUIRE(waited == proc->pid());
+	SECTION("nonblocking wait") {
+		auto const result = proc->try_wait();
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error() == std::errc::no_child_process);
+		CHECK(proc->pid() == -1);
+	}
+	SECTION("blocking wait") {
+		auto const result = proc->wait();
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error() == std::errc::no_child_process);
+		CHECK(proc->pid() == -1);
+	}
+	SECTION("work pool wait") {
+		WorkPool pool;
+		auto const result = sync_wait(conflux::process::async_wait_in(pool, std::move(*proc)));
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error() == std::errc::no_child_process);
+	}
 }
 TEST_CASE(
 	"process: new_session",
@@ -407,7 +531,8 @@ TEST_CASE(
 	auto proc = conflux::process::spawn("/bin/sleep", {"10"});
 	REQUIRE(proc.has_value());
 	proc->terminate();
-	int const exit_code = proc->wait();
+	auto const exit_code = proc->wait();
+	REQUIRE(exit_code.has_value());
 	CHECK(exit_code == -SIGTERM);
 }
 TEST_CASE(
@@ -416,7 +541,8 @@ TEST_CASE(
 	auto proc = conflux::process::spawn("/bin/sleep", {"10"});
 	REQUIRE(proc.has_value());
 	proc->kill_process();
-	int const exit_code = proc->wait();
+	auto const exit_code = proc->wait();
+	REQUIRE(exit_code.has_value());
 	CHECK(exit_code == -SIGKILL);
 }
 TEST_CASE(
