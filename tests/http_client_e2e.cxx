@@ -377,6 +377,39 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"http client: POST generates length instead of forwarding caller framing",
+	"[http.client][review-regression]") {
+	ensure_client_server();
+	bool request_header = true;
+	bool default_header = true;
+	SECTION("request header") {
+		default_header = false;
+	}
+	SECTION("default header") {
+		request_header = false;
+	}
+	SECTION("request and default headers") {}
+	for (std::string_view const name: {"Content-Length", "content-length", "CoNtEnT-LeNgTh"}) {
+		for (std::string_view const body: {"hello", ""}) {
+			CAPTURE(name, body);
+			HttpClientOptions options;
+			if (default_header) {
+				options.default_headers[name] = "999";
+			}
+			HttpClient client{std::move(options)};
+			auto builder = chttp::ClientRequest::post(std::format("http://127.0.0.1:{}/api/echo-json", g_client_port));
+			if (request_header) {
+				builder.header(name, "0");
+			}
+			auto response = client.blocking_send(std::move(builder).body(std::string{body}));
+			REQUIRE(response.has_value());
+			REQUIRE(response->head.status == 200);
+			CHECK(response->body == body);
+		}
+	}
+}
+
+TEST_CASE(
 	"http client: convenience client POST sends body and content type") {
 	ensure_client_server();
 	HttpClient client{};

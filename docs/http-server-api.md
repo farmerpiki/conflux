@@ -349,6 +349,8 @@ struct UploadedFile {
 the leading `?`, including ordering, duplicate keys, percent encoding, empty
 values, and plus signs; `query` is the parsed convenience view. Reverse proxy
 routes forward `query_string` unchanged.
+Proxy requests discard incoming `Content-Length` and `Transfer-Encoding` headers;
+the client serializer generates a single length for a non-empty forwarded body.
 
 Fixed-string app routes can parse path captures directly into handler
 arguments by capture order:

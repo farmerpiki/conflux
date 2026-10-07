@@ -220,6 +220,8 @@ TEST_CASE(
 	CHECK(chttp::is_hop_by_hop_header("Trailer"));
 	CHECK(chttp::is_hop_by_hop_header("Trailers"));
 	CHECK(chttp::is_request_controlled_header("Host"));
+	CHECK(chttp::is_request_controlled_header("Content-Length"));
+	CHECK(chttp::is_request_controlled_header("CoNtEnT-LeNgTh"));
 	CHECK(chttp::is_request_controlled_header("Transfer-Encoding"));
 	CHECK_FALSE(chttp::is_request_controlled_header("Content-Type"));
 	CHECK(chttp::is_response_framing_header("Content-Length"));

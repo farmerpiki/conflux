@@ -1297,7 +1297,7 @@ constexpr std::array<std::string_view, 9> kHopByHopHeaders{
 }
 [[nodiscard]] bool is_request_controlled_header(
 	std::string_view name) noexcept {
-	return ascii_iequals(name, "host") || is_hop_by_hop_header(name);
+	return ascii_iequals(name, "host") || ascii_iequals(name, "content-length") || is_hop_by_hop_header(name);
 }
 [[nodiscard]] bool is_response_framing_header(
 	std::string_view name) noexcept {

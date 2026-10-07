@@ -107,6 +107,61 @@ void ensure_redirect_follow_servers() {
 } // namespace
 
 TEST_CASE(
+	"proxy: POST forwards one generated content length",
+	"[proxy][review-regression]") {
+	auto const cfg = mw_config();
+	chttp::Router upstream;
+	upstream.post("/echo", [](chttp::RequestView const &req) {
+		return chttp::Response::text(std::format("{}|{}", req.headers["content-length"], req.body));
+	});
+	ScopedTestServer upstream_server{cfg, std::move(upstream)};
+	auto const options = chttp::ProxyOptions{
+		.upstream_host = "127.0.0.1",
+		.upstream_port = upstream_server.port(),
+		.path_prefix = "/proxy",
+	};
+	chttp::Router front;
+	front.set_work_pool(std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1}));
+	front.post("/proxy/blocking/echo", [options](chttp::RequestView const &req) {
+		auto blocking_options = options;
+		blocking_options.path_prefix = "/proxy/blocking";
+		return chttp::blocking_proxy(req, blocking_options);
+	});
+	front.add_context(
+		"POST",
+		"/proxy/echo",
+		[options](chttp::RequestView const &req, chttp::RequestContext const &ctx)
+			-> conflux::work::root::Task<chttp::Response> {
+			co_return co_await chttp::async_proxy(req, options, ctx.ring);
+		});
+	ScopedTestServer front_server{cfg, std::move(front)};
+	for (std::string_view const path: {"/proxy/echo", "/proxy/blocking/echo"}) {
+		for (std::string_view const name: {"Content-Length", "content-length", "CoNtEnT-LeNgTh"}) {
+			for (auto const &body: {
+					 std::string_view{"hello"},
+					 std::string_view{},
+					 std::string_view{"a\0b", 3}
+            }) {
+				CAPTURE(path, name, body.size());
+				LocalTcpClient client{front_server.port()};
+				auto const _ = client.send(
+					std::format(
+						"POST {} HTTP/1.1\r\nHost: localhost\r\n{}: {}\r\nConnection: close\r\n\r\n{}",
+						path,
+						name,
+						body.size(),
+						body));
+				auto const response = client.read_one_response();
+				REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+				CHECK(
+					extract_body(response)
+					== std::format("{}|{}", body.empty() ? "" : std::format("{}", body.size()), body));
+			}
+		}
+	}
+}
+
+TEST_CASE(
 	"proxy: work-pool proxy handler forwards upstream response off-ring") {
 	ensure_proxy_server();
 	auto resp = http_get_on(g_proxy_port, "/proxy/ping");
