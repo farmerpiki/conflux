@@ -315,6 +315,7 @@ int Ring::h2_on_header_cb(
 			}
 			stream.seen_method = true;
 			stream.method = std::string{v};
+			stream.head_only = v == "HEAD";
 		} else if (n == ":path") {
 			if (stream.seen_path) {
 				h2_reject_stream(session, stream, frame->hd.stream_id, NGHTTP2_PROTOCOL_ERROR);
@@ -647,13 +648,18 @@ void Ring::h2_submit_response(
 		resp = conflux::http::Response::internal_error("mapped files unsupported over HTTP/2");
 	}
 
-	bool const is_sse_resp = resp.is_sse();
+	bool const suppress_body = resp.head_only || stream.head_only || conflux::http::must_not_have_body(resp.status);
+	bool const is_sse_resp = resp.is_sse() && !suppress_body;
+	bool const include_length =
+		!is_sse_resp
+		&& (resp.status == 304 ? resp.content_length_hint != 0 : !conflux::http::must_not_have_body(resp.status));
 	std::string const status_str = std::to_string(resp.status);
-	std::string const clen_str = std::to_string(resp.content_length());
+	std::string const clen_str = std::to_string(resp.status == 304 ? resp.content_length_hint : resp.content_length());
 	auto const has_alt_svc =
 		conn.h2_ctx != nullptr && conn.h2_ctx->ring != nullptr && !conn.h2_ctx->ring->alt_svc_header.empty();
 	std::vector<nghttp2_nv> nva;
-	nva.reserve(2 + (!is_sse_resp ? 1U : 0U) + resp.headers.size() + resp.set_cookies.size() + (has_alt_svc ? 1U : 0U));
+	nva.reserve(
+		3 + (include_length ? 1U : 0U) + resp.headers.size() + resp.set_cookies.size() + (has_alt_svc ? 1U : 0U));
 	auto push_nv = [&nva](std::string_view name, std::string_view value, std::uint8_t flags = NGHTTP2_NV_FLAG_NONE) {
 		nva.push_back(
 			{reinterpret_cast<std::uint8_t *>(const_cast<char *>(name.data())),
@@ -663,12 +669,32 @@ void Ring::h2_submit_response(
 			 flags});
 	};
 	push_nv(":status", status_str, NGHTTP2_NV_FLAG_NO_COPY_NAME);
-	push_nv("content-type", resp.content_type, NGHTTP2_NV_FLAG_NO_COPY_NAME);
-	if (!is_sse_resp) {
+	auto const supplied_date = std::as_const(resp.headers)["Date"];
+	push_nv(
+		"date",
+		supplied_date.empty() ? conflux::http::http_date_now() : supplied_date,
+		NGHTTP2_NV_FLAG_NO_COPY_NAME);
+	auto const supplied_type = std::as_const(resp.headers)["Content-Type"];
+	push_nv(
+		"content-type",
+		supplied_type.empty() ? std::string_view{resp.content_type} : supplied_type,
+		NGHTTP2_NV_FLAG_NO_COPY_NAME);
+	if (include_length) {
 		push_nv("content-length", clen_str, NGHTTP2_NV_FLAG_NO_COPY_NAME);
 	}
+	auto const connection = std::as_const(resp.headers)["connection"];
+	bool const multiple_connection_fields = resp.headers.count("connection") > 1;
 	for (auto const &[k, v]: resp.headers) {
-		push_nv(k, v);
+		if (!conflux::http::is_response_framing_header(k)
+			&& !conflux::http::ascii_iequals(k, "date")
+			&& !conflux::http::ascii_iequals(k, "content-type")
+			&& !conflux::http::is_connection_nominated_header(
+				resp.headers,
+				k,
+				connection,
+				multiple_connection_fields)) {
+			push_nv(k, v);
+		}
 	}
 	for (auto const &sc: resp.set_cookies) {
 		push_nv("set-cookie", sc, NGHTTP2_NV_FLAG_NO_COPY_NAME);
@@ -677,9 +703,9 @@ void Ring::h2_submit_response(
 		push_nv("alt-svc", conn.h2_ctx->ring->alt_svc_header, NGHTTP2_NV_FLAG_NO_COPY_NAME);
 	}
 
-	stream.response_body = resp.take_text_body();
+	stream.response_body = suppress_body ? std::string{} : resp.take_text_body();
 	stream.response_off = 0;
-	stream.response_trailers = std::move(resp.trailers);
+	stream.response_trailers = suppress_body ? conflux::http::HttpFields{} : std::move(resp.trailers);
 
 	nghttp2_data_provider prd{};
 	prd.read_callback = h2_read_cb;

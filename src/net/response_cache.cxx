@@ -97,6 +97,18 @@ public:
 		total_bytes_ += (*stored)->resp.text_body().size();
 		return true;
 	}
+	void invalidate(
+		std::string_view base_key) {
+		++generation_;
+		auto _ = entries_.erase_if([&](std::string_view, auto const &entry) {
+			if (entry->base_key != base_key) {
+				return false;
+			}
+			forget_(*entry);
+			return true;
+		});
+	}
+	[[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
 	[[nodiscard]] std::shared_ptr<std::vector<std::string> const> vary_for(
 		std::string_view base_key) const {
 		auto it = variants_.find(base_key);
@@ -115,6 +127,7 @@ private:
 	std::size_t max_;
 	std::size_t max_bytes_;
 	std::size_t total_bytes_{};
+	std::uint64_t generation_{};
 	conflux::support::StringLruMap<std::shared_ptr<RespCacheEntry const>> entries_;
 	conflux::support::TransparentStringMap<Variants> variants_;
 };
@@ -134,10 +147,11 @@ bool cache_control_directive_contains(
 }
 // Parse max-age from a Cache-Control header value. Returns 0 if not found.
 std::chrono::seconds parse_max_age(
-	std::string_view cc) {
+	std::string_view cc,
+	std::string_view directive = "max-age") {
 	std::chrono::seconds result{0};
 	for (auto const item: conflux::http::header_items(cc)) {
-		if (!item.has_value || !conflux::http::ascii_iequals(item.name, "max-age")) {
+		if (!item.has_value || !conflux::http::ascii_iequals(item.name, directive)) {
 			continue;
 		}
 		if (item.params.begin() != item.params.end()) {
@@ -146,7 +160,7 @@ std::chrono::seconds parse_max_age(
 		auto const val = conflux::utils::trim(item.value);
 		long v = 0;
 		auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), v);
-		if (ec == std::errc{} && ptr == val.data() + val.size()) {
+		if (ec == std::errc{} && ptr == val.data() + val.size() && v >= 0) {
 			result = std::chrono::seconds{v};
 		}
 		break;
@@ -298,7 +312,22 @@ Router::Middleware response_cache_middleware(
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		bool const is_head = req.method == "HEAD";
 		if (req.method != "GET" && !is_head) {
-			return next(req);
+			auto resp = next(req);
+			if (req.method != "OPTIONS" && req.method != "TRACE") {
+				auto invalidate =
+					[cache, mtx, key = response_cache_detail::build_base_key(req)](Response const &result) {
+						if (result.status >= 200 && result.status < 400) {
+							std::scoped_lock const lock{*mtx};
+							cache->invalidate(key);
+						}
+					};
+				if (resp.is_deferred()) {
+					resp.deferred_response_ptr()->on_complete(std::move(invalidate));
+				} else {
+					invalidate(resp);
+				}
+			}
+			return resp;
 		}
 		auto const request_cache_control = req.headers["cache-control"];
 		bool const request_max_age_zero =
@@ -314,9 +343,11 @@ Router::Middleware response_cache_middleware(
 
 		auto const base_key = response_cache_detail::build_base_key(req);
 		std::shared_ptr<RespCacheEntry const> entry;
+		std::uint64_t generation{};
 		std::shared_ptr<std::vector<std::string> const> vary;
 		{
 			std::scoped_lock const lock{*mtx};
+			generation = cache->generation();
 			entry = cache->get(base_key);
 			if (!entry) {
 				vary = cache->vary_for(base_key);
@@ -346,7 +377,7 @@ Router::Middleware response_cache_middleware(
 
 		auto resp = next(req);
 
-		if (is_head) {
+		if (is_head || response_cache_detail::cache_control_directive_contains(request_cache_control, "no-store")) {
 			return resp;
 		}
 		if (resp.status != 200) {
@@ -374,8 +405,10 @@ Router::Middleware response_cache_middleware(
 		}
 		auto vary_list = response_cache_detail::parse_vary(vary_hdr);
 
-		auto ttl = response_cache_detail::parse_max_age(cc);
-		if (ttl.count() == 0 && response_cache_detail::cache_control_directive_contains(cc, "max-age")) {
+		auto const age_directive =
+			response_cache_detail::cache_control_directive_contains(cc, "s-maxage") ? "s-maxage" : "max-age";
+		auto ttl = response_cache_detail::parse_max_age(cc, age_directive);
+		if (ttl.count() == 0 && response_cache_detail::cache_control_directive_contains(cc, age_directive)) {
 			return resp; // max-age=0: do not cache
 		}
 		if (ttl.count() == 0) {
@@ -401,7 +434,9 @@ Router::Middleware response_cache_middleware(
 			.initial_age = *age});
 		{
 			std::scoped_lock const lock{*mtx};
-			auto _ = cache->put(store_key, std::move(stored));
+			if (generation == cache->generation()) {
+				auto _ = cache->put(store_key, std::move(stored));
+			}
 		}
 		return resp;
 	};

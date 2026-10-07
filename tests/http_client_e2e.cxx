@@ -686,3 +686,64 @@ TEST_CASE(
 	REQUIRE_FALSE(response);
 	CHECK(response.error().kind == HttpErrorKind::redirect_limit);
 }
+
+TEST_CASE(
+	"http client: fragments and relative redirects produce origin-form targets") {
+	conflux::http::Router router;
+	router.get("/a/b", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::redirect("../c?x=1#fragment");
+	});
+	router.get("/c", [](conflux::http::RequestView const &req) {
+		return conflux::http::Response::text(std::string{req.query_string});
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	auto direct = HttpClient{}.blocking_send(
+		chttp::ClientRequest::get(std::format("http://127.0.0.1:{}/c?x=1#fragment", srv.port())));
+	REQUIRE(direct.has_value());
+	CHECK(direct->body == "x=1");
+	auto redirected = HttpClient{}.blocking_send(
+		chttp::ClientRequest::get(std::format("http://127.0.0.1:{}/a/b", srv.port())).follow_redirects());
+	REQUIRE(redirected.has_value());
+	CHECK(redirected->body == "x=1");
+}
+
+TEST_CASE(
+	"http client: repeated Connection fields preserve close and strip nominated fields") {
+	auto const parsed = chttp::client_wire::parse_http1_response_head(
+		"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close, X-Hop\r\nConnection: keep-alive, X-Other\r\nX-Hop: "
+		"first\r\nX-Other: second\r\nX-End: retained",
+		4096);
+	REQUIRE(parsed.has_value());
+	CHECK(parsed->connection_close);
+	CHECK(parsed->connection_keep_alive);
+	CHECK(parsed->headers["x-hop"].empty());
+	CHECK(parsed->headers["x-other"].empty());
+	CHECK(parsed->headers["x-end"] == "retained");
+}
+
+TEST_CASE(
+	"http client: redirect URI resolution preserves path semantics") {
+	auto const base = chttp::Url::parse("http://example.test/a/b/c?q=old");
+	REQUIRE(base.has_value());
+	std::array<std::pair<std::string_view, std::string_view>, 10> const cases{
+		{{"../d", "/a/d"},
+		 {"../../d", "/d"},
+		 {"../../../d", "/d"},
+		 {"./d", "/a/b/d"},
+		 {".", "/a/b/"},
+		 {"..", "/a/"},
+		 {"/a//b/../d", "/a//d"},
+		 {"/a/%2e%2e/d", "/a/%2e%2e/d"},
+		 {"http://example.test/a/../d", "/d"},
+		 {"//example.test/a/./d", "/a/d"}}
+    };
+	for (auto const &[reference, path]: cases) {
+		auto const result = chttp::client_wire::resolve_redirect_target(*base, reference);
+		REQUIRE(result.has_value());
+		CHECK(result->path == path);
+	}
+	auto const fragment = chttp::client_wire::resolve_redirect_target(*base, "#fragment");
+	REQUIRE(fragment.has_value());
+	CHECK(fragment->path == base->path);
+	CHECK(fragment->query == base->query);
+}

@@ -560,3 +560,22 @@ TEST_CASE(
 	CHECK(observed.load(std::memory_order_acquire) == static_cast<int>(root::CancelReason::deadline));
 	(void)child_src.try_set_cancelled(root::CancelReason::deadline);
 }
+
+TEST_CASE(
+	"http response: deferred observers see completion before publication") {
+	conflux::http::DeferredResponse response;
+	int calls = 0;
+	response.on_complete([&calls](conflux::http::Response const &ready) {
+		++calls;
+		CHECK(ready.status == 204);
+	});
+	response.complete(conflux::http::Response::no_content());
+	response.on_complete([&calls](conflux::http::Response const &ready) {
+		++calls;
+		CHECK(ready.status == 204);
+	});
+	CHECK(calls == 2);
+	auto const ready = response.take_ready();
+	REQUIRE(ready.has_value());
+	CHECK(ready->status == 204);
+}

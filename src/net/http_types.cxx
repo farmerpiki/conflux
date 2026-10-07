@@ -1,4 +1,5 @@
 module;
+#include <arpa/inet.h>
 #include <cctype>
 #include <ctime>
 
@@ -464,6 +465,22 @@ template<class Fields, class Pred>
 [[nodiscard]] std::string http_date(
 	std::chrono::system_clock::time_point tp) {
 	return http_date(std::chrono::system_clock::to_time_t(tp));
+}
+
+[[nodiscard]] std::string_view http_date_now() {
+	static thread_local std::string cached;
+	static thread_local time_t cached_epoch = 0;
+	auto const now = ::time(nullptr);
+	if (now != cached_epoch || cached.empty()) {
+		cached_epoch = now;
+		cached = http_date(now);
+	}
+	return cached;
+}
+
+[[nodiscard]] constexpr bool must_not_have_body(
+	int status) noexcept {
+	return (status >= 100 && status < 200) || status == 204 || status == 304;
 }
 
 class HeaderTokenView {
@@ -1197,6 +1214,7 @@ std::expected<Url, UrlError> Url::parse(
 		return std::unexpected(UrlError{UrlErrorKind::too_long, "URL exceeds 8192 bytes"});
 	}
 
+	input = input.substr(0, input.find('#'));
 	auto const scheme_end = input.find("://");
 	if (scheme_end == std::string_view::npos) {
 		return std::unexpected(UrlError{UrlErrorKind::missing_scheme, "missing '://'"});
@@ -1311,6 +1329,106 @@ constexpr std::array<std::string_view, 9> kHopByHopHeaders{
 	}
 	return std::ranges::any_of(header_tokens(header), [&](std::string_view part) {
 		return ascii_iequals(part, token);
+	});
+}
+
+[[nodiscard]] bool is_valid_authority(
+	std::string_view authority) noexcept {
+	auto const parts = split_authority_host_port(authority);
+	if (parts.invalid_bracket || parts.invalid_suffix || !std::ranges::all_of(parts.port, [](char c) {
+			return c >= '0' && c <= '9';
+		})) {
+		return false;
+	}
+	auto valid_name_char = [](char c) noexcept {
+		return (c >= 'a' && c <= 'z')
+			|| (c >= 'A' && c <= 'Z')
+			|| (c >= '0' && c <= '9')
+			|| std::string_view{"-._~!$&'()*+,;="}.find(c) != std::string_view::npos;
+	};
+	if (parts.bracketed_ipv6) {
+		auto const literal = parts.host.substr(1, parts.host.size() - 2);
+		if (literal.starts_with('v') || literal.starts_with('V')) {
+			auto const dot = literal.find('.');
+			return dot != std::string_view::npos
+				&& dot > 1
+				&& dot + 1 < literal.size()
+				&& std::ranges::all_of(
+					   literal.substr(1, dot - 1),
+					   [](char c) { return conflux::utils::hex_char_to_int(c) >= 0; })
+				&& std::ranges::all_of(literal.substr(dot + 1), [&](char c) { return valid_name_char(c) || c == ':'; });
+		}
+		std::array<char, INET6_ADDRSTRLEN> text{};
+		if (literal.empty() || literal.size() >= text.size()) {
+			return false;
+		}
+		std::ranges::copy(literal, text.data());
+		in6_addr address{};
+		return ::inet_pton(AF_INET6, text.data(), &address) == 1;
+	}
+	for (std::size_t i = 0; i < parts.host.size(); ++i) {
+		auto const c = parts.host[i];
+		if (c == '%'
+			&& i + 2 < parts.host.size()
+			&& conflux::utils::hex_char_to_int(parts.host[i + 1]) >= 0
+			&& conflux::utils::hex_char_to_int(parts.host[i + 2]) >= 0) {
+			i += 2;
+		} else if (!valid_name_char(c)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+[[nodiscard]] bool entity_tag_matches(
+	std::string_view condition,
+	std::string_view etag,
+	bool weak = true) noexcept {
+	condition = conflux::utils::trim(condition);
+	if (condition == "*") {
+		return true;
+	}
+	if (weak && etag.starts_with("W/")) {
+		etag.remove_prefix(2);
+	}
+	while (!condition.empty()) {
+		condition = conflux::utils::trim(condition);
+		auto token = condition;
+		if (token.starts_with("W/")) {
+			token.remove_prefix(2);
+		}
+		if (!token.starts_with('"')) {
+			return false;
+		}
+		auto const end = token.find('"', 1);
+		if (end == std::string_view::npos) {
+			return false;
+		}
+		auto const candidate =
+			weak ? token.substr(0, end + 1) : condition.substr(0, condition.size() - token.size() + end + 1);
+		auto remaining = conflux::utils::trim(token.substr(end + 1));
+		if (!remaining.empty() && !remaining.starts_with(',')) {
+			return false;
+		}
+		if (candidate == etag) {
+			return true;
+		}
+		condition = remaining.empty() ? remaining : remaining.substr(1);
+	}
+	return false;
+}
+
+template<class Fields>
+[[nodiscard]] bool is_connection_nominated_header(
+	Fields const &fields,
+	std::string_view name,
+	std::string_view connection,
+	bool multiple) noexcept {
+	if (!multiple) {
+		return header_token_contains(connection, name);
+	}
+	return any_header_value(fields, "connection", [&](std::string_view options) {
+		return header_token_contains(options, name);
 	});
 }
 

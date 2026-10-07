@@ -59,8 +59,15 @@ namespace conflux::http::proxy_detail {
 	http::ClientRequest::Builder builder,
 	conflux::http::RequestView const &req,
 	conflux::http::ProxyOptions const &opts) {
+	auto const connection = req.headers["connection"];
+	bool const multiple_connection_fields = req.headers.count("connection") > 1;
 	for (auto const &[name, value]: req.headers) {
-		if (conflux::http::is_request_controlled_header(name)) {
+		if (conflux::http::is_request_controlled_header(name)
+			|| conflux::http::is_connection_nominated_header(
+				req.headers,
+				name,
+				connection,
+				multiple_connection_fields)) {
 			continue;
 		}
 		builder.header(name, value);

@@ -37,7 +37,9 @@ bool is_valid_client_key(
 
 bool is_valid_handshake(
 	conflux::http::RequestView const &req) {
-	return conflux::http::header_token_contains(req.headers["upgrade"], "websocket")
+	return req.method == "GET"
+		&& req.version == "HTTP/1.1"
+		&& conflux::http::header_token_contains(req.headers["upgrade"], "websocket")
 		&& conflux::http::header_token_contains(req.headers["connection"], "upgrade")
 		&& conflux::utils::trim(req.headers["sec-websocket-version"]) == "13"
 		&& is_valid_client_key(conflux::utils::trim(req.headers["sec-websocket-key"]));
@@ -875,7 +877,9 @@ Router &Router::serve_static(
 	auto const path_sv = conflux::http::path_without_query(std::string_view{req.path});
 
 	if (impl_->middlewares.empty()) {
-		return dispatch_router_sync(*impl_, req, path_sv, is_head);
+		auto resp = dispatch_router_sync(*impl_, req, path_sv, is_head);
+		resp.head_only = resp.head_only || is_head;
+		return resp;
 	}
 
 	// Inner handler: performs route matching + 404. Middleware wraps this whole thing.
@@ -885,7 +889,9 @@ Router &Router::serve_static(
 		return dispatch_router_sync(*impl_, r, next_path, next_is_head);
 	};
 
-	return run_middlewares(req, inner);
+	auto resp = run_middlewares(req, inner);
+	resp.head_only = resp.head_only || is_head;
+	return resp;
 }
 
 [[nodiscard]] std::optional<Response> Router::dispatch_context(
@@ -908,7 +914,9 @@ Router &Router::serve_static(
 			}
 			return dispatch_router_sync(*impl_, r, path_sv, is_head);
 		};
-		return run_middlewares(req, inner);
+		auto resp = run_middlewares(req, inner);
+		resp.head_only = resp.head_only || is_head;
+		return resp;
 	}
 	if (!impl_->context_middlewares.empty()) {
 		return defer_http_task(dispatch_router_context_task(*impl_, req.to_owned(), ctx));

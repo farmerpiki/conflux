@@ -765,37 +765,53 @@ void h3_submit_response(
 		s.response.status_text = "Not Implemented";
 		s.response_body_buf = "HTTP/3 does not support this response kind yet\n";
 	}
+	bool const suppress_body =
+		s.method == "HEAD" || s.response.head_only || conflux::http::must_not_have_body(s.response.status);
+	auto const representation_length =
+		s.response.content_length_hint != 0 ? s.response.content_length_hint : s.response_body_buf.size();
+	if (suppress_body) {
+		s.response_body_buf.clear();
+	}
 	std::vector<nghttp3_nv> nva;
-	nva.reserve(3 + s.response.headers.size() + s.response.set_cookies.size());
-	s.status_str = std::to_string(s.response.status);
-	nva.push_back(
-		{reinterpret_cast<std::uint8_t const *>(":status"),
-		 reinterpret_cast<std::uint8_t const *>(s.status_str.c_str()),
-		 7,
-		 s.status_str.size(),
-		 NGHTTP3_NV_FLAG_NO_COPY_NAME});
-	static constexpr std::string_view kCT = "content-type";
-	nva.push_back(
-		{reinterpret_cast<std::uint8_t const *>(kCT.data()),
-		 reinterpret_cast<std::uint8_t const *>(s.response.content_type.c_str()),
-		 kCT.size(),
-		 s.response.content_type.size(),
-		 NGHTTP3_NV_FLAG_NO_COPY_NAME});
-	s.content_length_str = std::to_string(s.response_body_buf.size());
-	static constexpr std::string_view kCL = "content-length";
-	nva.push_back(
-		{reinterpret_cast<std::uint8_t const *>(kCL.data()),
-		 reinterpret_cast<std::uint8_t const *>(s.content_length_str.c_str()),
-		 kCL.size(),
-		 s.content_length_str.size(),
-		 NGHTTP3_NV_FLAG_NO_COPY_NAME});
-	for (auto const &[k, v]: s.response.headers) {
+	nva.reserve(4 + s.response.headers.size() + s.response.set_cookies.size());
+	auto push_nv = [&nva](std::string_view name, std::string_view value, std::uint8_t flags = 0) {
 		nva.push_back(
-			{reinterpret_cast<std::uint8_t const *>(k.c_str()),
-			 reinterpret_cast<std::uint8_t const *>(v.c_str()),
-			 k.size(),
-			 v.size(),
-			 0});
+			{reinterpret_cast<std::uint8_t const *>(name.data()),
+			 reinterpret_cast<std::uint8_t const *>(value.data()),
+			 name.size(),
+			 value.size(),
+			 flags});
+	};
+	s.status_str = std::to_string(s.response.status);
+	push_nv(":status", s.status_str, NGHTTP3_NV_FLAG_NO_COPY_NAME);
+	auto const supplied_date = std::as_const(s.response.headers)["Date"];
+	push_nv(
+		"date",
+		supplied_date.empty() ? conflux::http::http_date_now() : supplied_date,
+		NGHTTP3_NV_FLAG_NO_COPY_NAME);
+	auto const supplied_type = std::as_const(s.response.headers)["Content-Type"];
+	push_nv(
+		"content-type",
+		supplied_type.empty() ? std::string_view{s.response.content_type} : supplied_type,
+		NGHTTP3_NV_FLAG_NO_COPY_NAME);
+	if (s.response.status == 304 ? s.response.content_length_hint != 0 :
+								   !conflux::http::must_not_have_body(s.response.status)) {
+		s.content_length_str = std::to_string(representation_length);
+		push_nv("content-length", s.content_length_str, NGHTTP3_NV_FLAG_NO_COPY_NAME);
+	}
+	auto const connection = std::as_const(s.response.headers)["connection"];
+	bool const multiple_connection_fields = s.response.headers.count("connection") > 1;
+	for (auto const &[k, v]: s.response.headers) {
+		if (!conflux::http::is_response_framing_header(k)
+			&& !conflux::http::ascii_iequals(k, "date")
+			&& !conflux::http::ascii_iequals(k, "content-type")
+			&& !conflux::http::is_connection_nominated_header(
+				s.response.headers,
+				k,
+				connection,
+				multiple_connection_fields)) {
+			push_nv(k, v);
+		}
 	}
 	for (auto const &sc: s.response.set_cookies) {
 		static constexpr std::string_view kSC = "set-cookie";
@@ -808,7 +824,12 @@ void h3_submit_response(
 	}
 	nghttp3_data_reader dr{};
 	dr.read_data = h3_read_response_body_cb;
-	auto _ = nghttp3_conn_submit_response(c->h3conn.get(), s.stream_id, nva.data(), nva.size(), &dr);
+	auto _ = nghttp3_conn_submit_response(
+		c->h3conn.get(),
+		s.stream_id,
+		nva.data(),
+		nva.size(),
+		suppress_body ? nullptr : &dr);
 }
 struct CidHash {
 	std::size_t operator ()(

@@ -147,23 +147,33 @@ struct StaticAcceptedEncodings {
 	return resp;
 }
 
+[[nodiscard]] std::optional<time_t> parse_static_http_date(
+	std::string_view value) {
+	if (value.empty() || value.size() >= 64) {
+		return {};
+	}
+	std::array<char, 64> text{};
+	std::ranges::copy(value, text.data());
+	for (auto const format: {"%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"}) {
+		tm parsed{};
+		auto const end = ::strptime(text.data(), format, &parsed);
+		if (end != nullptr && *end == '\0') {
+			return ::timegm(&parsed);
+		}
+	}
+	return {};
+}
+
 [[nodiscard]] std::optional<conflux::http::Response> static_conditional_not_modified(
 	http_detail::StaticRequest const &request,
 	std::string_view etag,
 	time_t mtime) {
-	if (auto const &inm = request.if_none_match; !inm.empty() && inm == etag) {
-		return static_not_modified();
+	if (!request.if_none_match.empty()) {
+		return conflux::http::entity_tag_matches(request.if_none_match, etag) ? std::optional{static_not_modified()} :
+																				std::nullopt;
 	}
-	if (auto const ims = request.if_modified_since; !ims.empty() && ims.size() < 64) {
-		std::array<char, 64> ims_buf{};
-		std::ranges::copy(ims, ims_buf.data());
-		tm req_tm{};
-		if (::strptime(ims_buf.data(), "%a, %d %b %Y %H:%M:%S GMT", &req_tm)) {
-			req_tm.tm_isdst = 0;
-			if (mtime <= ::timegm(&req_tm)) {
-				return static_not_modified();
-			}
-		}
+	if (auto const since = parse_static_http_date(request.if_modified_since); since && mtime <= *since) {
+		return static_not_modified();
 	}
 	return std::nullopt;
 }
@@ -823,6 +833,7 @@ conflux::http::Response handle_static_get_request(
 			.if_none_match = std::as_const(req.headers)["if-none-match"],
 			.if_modified_since = std::as_const(req.headers)["if-modified-since"],
 			.range = req.headers["range"],
+			.if_range = req.headers["if-range"],
 			.tls = req.is_tls,
 		};
 
@@ -965,8 +976,9 @@ conflux::http::Response handle_static_get(
 	std::string const &rd,
 	int root_fd,
 	conflux::http::StaticOptions const &static_options,
-	http_detail::StaticRequest const &r,
+	http_detail::StaticRequest const &request,
 	http_detail::StaticCacheStore &static_cache) {
+	auto r = request;
 	try {
 		auto resolved = resolve_static_target(rd, root_fd, static_options, r.file_param);
 		if (resolved.response) {
@@ -985,7 +997,26 @@ conflux::http::Response handle_static_get(
 		auto last_modified = static_last_modified(target.stat.st_mtime);
 
 		if (auto not_modified = static_conditional_not_modified(r, etag, target.stat.st_mtime)) {
+			not_modified->headers["ETag"] = etag;
+			not_modified->headers["Last-Modified"] = last_modified;
+			if (!static_options.cache_control.empty()) {
+				not_modified->headers["Cache-Control"] = static_options.cache_control;
+			}
+			if (!content_encoding.empty()) {
+				not_modified->append_vary("Accept-Encoding");
+			}
 			return std::move(*not_modified);
+		}
+
+		if (!r.if_range.empty()) {
+			auto const validator = conflux::utils::trim(r.if_range);
+			bool const matches = validator.starts_with('"') ?
+									 validator == etag :
+									 (!validator.starts_with("W/")
+									  && parse_static_http_date(validator) == std::optional{target.stat.st_mtime});
+			if (!matches) {
+				r.range = {};
+			}
 		}
 
 		auto const mime = static_mime_type(target.file_param);

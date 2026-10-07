@@ -390,3 +390,10 @@ TEST_CASE(
 	conflux::http::ChunkedDecodeState trailer_state;
 	CHECK(conflux::http::decode_chunked_incremental(oversized_trailer, 0, 64, 8, trailer_state) == -1);
 }
+
+TEST_CASE(
+	"http_server_helpers: SSE includes Date") {
+	auto const headers = conflux::http::format_sse_headers(true);
+	CHECK(headers.find("\r\nDate: ") != std::string::npos);
+	CHECK(headers.ends_with("Connection: close\r\n\r\n"));
+}

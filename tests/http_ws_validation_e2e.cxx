@@ -471,3 +471,19 @@ TEST_CASE(
 	::close(fd);
 	srv.stop();
 }
+
+TEST_CASE(
+	"ws: handshake rejects HEAD and HTTP/1.0") {
+	conflux::http::Router router;
+	router.ws("/ws", [](conflux::http::OwnedRequest const &, conflux::http::WsConn &) {});
+	ScopedTestServer server{ws_test::ws_cfg(), std::move(router)};
+	for (auto const line: {"HEAD /ws HTTP/1.1", "GET /ws HTTP/1.0"}) {
+		conflux::tests::LocalTcpClient client{server.port()};
+		auto const request = std::format(
+			"{}\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+			"dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+			line);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		CHECK(client.read_headers().starts_with("HTTP/1.1 400"));
+	}
+}

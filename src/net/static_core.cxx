@@ -15,6 +15,7 @@ struct StaticRequest {
 	std::string_view if_none_match;
 	std::string_view if_modified_since;
 	std::string_view range;
+	std::string_view if_range;
 	bool tls{};
 };
 
@@ -25,6 +26,7 @@ struct StaticRequestStorage {
 	std::string if_none_match;
 	std::string if_modified_since;
 	std::string range;
+	std::string if_range;
 	bool tls{};
 
 	[[nodiscard]] static StaticRequestStorage from(
@@ -36,6 +38,7 @@ struct StaticRequestStorage {
 			.if_none_match = std::string{request.if_none_match},
 			.if_modified_since = std::string{request.if_modified_since},
 			.range = std::string{request.range},
+			.if_range = std::string{request.if_range},
 			.tls = request.tls,
 		};
 	}
@@ -48,6 +51,7 @@ struct StaticRequestStorage {
 			.if_none_match = if_none_match,
 			.if_modified_since = if_modified_since,
 			.range = range,
+			.if_range = if_range,
 			.tls = tls,
 		};
 	}

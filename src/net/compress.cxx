@@ -460,7 +460,7 @@ Router::Middleware compress_middleware(
 	return [opts](RequestView const &req, Router::Handler const &next) -> Response {
 		auto resp = next(req);
 
-		if (!resp.is_text()) {
+		if (!resp.is_text() || !std::as_const(resp.headers)["Content-Encoding"].empty()) {
 			return resp;
 		}
 		if (resp.text_body().size() < opts.min_body_size) {

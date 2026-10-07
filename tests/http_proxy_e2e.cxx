@@ -380,3 +380,37 @@ TEST_CASE(
 	auto body = extract_body(resp);
 	REQUIRE(body == "127.0.0.1");
 }
+
+TEST_CASE(
+	"proxy: nominated request fields are removed and metadata stays singular") {
+	conflux::http::Router upstream;
+	upstream.get("/echo", [](conflux::http::RequestView const &req) {
+		auto response = conflux::http::Response::text(std::format("{}|{}", req.headers["x-hop"], req.headers["x-end"]));
+		response.headers["Content-Type"] = "text/plain; charset=utf-8";
+		response.headers["Date"] = "Thu, 01 Jan 1970 00:00:00 GMT";
+		return response;
+	});
+	ScopedTestServer target{mw_config(), std::move(upstream)};
+	conflux::http::Router router;
+	auto const options = conflux::http::ProxyOptions{
+		.upstream_host = "127.0.0.1",
+		.upstream_port = target.port(),
+		.path_prefix = "/proxy"};
+	router.add_context(
+		"GET",
+		"/proxy/echo",
+		[options](conflux::http::RequestView const &req, chttp::RequestContext const &ctx)
+			-> conflux::work::root::Task<conflux::http::Response> {
+			co_return co_await conflux::http::async_proxy(req, options, ctx.ring);
+		});
+	ScopedTestServer front{mw_config(), std::move(router)};
+	auto const response =
+		http_get_on(front.port(), "/proxy/echo", "Connection: X-Hop\r\nX-Hop: removed\r\nX-End: retained\r\n");
+	CHECK(extract_body(response) == "|retained");
+	for (auto const field: {"\r\nDate: ", "\r\nContent-Type: "}) {
+		auto const first = response.find(field);
+		REQUIRE(first != std::string::npos);
+		CHECK(response.find(field, first + 1) == std::string::npos);
+	}
+	CHECK(response.find("Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n") != std::string::npos);
+}

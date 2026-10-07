@@ -38,6 +38,7 @@ struct H2Response {
 	std::uint32_t error_code = 0;
 	bool connection_error = false;
 	std::vector<std::pair<std::string, std::string>> trailers;
+	std::vector<std::pair<std::string, std::string>> headers;
 };
 // Minimal synchronous nghttp2 client over a blocking TLS socket.
 // Call get()/post() for serial requests; for concurrent streams use
@@ -352,6 +353,8 @@ private:
 			int st = 0;
 			std::from_chars(v.data(), v.data() + v.size(), st);
 			c->responses_[frame->hd.stream_id].status = st;
+		} else {
+			c->responses_[frame->hd.stream_id].headers.emplace_back(std::string{n}, std::string{v});
 		}
 		return 0;
 	}
@@ -921,4 +924,46 @@ TEST_CASE(
 	auto [status, body] = fx.curl_https("/ping");
 	REQUIRE(status == 0);
 	REQUIRE(body == R"({"ok":true})");
+}
+
+TEST_CASE(
+	"h2: HEAD and body-forbidden statuses preserve response semantics") {
+	conflux::http::Router router;
+	router.get("/body", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::text("representation");
+	});
+	router.get("/empty", [](conflux::http::RequestView const &) { return conflux::http::Response::no_content(); });
+	router.get("/modified", [](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::not_modified("\"tag\"");
+		response.content_length_hint = 14;
+		return response;
+	});
+	conflux::tests::HttpsServerFixture const fixture{std::move(router)};
+	H2Client client{fixture.port()};
+	auto head = client.raw_request({
+		{   ":method",      "HEAD"},
+		{   ":scheme",     "https"},
+		{":authority", "localhost"},
+		{     ":path",     "/body"}
+    });
+	CHECK(head.status == 200);
+	CHECK(head.body.empty());
+	auto header = [](H2Response const &response, std::string_view name) -> std::string_view {
+		for (auto const &[key, value]: response.headers) {
+			if (key == name) {
+				return value;
+			}
+		}
+		return {};
+	};
+	CHECK(header(head, "content-length") == "14");
+	CHECK(!header(head, "date").empty());
+	auto const empty = client.get("/empty");
+	CHECK(empty.status == 204);
+	CHECK(empty.body.empty());
+	CHECK(header(empty, "content-length").empty());
+	auto const modified = client.get("/modified");
+	CHECK(modified.status == 304);
+	CHECK(modified.body.empty());
+	CHECK(header(modified, "content-length") == "14");
 }

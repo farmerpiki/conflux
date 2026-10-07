@@ -1221,3 +1221,31 @@ router.on_error([](http::RequestView const& req, std::exception const& ex) -> ht
     return http::Response::internal_error();
 });
 ```
+
+### Conditional retrieval and response caching
+
+`etag_middleware()` generates validators and conditional 304 responses for
+successful GET/HEAD representations. Error responses retain their status.
+For unsafe methods, configure `ETagOptions::current_etag` to obtain the current
+representation validator before invoking the write handler. Return `nullopt`
+when no representation exists. A matching If-None-Match then returns 412 without
+invoking the handler. Without this callback, unsafe-method conditions belong to
+the handler; the middleware does not turn a completed write into a 304.
+Applications must coordinate validator checks with concurrent writes and place
+authorization before validator lookup.
+
+The shared response cache honors request no-store and response s-maxage.
+Successful unsafe requests invalidate all stored variants for their target URI.
+A retrieval already in progress cannot repopulate an invalidated cache entry.
+
+Static retrieval supports If-None-Match lists, wildcard and weak comparison;
+If-None-Match takes precedence over If-Modified-Since. If-Range must match the
+strong ETag or modification date before a range is served. Conditional 304
+responses preserve validators and cache policy.
+
+`DeferredResponse::on_complete(callback)` observes the final response before it
+is published to the server, including timeout responses. Registration after
+completion invokes the callback immediately. Callbacks run on the registering
+or completing thread under the deferred-response lock; they must be short and
+must not re-enter that deferred response. Response-cache invalidation uses this
+hook so deferred writes invalidate on their final status.

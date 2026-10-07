@@ -60,6 +60,9 @@ export [[nodiscard]] bool parse_chunk_size_line(
 	auto size_digits = size_line_raw;
 	if (auto semi = size_digits.find(';'); semi != std::string_view::npos) {
 		size_digits = size_digits.substr(0, semi);
+		while (!size_digits.empty() && (size_digits.back() == ' ' || size_digits.back() == '\t')) {
+			size_digits.remove_suffix(1);
+		}
 	}
 	if (size_digits.empty() || size_digits.size() > kMaxChunkHexDigits) {
 		return false;

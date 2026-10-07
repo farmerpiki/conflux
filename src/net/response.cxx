@@ -709,6 +709,8 @@ class DeferredResponse {
 	int efd_{-1};
 	mutable std::mutex mtx_{};
 	std::unique_ptr<Response> ready_{};
+	std::vector<std::function<void(Response const &)>> completion_callbacks_{};
+	void notify_completed(Response const &response);
 	std::chrono::steady_clock::time_point deadline_{};
 	conflux::work::root::TaskControl cancel_ctl_{};
 	std::vector<std::shared_ptr<void const>> keep_alive_{};
@@ -725,6 +727,7 @@ public:
 
 	[[nodiscard]] int eventfd_fd() const noexcept;
 	void complete(Response response);
+	void on_complete(std::function<void(Response const &)> callback);
 	[[nodiscard]] bool is_ready() const;
 	[[nodiscard]] std::optional<Response> take_ready();
 	[[nodiscard]] std::chrono::steady_clock::time_point deadline() const;
@@ -763,11 +766,29 @@ void DeferredResponse::complete(
 		if (ready_) {
 			return;
 		}
+		notify_completed(response);
 		ready_ = std::make_unique<Response>(std::move(response));
 	}
 	std::uint64_t wake = 1;
 	if (::write(efd_, &wake, sizeof(wake)) < 0 && errno != EAGAIN) {
 		conflux::utils::eprintln(std::format("DeferredResponse::complete: eventfd write: {}", strerror(errno)));
+	}
+}
+void DeferredResponse::notify_completed(
+	Response const &response) {
+	for (auto const &callback: completion_callbacks_) {
+		try {
+			callback(response);
+		} catch (...) { conflux::utils::eprintln("DeferredResponse completion callback failed"); }
+	}
+	completion_callbacks_.clear();
+}
+void DeferredResponse::on_complete(
+	std::function<void(Response const &)> callback) {
+	std::scoped_lock const lock{mtx_};
+	completion_callbacks_.push_back(std::move(callback));
+	if (ready_) {
+		notify_completed(*ready_);
 	}
 }
 bool DeferredResponse::is_ready() const {
@@ -835,6 +856,7 @@ bool DeferredResponse::expire_if_past_deadline(
 			return false;
 		}
 		ready_ = std::make_unique<Response>(Response::gateway_timeout());
+		notify_completed(*ready_);
 		to_cancel = std::move(cancel_ctl_);
 	}
 	auto _ = to_cancel.request_cancel(conflux::work::root::CancelReason::deadline);

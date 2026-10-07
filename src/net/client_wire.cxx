@@ -11,6 +11,34 @@ namespace client_wire_detail {
 
 using namespace conflux::http;
 
+[[nodiscard]] std::string remove_dot_segments(
+	std::string_view path) {
+	std::string out;
+	out.reserve(path.size());
+	while (!path.empty()) {
+		if (path.starts_with("../")) {
+			path.remove_prefix(3);
+		} else if (path.starts_with("./")) {
+			path.remove_prefix(2);
+		} else if (path.starts_with("/./")) {
+			path.remove_prefix(2);
+		} else if (path == "/.") {
+			path = "/";
+		} else if (path.starts_with("/../") || path == "/..") {
+			path = path == "/.." ? std::string_view{"/"} : path.substr(3);
+			auto const slash = out.rfind('/');
+			out.resize(slash == std::string::npos ? 0 : slash);
+		} else if (path == "." || path == "..") {
+			path = {};
+		} else {
+			auto const end = path.find('/', path.front() == '/' ? 1 : 0);
+			out += path.substr(0, end);
+			path = end == std::string_view::npos ? std::string_view{} : path.substr(end);
+		}
+	}
+	return out;
+}
+
 [[nodiscard]] bool default_header_key_eq(
 	conflux::http::HttpFields const &defaults,
 	std::string_view lhs,
@@ -279,7 +307,7 @@ void strip_redirect_sensitive_request_headers(
 		loc.erase(frag);
 	}
 	if (loc.empty()) {
-		return std::nullopt;
+		return base;
 	}
 	if (loc.starts_with("//")) {
 		std::string abs_url;
@@ -288,9 +316,13 @@ void strip_redirect_sensitive_request_headers(
 		abs_url += ':';
 		abs_url += loc;
 		auto abs = Url::parse(abs_url);
+		if (abs) {
+			abs->path = client_wire_detail::remove_dot_segments(abs->path);
+		}
 		return abs ? std::optional<Url>{std::move(*abs)} : std::nullopt;
 	}
 	if (auto abs = Url::parse(loc); abs) {
+		abs->path = client_wire_detail::remove_dot_segments(abs->path);
 		return std::move(*abs);
 	}
 	Url next = base;
@@ -305,7 +337,7 @@ void strip_redirect_sensitive_request_headers(
 		next.query.clear();
 	}
 	if (loc.starts_with('/')) {
-		next.path = std::move(loc);
+		next.path = client_wire_detail::remove_dot_segments(loc);
 		return next;
 	}
 	std::string_view const base_path = next.path.empty() ? std::string_view{"/"} : std::string_view{next.path};
@@ -322,6 +354,7 @@ void strip_redirect_sensitive_request_headers(
 		new_path += loc;
 		next.path = std::move(new_path);
 	}
+	next.path = client_wire_detail::remove_dot_segments(next.path);
 	return next;
 }
 
@@ -413,6 +446,7 @@ void accumulate_telemetry(
 	std::string_view headers_str,
 	std::size_t max_body_bytes) {
 	ParsedResponseHead parsed;
+	std::string connection_options;
 	auto const nl = headers_str.find("\r\n");
 	auto const status_line = (nl != std::string_view::npos) ? headers_str.substr(0, nl) : headers_str;
 	auto const sp1 = status_line.find(' ');
@@ -486,8 +520,12 @@ void accumulate_telemetry(
 			}
 			parsed.chunked = true;
 		} else if (ascii_iequals(k, "connection")) {
-			parsed.connection_close = header_token_contains(v, "close");
-			parsed.connection_keep_alive = header_token_contains(v, "keep-alive");
+			parsed.connection_close = parsed.connection_close || header_token_contains(v, "close");
+			parsed.connection_keep_alive = parsed.connection_keep_alive || header_token_contains(v, "keep-alive");
+			if (!connection_options.empty()) {
+				connection_options += ',';
+			}
+			connection_options += v;
 		} else if (ascii_iequals(k, "set-cookie")) {
 			parsed.set_cookies.push_back(std::string{v});
 		} else if (!conflux::http::is_hop_by_hop_header(k)) {
@@ -500,6 +538,12 @@ void accumulate_telemetry(
 			HttpError{
 				.kind = HttpErrorKind::protocol,
 				.message = "response has both Content-Length and chunked Transfer-Encoding"});
+	}
+	for (auto const name: header_tokens(connection_options)) {
+		if (ascii_iequals(name, "set-cookie")) {
+			parsed.set_cookies.clear();
+		}
+		auto _ = parsed.headers.erase(name);
 	}
 	return parsed;
 }

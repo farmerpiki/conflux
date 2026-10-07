@@ -238,6 +238,7 @@ struct H2Stream {
 	bool upload_dispatched{};
 	bool regular_header_seen{};
 	bool seen_method{};
+	bool head_only{};
 	bool seen_path{};
 	bool seen_scheme{};
 	bool seen_authority{};

@@ -680,3 +680,49 @@ TEST_CASE(
 	::unlink((std::string{tmpdir} + "/empty.txt").c_str());
 	::rmdir(tmpdir);
 }
+
+TEST_CASE(
+	"static file serving: conditional precedence and If-Range validators") {
+	char tmpdir[] = "/tmp/conflux_conditional_XXXXXX";
+	REQUIRE(::mkdtemp(tmpdir) != nullptr);
+	struct Cleanup {
+		std::string path;
+		~Cleanup() { std::filesystem::remove_all(path); }
+	} cleanup{tmpdir};
+	write_file(tmpdir, "file.txt", "hello representation");
+	conflux::http::Router router;
+	router.serve_static("/s", tmpdir);
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	auto const original = http_get_on(srv.port(), "/s/file.txt");
+	auto const etag = extract_header(original, "ETag");
+	auto const modified = extract_header(original, "Last-Modified");
+	REQUIRE(!etag.empty());
+	for (auto const &condition: {"W/" + etag, "\"other\", " + etag, std::string{"*"}}) {
+		auto const response = http_get_on(srv.port(), "/s/file.txt", std::format("If-None-Match: {}\r\n", condition));
+		CHECK(response.starts_with("HTTP/1.1 304"));
+		CHECK(extract_header(response, "ETag") == etag);
+		CHECK(extract_header(response, "Cache-Control") == extract_header(original, "Cache-Control"));
+		CHECK(response_body(response).empty());
+	}
+	auto const precedence = http_get_on(
+		srv.port(),
+		"/s/file.txt",
+		std::format("If-None-Match: \"other\"\r\nIf-Modified-Since: {}\r\n", modified));
+	CHECK(precedence.starts_with("HTTP/1.1 200"));
+	for (auto const &validator:
+		 {std::string{"\"wrong\""},
+		  "W/" + etag,
+		  std::string{"Thu, 01 Jan 1970 00:00:00 GMT"},
+		  std::string{"invalid"}}) {
+		auto const response =
+			http_get_on(srv.port(), "/s/file.txt", std::format("Range: bytes=0-2\r\nIf-Range: {}\r\n", validator));
+		CHECK(response.starts_with("HTTP/1.1 200"));
+		CHECK(response_body(response) == "hello representation");
+	}
+	for (auto const &validator: {etag, modified}) {
+		auto const response =
+			http_get_on(srv.port(), "/s/file.txt", std::format("Range: bytes=0-2\r\nIf-Range: {}\r\n", validator));
+		CHECK(response.starts_with("HTTP/1.1 206"));
+		CHECK(response_body(response) == "hel");
+	}
+}

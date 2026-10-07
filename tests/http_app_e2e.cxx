@@ -611,11 +611,11 @@ TEST_CASE(
 		},
 		std::chrono::seconds{2},
 		std::chrono::milliseconds{10});
-	auto metrics = (*server)->metrics();
 	auto report = (*server)->drain();
 	if (thread.joinable()) {
 		thread.join();
 	}
+	auto metrics = (*server)->metrics();
 	auto _ = report;
 	REQUIRE(observed_before_drain);
 	REQUIRE(observed->load(std::memory_order_acquire) == static_cast<int>(chttp::UploadErrorKind::body_too_large));

@@ -4,6 +4,7 @@ import std;
 import conflux.net.config;
 import conflux.net.response_cache;
 import conflux.net.router;
+import conflux.work;
 import conflux.tests.support;
 
 using namespace conflux::tests;
@@ -90,7 +91,7 @@ void ensure_resp_cache_server() {
 		router.get("/cache-control-substrings", [](conflux::http::OwnedRequest const &) {
 			int n = ++g_resp_cache_count;
 			auto r = conflux::http::Response::text(std::format("substrings {}", n));
-			r.headers["Cache-Control"] = "no-storehouse, privateer, no-cacheable, s-maxage=0";
+			r.headers["Cache-Control"] = "no-storehouse, privateer, no-cacheable, x-s-maxage=0";
 			return r;
 		});
 		router.get("/semicolon-private", [](conflux::http::OwnedRequest const &) {
@@ -600,4 +601,118 @@ TEST_CASE(
 	clients.clear();
 	CHECK(valid.load());
 	srv.stop();
+}
+
+TEST_CASE(
+	"response_cache: successful unsafe methods invalidate every cached variant") {
+	for (auto const method: {"POST", "PUT", "DELETE"}) {
+		auto version = std::make_shared<std::atomic<int>>(0);
+		conflux::http::Router router;
+		router.use(conflux::http::response_cache_middleware());
+		router.get("/resource", [version](conflux::http::RequestView const &req) {
+			auto response =
+				conflux::http::Response::text(std::format("{}:{}", version->load(), req.headers["x-variant"]));
+			response.headers["Vary"] = "X-Variant";
+			return response;
+		});
+		router.add(method, "/resource", [version](conflux::http::RequestView const &) {
+			++*version;
+			return conflux::http::Response::no_content();
+		});
+		ScopedTestServer srv{mw_config(), std::move(router)};
+		CHECK(extract_body(http_get_on(srv.port(), "/resource", "X-Variant: a\r\n")) == "0:a");
+		CHECK(extract_body(http_get_on(srv.port(), "/resource", "X-Variant: b\r\n")) == "0:b");
+		LocalTcpClient client{srv.port()};
+		auto const request = std::format(
+			"{} /resource HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			method);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		CHECK(client.read_until_close().starts_with("HTTP/1.1 204"));
+		CHECK(extract_body(http_get_on(srv.port(), "/resource", "X-Variant: a\r\n")) == "1:a");
+		CHECK(extract_body(http_get_on(srv.port(), "/resource", "X-Variant: b\r\n")) == "1:b");
+	}
+}
+
+TEST_CASE(
+	"response_cache: request no-store and shared freshness directives") {
+	auto visits = std::make_shared<std::atomic<int>>(0);
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/resource", [visits](conflux::http::RequestView const &req) {
+		auto response = conflux::http::Response::text(std::to_string(++*visits));
+		response.headers["Cache-Control"] = std::string{req.headers["x-response-policy"]};
+		return response;
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	for (auto const headers:
+		 {"Cache-Control: no-store\r\n", "X-Response-Policy: public, max-age=3600, s-maxage=0\r\n"}) {
+		auto const first = http_get_on(srv.port(), "/resource", headers);
+		auto const second = http_get_on(srv.port(), "/resource", headers);
+		CHECK(extract_body(first) != extract_body(second));
+	}
+	auto const first = http_get_on(srv.port(), "/resource", "X-Response-Policy: max-age=0, s-maxage=60\r\n");
+	auto const second = http_get_on(srv.port(), "/resource");
+	CHECK(extract_body(first) == extract_body(second));
+}
+
+TEST_CASE(
+	"response_cache: deferred writes invalidate on completion") {
+	auto version = std::make_shared<std::atomic<int>>(0);
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/resource", [version](conflux::http::RequestView const &) {
+		return conflux::http::Response::text(std::to_string(version->load()));
+	});
+	router.post(
+		"/resource",
+		[version](conflux::http::RequestView const &) -> conflux::work::root::Task<conflux::http::Response> {
+			++*version;
+			co_return conflux::http::Response::no_content();
+		});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	CHECK(extract_body(http_get_on(server.port(), "/resource")) == "0");
+	LocalTcpClient client{server.port()};
+	std::string_view const request =
+		"POST /resource HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+	REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+	CHECK(client.read_until_close().starts_with("HTTP/1.1 204"));
+	CHECK(extract_body(http_get_on(server.port(), "/resource")) == "1");
+}
+
+TEST_CASE(
+	"response_cache: in-flight retrieval cannot restore an invalidated entry") {
+	auto middleware = conflux::http::response_cache_middleware();
+	std::atomic<int> version{0};
+	std::promise<void> reading;
+	auto reading_started = reading.get_future();
+	std::promise<void> resume;
+	auto resumed = resume.get_future();
+	conflux::http::OwnedRequest get;
+	get.method = "GET";
+	get.path = "/resource";
+	get.headers["Host"] = "localhost";
+	conflux::http::OwnedRequest post = get;
+	post.method = "POST";
+	conflux::http::Router::Handler slow = [&](conflux::http::RequestView const &) {
+		auto const snapshot = version.load();
+		reading.set_value();
+		resumed.wait();
+		return conflux::http::Response::text(std::to_string(snapshot));
+	};
+	conflux::http::Router::Handler write = [&](conflux::http::RequestView const &) {
+		++version;
+		return conflux::http::Response::no_content();
+	};
+	std::jthread reader{[&] {
+		auto const result = middleware(get, slow);
+		CHECK(result.text_body() == "0");
+	}};
+	reading_started.wait();
+	CHECK(middleware(post, write).status == 204);
+	resume.set_value();
+	reader.join();
+	conflux::http::Router::Handler current = [&](conflux::http::RequestView const &) {
+		return conflux::http::Response::text(std::to_string(version.load()));
+	};
+	CHECK(middleware(get, current).text_body() == "1");
 }

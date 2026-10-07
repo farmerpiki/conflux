@@ -177,3 +177,32 @@ TEST_CASE(
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(extract_header(resp, "ETag") == "\"custom-etag-42\"");
 }
+
+TEST_CASE(
+	"etag: error responses take precedence over conditional retrieval") {
+	ensure_etag_server();
+	auto const response = http_get_on(g_etag_port, "/missing", "If-None-Match: *\r\n");
+	CHECK(response.starts_with("HTTP/1.1 404"));
+}
+
+TEST_CASE(
+	"etag: unsafe preconditions run before a state-changing handler") {
+	auto writes = std::make_shared<std::atomic<int>>(0);
+	conflux::http::Router router;
+	router.use(
+		conflux::http::etag_middleware(
+			{.current_etag = [](conflux::http::RequestView const &) -> std::optional<std::string> {
+				return "\"current\"";
+			}}));
+	router.post("/write", [writes](conflux::http::RequestView const &) {
+		++*writes;
+		return conflux::http::Response::text("updated");
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	LocalTcpClient client{srv.port()};
+	std::string_view const request =
+		"POST /write HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+	REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+	CHECK(client.read_until_close().starts_with("HTTP/1.1 412"));
+	CHECK(writes->load() == 0);
+}

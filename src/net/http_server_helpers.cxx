@@ -88,17 +88,6 @@ export [[nodiscard]] bool is_valid_header_name(
 	return true;
 }
 
-export std::string_view http_date_now() {
-	static thread_local std::string cached;
-	static thread_local time_t cached_epoch = 0;
-	auto const now = ::time(nullptr);
-	if (now != cached_epoch) {
-		cached_epoch = now;
-		cached = conflux::http::http_date(now);
-	}
-	return cached;
-}
-
 [[nodiscard]] static bool is_valid_header_value(
 	std::string_view value) noexcept {
 	for (auto c: value) {
@@ -111,11 +100,6 @@ export std::string_view http_date_now() {
 		}
 	}
 	return true;
-}
-
-[[nodiscard]] static bool must_not_have_body(
-	int status) noexcept {
-	return (status >= 100 && status < 200) || status == 204 || status == 304;
 }
 
 [[nodiscard]] static bool is_valid_reason_phrase(
@@ -189,11 +173,14 @@ export std::string format_response(
 		out += r.status_text;
 	}
 	out += "\r\nDate: ";
-	append_sv(out, http_date_now());
+	auto const supplied_date = r.headers["Date"];
+	append_sv(out, supplied_date.empty() || !is_valid_header_value(supplied_date) ? http_date_now() : supplied_date);
 	out += "\r\n";
-	if (!r.content_type.empty() && is_valid_header_value(r.content_type)) {
+	auto const supplied_type = r.headers["Content-Type"];
+	auto const content_type = supplied_type.empty() ? std::string_view{r.content_type} : supplied_type;
+	if (!content_type.empty() && is_valid_header_value(content_type)) {
 		out += "Content-Type: ";
-		out += r.content_type;
+		out += content_type;
 		out += "\r\n";
 	}
 	if (r.status == 304) {
@@ -207,8 +194,13 @@ export std::string format_response(
 		conflux::http::detail::append_decimal(out, r.content_length());
 		out += "\r\n";
 	}
+	auto const connection = r.headers["connection"];
+	bool const multiple_connection_fields = r.headers.count("connection") > 1;
 	for (auto const &[k, v]: r.headers) {
-		if (conflux::http::is_response_framing_header(k)) {
+		if (conflux::http::is_response_framing_header(k)
+			|| ascii_iequals(k, "date")
+			|| ascii_iequals(k, "content-type")
+			|| is_connection_nominated_header(r.headers, k, connection, multiple_connection_fields)) {
 			continue;
 		}
 		if (!is_valid_header_name(k) || !is_valid_header_value(v)) {
@@ -241,21 +233,11 @@ export std::string format_response(
 
 export std::string format_sse_headers(
 	bool close) {
-	static constexpr std::string_view kKeepAlive =
-		"HTTP/1.1 200 OK\r\n"
-		"Content-Type: text/event-stream\r\n"
-		"Cache-Control: no-cache\r\n"
-		"Transfer-Encoding: chunked\r\n"
-		"Connection: keep-alive\r\n"
-		"\r\n";
-	static constexpr std::string_view kClose =
-		"HTTP/1.1 200 OK\r\n"
-		"Content-Type: text/event-stream\r\n"
-		"Cache-Control: no-cache\r\n"
-		"Transfer-Encoding: chunked\r\n"
-		"Connection: close\r\n"
-		"\r\n";
-	return std::string{close ? kClose : kKeepAlive};
+	std::string out{"HTTP/1.1 200 OK\r\nDate: "};
+	out += http_date_now();
+	out += "\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n";
+	out += close ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n";
+	return out;
 }
 
 export [[nodiscard]] std::string format_http_chunk(

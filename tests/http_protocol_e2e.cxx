@@ -609,7 +609,7 @@ TEST_CASE(
 	REQUIRE(resp.find("Location: /api/ping\r\n") != std::string::npos);
 }
 TEST_CASE(
-	"HTTPS redirect uses normalized absolute-form target") {
+	"HTTPS redirect uses absolute-form authority and normalized target") {
 	Config cfg = mw_config();
 	cfg.http_redirect_to_https = true;
 	cfg.https_redirect_hosts = {"example.com"};
@@ -619,7 +619,7 @@ TEST_CASE(
 
 	LocalTcpClient client{srv.port()};
 	std::string_view const req =
-		"GET http://ignored.test/path?q=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+		"GET http://example.com/path?q=1 HTTP/1.1\r\nHost: ignored.test\r\nConnection: close\r\n\r\n";
 	(void)client.send(req);
 	auto resp = client.read_until_close();
 	REQUIRE(resp.starts_with("HTTP/1.1 308 Permanent Redirect"));
@@ -663,4 +663,74 @@ TEST_CASE(
 	auto n = ::recv(fd, &probe, 1, 0);
 	::close(fd);
 	REQUIRE(n == 0); // server closed
+}
+
+TEST_CASE(
+	"HTTP compliance: Host syntax and absolute-form authority") {
+	conflux::http::Router router;
+	router.get("/authority", [](conflux::http::RequestView const &req) {
+		return conflux::http::Response::text(std::string{req.headers["host"]});
+	});
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	for (auto const host: {"bad host", "foo/bar", "[bad", "foo:abc", "[xyz]", "bad%xx", "::1"}) {
+		LocalTcpClient client{srv.port()};
+		auto const request = std::format("GET /authority HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", host);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		CHECK(client.read_until_close().starts_with("HTTP/1.1 400"));
+	}
+	for (auto const host: {"example.test:80", "[::1]:80", "[v1.foo]:80", "encoded%20host"}) {
+		LocalTcpClient client{srv.port()};
+		auto const request = std::format("GET /authority HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", host);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		CHECK(client.read_until_close().starts_with("HTTP/1.1 200"));
+	}
+	LocalTcpClient client{srv.port()};
+	std::string_view const request =
+		"GET http://target.test:8080/authority?q=1 HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n";
+	REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+	auto const response = client.read_until_close();
+	CHECK(response.ends_with("\r\n\r\ntarget.test:8080"));
+}
+
+TEST_CASE(
+	"HTTP compliance: HEAD suppresses missing, error and middleware bodies") {
+	for (auto const path: {"/missing", "/error", "/early", "/sse-early", "/api/task-ping"}) {
+		conflux::http::Router router;
+		router.use([](conflux::http::RequestView const &req, conflux::http::Router::Handler const &next) {
+			if (req.path == "/sse-early") {
+				auto channel = std::make_shared<conflux::http::SseChannel>();
+				channel->close();
+				return conflux::http::Response::sse(std::move(channel));
+			}
+			return req.path == "/early" ? conflux::http::Response::forbidden() : next(req);
+		});
+		router.get("/error", [](conflux::http::RequestView const &) -> conflux::http::Response {
+			throw std::runtime_error{"expected error"};
+		});
+		router.get(
+			"/api/task-ping",
+			[](conflux::http::RequestView const &) -> conflux::work::root::Task<conflux::http::Response> {
+				co_return conflux::http::Response::text("deferred content");
+			});
+		ScopedTestServer srv{mw_config(), std::move(router)};
+		LocalTcpClient client{srv.port()};
+		auto const request = std::format("HEAD {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		auto const response = client.read_until_close();
+		REQUIRE(response.find("\r\n\r\n") != std::string::npos);
+		CHECK(response.ends_with("\r\n\r\n"));
+	}
+}
+
+TEST_CASE(
+	"HTTP compliance: chunk extensions accept permitted whitespace") {
+	ensure_server();
+	LocalTcpClient client{g_test_port};
+	std::string_view const request =
+		"POST /api/echo-body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5 "
+		"\t; foo=\"ok\"\r\nhello\r\n0 ; final=yes\r\n\r\n";
+	REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+	auto const response = client.read_until_close();
+	CHECK(response.starts_with("HTTP/1.1 200"));
+	CHECK(response.ends_with("\r\n\r\nhello"));
 }

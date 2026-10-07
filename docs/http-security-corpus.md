@@ -25,7 +25,8 @@ HTTP lifecycle tests; configuration defaults live in `tests/config_test.cxx`.
 - NUL bytes in headers return `400`;
 - header lines without `:` return `400`;
 - field names containing spaces before `:` return `400`;
-- HTTP/1.1 requests with missing or duplicate `Host` return `400`.
+- HTTP/1.1 requests with missing, duplicate, or syntactically invalid `Host` return `400`;
+- absolute-form requests use the request-target authority for routing and redirects.
 
 ### Framing and smuggling
 
@@ -46,7 +47,9 @@ HTTP lifecycle tests; configuration defaults live in `tests/config_test.cxx`.
 
 - too many chunks return `400`;
 - oversized trailers return `400`;
-- huge declared chunks return `413`.
+- huge declared chunks return `413`;
+- chunk extensions accept permitted whitespace before the semicolon, including
+  on the final zero-sized chunk.
 
 ### Configured defaults
 

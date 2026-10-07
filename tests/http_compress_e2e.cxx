@@ -265,3 +265,18 @@ TEST_CASE(
 	REQUIRE(vary.find("Origin") != std::string::npos);
 	REQUIRE(vary.find("Accept-Encoding") != std::string::npos);
 }
+
+TEST_CASE(
+	"compress: existing content coding is preserved without recompression") {
+	conflux::http::Router router;
+	router.use(conflux::http::compress_middleware({.min_body_size = 0}));
+	router.get("/encoded", [](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text(std::string(512, 'A'));
+		response.headers["Content-Encoding"] = "custom";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/encoded", "Accept-Encoding: gzip\r\n");
+	CHECK(response.find("Content-Encoding: custom\r\n") != std::string::npos);
+	CHECK(response.ends_with(std::string(512, 'A')));
+}

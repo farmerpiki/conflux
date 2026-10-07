@@ -18,33 +18,27 @@ struct ETagOptions {
 	// Use weak ETags (W/"hash"). Weak ETags are semantically equivalent
 	// but tolerate minor std::byte-level differences (e.g. gzip vary).
 	bool weak{false};
+	std::function<std::optional<std::string>(RequestView const &)> current_etag{};
 };
-namespace etag_detail {
-
-std::string_view weak_value(
-	std::string_view tag) noexcept {
-	if (tag.starts_with("W/")) {
-		tag.remove_prefix(2);
-	}
-	return tag;
-}
-bool weak_match(
-	std::string_view lhs,
-	std::string_view rhs) noexcept {
-	return weak_value(lhs) == weak_value(rhs);
-}
-conflux::http::Response not_modified(
-	std::string_view etag) {
-	return conflux::http::Response::not_modified(etag);
-}
-
-} // namespace etag_detail
 Router::Middleware etag_middleware(
 	ETagOptions opts = {}) {
 	return [opts](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
+		if (req.method != "GET" && req.method != "HEAD") {
+			auto const condition = req.headers["if-none-match"];
+			if (opts.current_etag && !condition.empty()) {
+				auto const current = opts.current_etag(req);
+				if (current && entity_tag_matches(condition, *current)) {
+					return Response{.status = 412, .status_text = "Precondition Failed"};
+				}
+			}
+			return next(req);
+		}
 		auto resp = next(req);
+		if (resp.status < 200 || resp.status >= 300) {
+			return resp;
+		}
 
 		// Skip: already has ETag, empty body, SSE/WS, or mmap response.
 		if (!std::as_const(resp.headers)["ETag"].empty()) {
@@ -65,11 +59,15 @@ Router::Middleware etag_middleware(
 		// Check If-None-Match (comma-separated list of ETags).
 		auto inm = req.headers["if-none-match"];
 		if (!inm.empty()) {
-			bool const matched = std::ranges::any_of(conflux::http::header_tokens(inm), [&](std::string_view token) {
-				return token == "*" || etag_detail::weak_match(token, etag);
-			});
-			if (matched) {
-				return etag_detail::not_modified(etag);
+			if (entity_tag_matches(inm, etag)) {
+				auto not_modified = conflux::http::Response::not_modified(etag);
+				for (auto const name: {"Cache-Control", "Content-Location", "Date", "Expires", "Vary"}) {
+					auto const value = std::as_const(resp.headers)[name];
+					if (!value.empty()) {
+						not_modified.headers[name] = std::string{value};
+					}
+				}
+				return not_modified;
 			}
 		}
 		return resp;

@@ -441,3 +441,12 @@ TEST_CASE(
 	CHECK(owned.files[0].data == "payload");
 	CHECK(owned.body == "body");
 }
+
+TEST_CASE(
+	"http core: entity-tag lists support quoted commas and weak comparison") {
+	CHECK(conflux::http::entity_tag_matches("\"other\", W/\"a,b\"", "\"a,b\""));
+	CHECK(conflux::http::entity_tag_matches("\"a,b\", \"tag\"", "W/\"tag\""));
+	CHECK_FALSE(conflux::http::entity_tag_matches("W/\"tag\"", "\"tag\"", false));
+	CHECK(conflux::http::entity_tag_matches("\"tag\"", "\"tag\"", false));
+	CHECK_FALSE(conflux::http::entity_tag_matches("\"wrong\"", "\"tag\""));
+}

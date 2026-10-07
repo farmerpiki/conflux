@@ -198,6 +198,9 @@ export conflux::http::Response router_defer_http_task(
 	auto const &error_handler) {
 	try {
 		auto resp = route.handler(req);
+		if (is_head && resp.is_ws_upgrade()) {
+			resp = conflux::http::Response::bad_request();
+		}
 		if (is_head) {
 			resp.head_only = true;
 		}

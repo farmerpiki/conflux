@@ -142,6 +142,7 @@ void emit_rejection(
 	conflux::http::HttpRejectReason reason,
 	std::string_view alt_svc) {
 	auto r = conflux::http::make_rejection_response(reason);
+	r.head_only = raw.starts_with("HEAD ");
 	{
 		std::scoped_lock lk{ring.metrics_mu_};
 		conflux::http::note_rejection(ring.rejection_counters_, reason);
@@ -199,6 +200,10 @@ void emit_rejection(
 	}
 	if (host_count > 1) {
 		emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::duplicate_host, ring.alt_svc_header);
+		return false;
+	}
+	if (!conflux::http::is_valid_authority(common_headers.host)) {
+		emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::malformed_request, ring.alt_svc_header);
 		return false;
 	}
 	return true;
@@ -646,6 +651,7 @@ void install_response_state(
 	conflux::http::RequestView const &req,
 	std::shared_ptr<std::string> request_storage,
 	std::shared_ptr<std::vector<conflux::http::UploadedFile>> request_files) {
+	resp.head_only = resp.head_only || req.method == "HEAD";
 	if (resp.is_deferred()) {
 #if CONFLUX_HAS_HTTP2
 		if (conn.is_h2) {
@@ -681,7 +687,7 @@ void install_response_state(
 		conn.close_after_send = false;
 		conn.own_response = conflux::http::format_response(resp);
 		conn.has_response = true;
-	} else if (resp.is_sse()) {
+	} else if (resp.is_sse() && !resp.head_only) {
 		conn.close_after_send = true;
 		conn.is_sse = true;
 		conn.sse_efd = resp.sse_channel_ptr()->eventfd_fd();
@@ -764,6 +770,28 @@ void dispatch_request(
 
 	if (!validate_http1_host_headers(conn, raw, ring, version, common_headers)) {
 		return;
+	}
+
+	if (parsed.target.starts_with("http://") || parsed.target.starts_with("https://")) {
+		auto const scheme_end = parsed.target.find("://") + 3;
+		auto const authority_end = parsed.target.find_first_of("/?", scheme_end);
+		auto const authority = parsed.target.substr(
+			scheme_end,
+			authority_end == std::string_view::npos ? authority_end : authority_end - scheme_end);
+		if (authority.empty() || !conflux::http::is_valid_authority(authority)) {
+			emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::malformed_request, ring.alt_svc_header);
+			return;
+		}
+		auto const original = std::move(headers);
+		headers = conflux::http::HttpFieldsView{true};
+		headers.reserve(original.size());
+		for (auto const &[name, value]: original) {
+			if (!conflux::http::ascii_iequals(name, "host")) {
+				headers.emplace_back(name, value);
+			}
+		}
+		headers.emplace_back("host", authority);
+		common_headers.host = authority;
 	}
 
 	if (maybe_make_https_redirect_response(
