@@ -127,8 +127,12 @@ public:
 			return;
 		}
 		if (s.mode == SlotMode::multishot && res >= 0 && flags.any(conflux::uring::cqe_flags::more)) {
-			if (s.fn) {
-				s.fn(IoResult{.res = res, .flags = flags});
+			auto fn = std::move(s.fn);
+			if (fn) {
+				fn(IoResult{.res = res, .flags = flags});
+			}
+			if (slots_[slot].in_use && slots_[slot].gen == gen) {
+				slots_[slot].fn = std::move(fn);
 			}
 			return;
 		}

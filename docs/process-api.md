@@ -58,6 +58,19 @@ cleanup. Every mapped destination remains open when `close_other_fds` is true,
 including mappings above standard input/output/error. Mapping cycles are
 supported. Sources and destinations must be non-negative, and destinations
 must be unique; invalid mappings fail the spawn operation before `exec`.
+Mappings containing `INT_MAX` are rejected with `std::errc::invalid_argument`
+because descriptor relocation requires a representable higher descriptor.
+
+`Stdio::from_fd` requires an open, non-negative descriptor. Invalid descriptors
+fail spawning with `std::errc::bad_file_descriptor`, including negative values
+that previously collided with internal stdio modes.
+
+`spawn_clone` accepts zero or combinations of `CLONE_NEWCGROUP`, `CLONE_NEWIPC`,
+`CLONE_NEWNET`, `CLONE_NEWNS`, `CLONE_NEWPID`, `CLONE_NEWUSER`, and `CLONE_NEWUTS`.
+Other flags return `std::errc::invalid_argument` before child setup. The function
+always uses `SIGCHLD`; shared-memory, shared-descriptor, thread, and flags
+requiring additional clone arguments are unsupported. Namespace creation still
+depends on kernel support and the caller's privileges.
 
 ## Manual lifecycle
 

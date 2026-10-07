@@ -6,6 +6,8 @@ import std;
 import conflux.templates;
 import conflux.templates.watch;
 import conflux.file_io;
+import conflux.file_watch;
+import conflux.work.uring_executor;
 import conflux.uring.completion;
 
 namespace {
@@ -25,6 +27,9 @@ struct RingContext {
 	io_uring ring{};
 	conflux::uring::CompletionTable completions{};
 	bool initialized = false;
+	explicit RingContext(
+		std::size_t completion_capacity = 64)
+		: completions{completion_capacity} {}
 	~RingContext() {
 		if (initialized) {
 			::io_uring_queue_exit(&ring);
@@ -33,6 +38,87 @@ struct RingContext {
 };
 
 } // namespace
+
+TEST_CASE(
+	"file_watch: stopping drains active and queued polls",
+	"[file_watch][review-regression]") {
+	bool submitted = false;
+	bool foreign_thread = false;
+	bool full_queue = false;
+	bool replace_watcher = false;
+	bool stop_from_callback = false;
+	SECTION("queued poll") {}
+	SECTION("submitted poll") {
+		submitted = true;
+	}
+	SECTION("foreign thread") {
+		submitted = true;
+		foreign_thread = true;
+	}
+	SECTION("full submission queue") {
+		full_queue = true;
+	}
+	SECTION("move assignment") {
+		replace_watcher = true;
+	}
+	SECTION("event callback") {
+		stop_from_callback = true;
+	}
+	RingContext context{2};
+	REQUIRE(::io_uring_queue_init(16, &context.ring, 0) == 0);
+	context.initialized = true;
+	conflux::file_io::FileReader reader{&context.ring, &context.completions, [](std::uint32_t slot, std::uint32_t gen) {
+											return (std::uint64_t{gen} << 32U) | slot;
+										}};
+	conflux::file_io::CurrentFileReaderScope const scope{&reader};
+	WatchDir directory;
+	std::atomic<unsigned> errors{};
+	for (unsigned iteration = 0; iteration < 8; ++iteration) {
+		conflux::file_watch::FileWatcher watcher;
+		watcher.watch_directory(directory.path);
+		watcher.on_error([&](std::exception_ptr) { ++errors; });
+		if (stop_from_callback) {
+			watcher.on_events([&](std::vector<conflux::file_watch::FileEvent>) { watcher.stop(); });
+		}
+		watcher.start();
+		if (submitted) {
+			REQUIRE(::io_uring_submit(&context.ring) >= 0);
+		}
+		if (full_queue) {
+			while (::io_uring_sq_space_left(&context.ring) > 0) {
+				auto *sqe = ::io_uring_get_sqe(&context.ring);
+				REQUIRE(sqe != nullptr);
+				::io_uring_prep_nop(sqe);
+				::io_uring_sqe_set_data64(sqe, std::numeric_limits<std::uint64_t>::max());
+			}
+		}
+		if (stop_from_callback) {
+			std::ofstream output{std::format("{}/event-{}", directory.path, iteration)};
+			output << "event";
+			REQUIRE(output.good());
+		} else if (foreign_thread) {
+			std::jthread worker{[&] { watcher.stop(); }};
+			worker.join();
+		} else {
+			if (replace_watcher) {
+				watcher = conflux::file_watch::FileWatcher{};
+			}
+			watcher.stop();
+		}
+		auto const result = conflux::work::sync_pump_uring_until(
+			context.ring,
+			context.completions,
+			[&] { return context.completions.pending() == 0; },
+			std::chrono::seconds{2},
+			conflux::file_io::DefaultUdDecoder{});
+		CHECK(result.stop == conflux::work::UringPumpStop::completed);
+		CHECK(context.completions.pending() == 0);
+		watcher.stop();
+		CHECK_THROWS_AS(watcher.watch_directory(directory.path), std::logic_error);
+		CHECK_THROWS_AS(watcher.start(), std::logic_error);
+	}
+	CHECK(errors == 0);
+}
 
 TEST_CASE(
 	"template: watcher move assignment stops the replaced worker",

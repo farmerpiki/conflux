@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,6 +33,58 @@ std::string drain_stdout(
 }
 
 } // namespace
+TEST_CASE(
+	"process: spawn validates clone flags before child setup",
+	"[process][review-regression]") {
+	for (std::uint64_t const flags:
+		 {std::uint64_t{CLONE_VM},
+		  std::uint64_t{CLONE_FILES},
+		  std::uint64_t{CLONE_FS},
+		  std::uint64_t{CLONE_THREAD},
+		  std::uint64_t{CLONE_VFORK},
+		  std::uint64_t{SIGCHLD},
+		  std::uint64_t{CLONE_NEWNS | CLONE_FILES},
+		  std::uint64_t{1} << 63U}) {
+		auto process = conflux::process::spawn_clone("/bin/true", {}, {}, flags);
+		REQUIRE_FALSE(process.has_value());
+		CHECK(process.error() == std::errc::invalid_argument);
+	}
+	auto process = conflux::process::spawn_clone("/bin/true", {}, {}, 0);
+	REQUIRE(process.has_value());
+	CHECK(process->wait() == 0);
+}
+
+TEST_CASE(
+	"process: invalid standard descriptors report EBADF",
+	"[process][review-regression]") {
+	for (int const fd: {-1, -2, -3, std::numeric_limits<int>::max()}) {
+		for (std::size_t stream = 0; stream < 3; ++stream) {
+			conflux::process::SpawnOptions options;
+			auto const streams = std::array{&options.stdin_, &options.stdout_, &options.stderr_};
+			*streams[stream] = conflux::process::Stdio::from_fd(fd);
+			errno = EBUSY;
+			auto process = conflux::process::spawn("/bin/true", {}, options);
+			REQUIRE_FALSE(process.has_value());
+			CHECK(process.error() == std::errc::bad_file_descriptor);
+		}
+	}
+}
+
+TEST_CASE(
+	"process: extreme descriptor mappings do not overflow",
+	"[process][review-regression]") {
+	for (auto const &mapping: {
+			 std::pair{                   STDIN_FILENO, std::numeric_limits<int>::max()},
+			 std::pair{std::numeric_limits<int>::max(),                   STDOUT_FILENO}
+    }) {
+		conflux::process::SpawnOptions options;
+		options.fd_map.push_back(mapping);
+		auto process = conflux::process::spawn("/bin/true", {}, options);
+		REQUIRE_FALSE(process.has_value());
+		CHECK(process.error() == std::errc::invalid_argument);
+	}
+}
+
 TEST_CASE(
 	"process: stdio swaps preserve their original sources",
 	"[process][review-regression]") {

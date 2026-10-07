@@ -48,11 +48,22 @@ throws `std::logic_error` when no ring context exists and `std::runtime_error`
 when the ring cannot accept the poll operation. Repeated `start()` calls while
 active are harmless.
 
-`stop()` is idempotent and closes the inotify descriptor. A stopped watcher is
+`stop()` is idempotent and requests cancellation of its multishot poll on the
+reader's owner lane, including when called from another thread. Without an active
+poll it closes the descriptor immediately. With an active or queued poll, it
+keeps the descriptor alive until the terminal completion is dispatched, so a
+queued operation cannot attach to a reused descriptor. Keep the reader, ring,
+and completion table alive and pump them until accepted cancellation and poll
+completions have drained. Cancellation or handoff failures are sent to `on_error`.
+
+A stopped watcher is
 one-shot and cannot be restarted; construct another watcher instead. New watch
 registrations after stop throw `std::logic_error`. Descriptor access is
 synchronized with callbacks and concurrent stop calls so shutdown cannot race
 a read or registration onto a reused descriptor.
+Destruction and move assignment stop the old watcher through the same path.
+Callbacks already running when stop begins may finish; later event delivery is
+suppressed.
 
 Callbacks execute from the ring completion path. Keep them bounded and
 non-blocking. Read/poll failures and exceptions from event processing are sent

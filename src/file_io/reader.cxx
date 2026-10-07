@@ -191,20 +191,21 @@ public:
 		std::uint32_t gen) const {
 		return encode_ud_(slot, gen);
 	}
-	[[nodiscard]] bool poll_add_multi(
+	[[nodiscard]] std::optional<std::uint64_t> poll_add_multi(
 		int fd,
 		short poll_mask,
 		CompletionFn on_event) {
 		auto *sqe = io_uring_get_sqe(ring_);
 		if (sqe == nullptr) {
-			return false;
+			return std::nullopt;
 		}
 		conflux::uring::Sqe{sqe}.prep_poll_multishot(
 			conflux::uring::SqeFd{fd},
 			conflux::uring::PollFlags{static_cast<unsigned>(poll_mask)});
 		auto [slot, gen] = completions_->reserve_multishot(std::move(on_event));
-		io_uring_sqe_set_data64(sqe, encode_ud_(slot, gen));
-		return true;
+		auto const token = encode_ud_(slot, gen);
+		io_uring_sqe_set_data64(sqe, token);
+		return token;
 	}
 	[[nodiscard]] bool poll_add_oneshot(
 		int fd,

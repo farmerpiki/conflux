@@ -382,6 +382,18 @@ void close_stdio_pipes(
 [[nodiscard]] SpawnStdioPlan prepare_spawn_stdio(
 	SpawnOptions const &opts) {
 	SpawnStdioPlan stdio;
+	for (auto const &stream: {opts.stdin_, opts.stdout_, opts.stderr_}) {
+		if (stream.kind == Stdio::Kind::Fd) {
+			if (stream.fd < 0) {
+				stdio.error = std::make_error_code(std::errc::bad_file_descriptor);
+				return stdio;
+			}
+			if (::fcntl(stream.fd, F_GETFD) < 0) {
+				stdio.error = std::error_code{errno, std::system_category()};
+				return stdio;
+			}
+		}
+	}
 	stdio.child_in = setup_stdio(opts.stdin_, true, stdio.in_pipe, stdio.parent_in);
 	stdio.child_out = setup_stdio(opts.stdout_, false, stdio.out_pipe, stdio.parent_out);
 	stdio.child_err = setup_stdio(opts.stderr_, false, stdio.err_pipe, stdio.parent_err);
@@ -517,6 +529,10 @@ void close_fd_map_sources(
 	for (int const fd: {stdio.child_in, stdio.child_out, stdio.child_err}) {
 		highest_fd = std::max(highest_fd, fd);
 	}
+	if (highest_fd == std::numeric_limits<int>::max()) {
+		plan.error = std::make_error_code(std::errc::invalid_argument);
+		return plan;
+	}
 	if (exec_err_pipe[1].get() <= STDERR_FILENO
 		|| std::ranges::find(destinations, exec_err_pipe[1].get()) != destinations.end()) {
 		int const relocated = ::fcntl(exec_err_pipe[1].get(), F_DUPFD_CLOEXEC, highest_fd + 1);
@@ -529,6 +545,10 @@ void close_fd_map_sources(
 	}
 	plan.entries.reserve(opts.fd_map.size());
 	for (auto const &[src, dst]: opts.fd_map) {
+		if (highest_fd == std::numeric_limits<int>::max()) {
+			plan.error = std::make_error_code(std::errc::invalid_argument);
+			return plan;
+		}
 		int const copy = ::fcntl(src, F_DUPFD_CLOEXEC, highest_fd + 1);
 		if (copy < 0) {
 			plan.error = std::error_code{errno, std::system_category()};
@@ -656,6 +676,11 @@ export std::expected<Process, std::error_code> spawn_clone(
 	std::vector<std::string_view> const &args,
 	SpawnOptions const &opts,
 	std::uint64_t clone_flags) {
+	constexpr std::uint64_t supported_flags =
+		CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS;
+	if ((clone_flags & ~supported_flags) != 0) {
+		return std::unexpected{std::make_error_code(std::errc::invalid_argument)};
+	}
 	auto image = prepare_spawn_image(exe, args, opts);
 
 	auto stdio = prepare_spawn_stdio(opts);

@@ -68,6 +68,13 @@ and `cancel_all()`; the reader releases its notification at destruction.
 
 ## Cancellation And Timeouts
 
+`FileReader::poll_add_multi(fd, mask, callback)` returns
+`std::optional<std::uint64_t>`. An empty result means the submission queue was
+full; a successful result contains the poll's encoded user-data token, suitable
+for `async_poll_remove`. The token may be zero. Keep the polled descriptor alive
+until the terminal completion, including when cancelling before submission.
+See the [multishot token migration note](migration/poll-multishot-token.md).
+
 Async file and socket operations are best effort to cancel after submission.
 `FileReader::async_cancel(...)` and `async_cancel_fd(...)` request kernel
 cancellation; a matching CQE may still arrive and the owning task/result decides

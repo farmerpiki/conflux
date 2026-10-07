@@ -2,6 +2,7 @@ module;
 
 #include <cerrno>
 #include <fcntl.h>
+#include <liburing.h>
 #include <poll.h>
 #include <sys/inotify.h>
 #include <unistd.h>
@@ -11,6 +12,7 @@ export module conflux.file_watch;
 import std;
 import conflux.types;
 import conflux.file_io;
+import conflux.work;
 import conflux.uring.completion;
 
 namespace conflux::file_watch {
@@ -45,12 +47,41 @@ export class FileWatcher {
 		std::mutex fd_mtx{};
 		std::mutex callback_mtx{};
 		std::mutex watches_mtx{};
-		~Impl() {
+		conflux::file_io::FileReader *reader{};
+		std::shared_ptr<conflux::work::RingLane> lane{};
+		std::optional<std::uint64_t> poll_token{};
+		~Impl() { close_fd(); }
+		void close_fd() noexcept {
 			std::scoped_lock const lk{fd_mtx};
 			if (fd >= 0) {
 				::close(fd);
 				fd = -1;
 			}
+		}
+		void cancel_poll(
+			std::shared_ptr<Impl> const &self) {
+			auto *sqe = ::io_uring_get_sqe(reader->ring());
+			if (sqe == nullptr) {
+				int const submitted = ::io_uring_submit(reader->ring());
+				if (submitted < 0) {
+					throw std::system_error{-submitted, std::generic_category(), "inotify cancel submit"};
+				}
+				sqe = ::io_uring_get_sqe(reader->ring());
+				if (sqe == nullptr) {
+					throw std::runtime_error{"inotify cancel SQ full"};
+				}
+			}
+			::io_uring_prep_poll_remove(sqe, *poll_token);
+			auto const [slot, gen] = reader->completions()->reserve([self](IoResult r) {
+				if (r.res < 0 && r.res != -ENOENT && r.res != -EALREADY) {
+					try {
+						self->emit_error(
+							std::make_exception_ptr(
+								std::system_error{-r.res, std::generic_category(), "inotify cancel"}));
+					} catch (...) {}
+				}
+			});
+			::io_uring_sqe_set_data64(sqe, reader->encode_ud(slot, gen));
 		}
 		[[nodiscard]] std::string root_for(
 			int wd) {
@@ -111,7 +142,7 @@ export class FileWatcher {
 				ssize_t n = 0;
 				{
 					std::scoped_lock const lk{fd_mtx};
-					if (fd < 0) {
+					if (fd < 0 || stopped.test(std::memory_order_acquire)) {
 						break;
 					}
 					n = ::read(fd, buf.data(), buf.size());
@@ -174,7 +205,14 @@ public:
 	FileWatcher(FileWatcher const &) = delete;
 	FileWatcher &operator =(FileWatcher const &) = delete;
 	FileWatcher(FileWatcher &&) noexcept = default;
-	FileWatcher &operator =(FileWatcher &&) noexcept = default;
+	FileWatcher &operator =(
+		FileWatcher &&other) noexcept {
+		if (this != &other) {
+			stop();
+			impl_ = std::move(other.impl_);
+		}
+		return *this;
+	}
 	void on_events(
 		std::function<void(std::vector<FileEvent>)> cb) {
 		std::scoped_lock const lk{impl_->callback_mtx};
@@ -189,7 +227,7 @@ public:
 		std::string path,
 		WatchOptions options = {}) {
 		std::scoped_lock const fd_lk{impl_->fd_mtx};
-		if (impl_->fd < 0) {
+		if (impl_->fd < 0 || impl_->stopped.test(std::memory_order_acquire)) {
 			throw std::logic_error{"FileWatcher is stopped"};
 		}
 		int const wd = ::inotify_add_watch(impl_->fd, path.c_str(), options.mask);
@@ -200,6 +238,9 @@ public:
 		impl_->watches.insert_or_assign(wd, std::move(path));
 	}
 	void start() {
+		if (impl_->stopped.test(std::memory_order_acquire)) {
+			throw std::logic_error{"FileWatcher is stopped"};
+		}
 		if (impl_->started.test_and_set()) {
 			return;
 		}
@@ -208,18 +249,30 @@ public:
 			impl_->started.clear();
 			throw std::logic_error{"FileWatcher::start requires an active conflux.file_io ring context"};
 		}
-		auto weak = std::weak_ptr<Impl>{impl_};
 		std::scoped_lock const fd_lk{impl_->fd_mtx};
-		if (impl_->fd < 0) {
+		if (impl_->fd < 0 || impl_->stopped.test(std::memory_order_acquire)) {
 			impl_->started.clear();
 			throw std::logic_error{"FileWatcher is stopped"};
 		}
-		bool const ok = reader->poll_add_multi(impl_->fd, POLLIN, [weak](IoResult r) mutable {
-			auto self = weak.lock();
-			if (!self || self->stopped.test(std::memory_order_acquire)) {
+		impl_->reader = reader;
+		try {
+			impl_->lane = reader->owner_lane();
+		} catch (...) {
+			impl_->started.clear();
+			throw;
+		}
+		impl_->poll_token = reader->poll_add_multi(impl_->fd, POLLIN, [self = impl_](IoResult r) {
+			bool const terminal = !r.flags.any(conflux::uring::cqe_flags::more);
+			if (self->stopped.test(std::memory_order_acquire)) {
+				if (terminal) {
+					self->close_fd();
+				}
 				return;
 			}
 			if (r.res < 0) {
+				if (terminal) {
+					self->close_fd();
+				}
 				if (r.res != -ECANCELED) {
 					self->emit_error(
 						std::make_exception_ptr(std::system_error{-r.res, std::system_category(), "inotify poll"}));
@@ -228,9 +281,18 @@ public:
 			}
 			try {
 				self->drain_ready();
-			} catch (...) { self->emit_error(std::current_exception()); }
+			} catch (...) {
+				if (terminal) {
+					self->close_fd();
+				}
+				self->emit_error(std::current_exception());
+				return;
+			}
+			if (terminal) {
+				self->close_fd();
+			}
 		});
-		if (!ok) {
+		if (!impl_->poll_token) {
 			impl_->started.clear();
 			throw std::runtime_error{"FileWatcher::start: io_uring SQ full"};
 		}
@@ -241,10 +303,36 @@ public:
 		if (!impl_ || impl_->stopped.test_and_set()) {
 			return;
 		}
-		std::scoped_lock const lk{impl_->fd_mtx};
-		if (impl_->fd >= 0) {
-			::close(impl_->fd);
-			impl_->fd = -1;
+		std::shared_ptr<conflux::work::RingLane> lane;
+		{
+			std::scoped_lock const lk{impl_->fd_mtx};
+			if (!impl_->poll_token) {
+				if (impl_->fd >= 0) {
+					auto const _ = ::close(impl_->fd);
+					impl_->fd = -1;
+				}
+				return;
+			}
+			lane = impl_->lane;
+		}
+		try {
+			if (!lane->enqueue([weak = std::weak_ptr<Impl>{impl_}] {
+					if (auto self = weak.lock()) {
+						try {
+							self->cancel_poll(self);
+						} catch (...) {
+							try {
+								self->emit_error(std::current_exception());
+							} catch (...) {}
+						}
+					}
+				})) {
+				throw std::runtime_error{"FileWatcher::stop: cancellation handoff failed"};
+			}
+		} catch (...) {
+			try {
+				impl_->emit_error(std::current_exception());
+			} catch (...) {}
 		}
 	}
 };

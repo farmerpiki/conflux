@@ -8,6 +8,27 @@ using conflux::uring::CompletionTable;
 using conflux::uring::IoResult;
 
 TEST_CASE(
+	"file_io: multishot callbacks retain state across completion table growth",
+	"[file_io][unit][review-regression]") {
+	CompletionTable table{1};
+	int observed = 0;
+	auto [slot, gen] = table.reserve_multishot([&table, &observed, calls = 0](IoResult r) mutable {
+		if (r.res >= 0) {
+			auto _ = table.reserve([](IoResult) {});
+		}
+		observed = ++calls;
+	});
+	table.dispatch(slot, gen, 1, conflux::uring::cqe_flags::more);
+	CHECK(observed == 1);
+	table.dispatch(slot, gen, 1, conflux::uring::cqe_flags::more);
+	CHECK(observed == 2);
+	table.dispatch(slot, gen, -ECANCELED, conflux::uring::CqeFlags{});
+	CHECK(observed == 3);
+	CHECK(table.cancel_all());
+	CHECK(table.pending() == 0);
+}
+
+TEST_CASE(
 	"file_io: CompletionTable reserve/dispatch round-trip",
 	"[file_io][unit]") {
 	CompletionTable table;
