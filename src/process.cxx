@@ -433,6 +433,8 @@ bool child_setup_fd(
 				return false;
 			}
 			::close(null_fd);
+		} else {
+			return ::fcntl(dst_fd, F_SETFD, (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0) >= 0;
 		}
 		return true;
 	}

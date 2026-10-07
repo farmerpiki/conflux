@@ -25,6 +25,7 @@ export class PipePair {
 	int read_fd_{-1};
 	int write_fd_{-1};
 	std::size_t capacity_{0};
+	bool reusable_{true};
 	PipePair(
 		PipePool *pool,
 		std::uint32_t slot,
@@ -49,13 +50,15 @@ public:
 		, slot_{o.slot_}
 		, read_fd_{std::exchange(o.read_fd_, -1)}
 		, write_fd_{std::exchange(o.write_fd_, -1)}
-		, capacity_{o.capacity_} {}
+		, capacity_{o.capacity_}
+		, reusable_{o.reusable_} {}
 	PipePair &operator =(PipePair &&o) noexcept;
 	~PipePair();
 	[[nodiscard]] bool valid() const noexcept { return pool_ != nullptr; }
 	[[nodiscard]] int read_fd() const noexcept { return read_fd_; }
 	[[nodiscard]] int write_fd() const noexcept { return write_fd_; }
 	[[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+	void discard() noexcept { reusable_ = false; }
 };
 export class PipePool {
 	struct Pair {
@@ -67,9 +70,28 @@ export class PipePool {
 	std::vector<std::uint32_t> free_{};
 
 	friend class PipePair;
+	[[nodiscard]] static std::optional<Pair> create_pair() noexcept {
+		std::array<int, 2> fds{-1, -1};
+		if (::pipe2(fds.data(), O_DIRECT | O_CLOEXEC) < 0 && ::pipe2(fds.data(), O_CLOEXEC) < 0) {
+			return std::nullopt;
+		}
+		int const capacity = ::fcntl(fds[0], F_GETPIPE_SZ);
+		if (capacity <= 0) {
+			auto const _ = std::array{::close(fds[0]), ::close(fds[1])};
+			return std::nullopt;
+		}
+		return Pair{.read_fd = fds[0], .write_fd = fds[1], .capacity = static_cast<std::size_t>(capacity)};
+	}
 	void release(
 		// NOLINT(bugprone-exception-escape) — free_ is pre-sized; push_back never reallocates
-		std::uint32_t slot) noexcept {
+		std::uint32_t slot,
+		bool reusable) noexcept {
+		if (!reusable) {
+			auto &pair = pairs_[slot];
+			auto const _ = std::array{::close(pair.read_fd), ::close(pair.write_fd)};
+			pair.read_fd = -1;
+			pair.write_fd = -1;
+		}
 		free_.push_back(slot);
 	}
 
@@ -79,21 +101,11 @@ public:
 		pairs_.reserve(pair_count);
 		free_.reserve(pair_count);
 		for (std::size_t i = 0; i < pair_count; ++i) {
-			std::array<int, 2> fds{-1, -1};
-			// O_DIRECT = packet-mode pipes: each write yields a distinct read,
-			// exactly what splice with SPLICE_F_MOVE expects. Falls back to std::byte
-			// stream if kernel rejects (rare).
-			if (::pipe2(fds.data(), O_DIRECT | O_CLOEXEC) < 0 && ::pipe2(fds.data(), O_CLOEXEC) < 0) {
+			auto const pair = create_pair();
+			if (!pair) {
 				break;
 			}
-			std::size_t cap = 0;
-			if (int const c = ::fcntl(fds[0], F_GETPIPE_SZ); c > 0) {
-				cap = static_cast<std::size_t>(c);
-			}
-			if (cap == 0) {
-				cap = 64UL * 1024;
-			}
-			pairs_.push_back(Pair{.read_fd = fds[0], .write_fd = fds[1], .capacity = cap});
+			pairs_.push_back(*pair);
 			free_.push_back(static_cast<std::uint32_t>(pairs_.size() - 1));
 		}
 	}
@@ -118,8 +130,15 @@ public:
 			return std::nullopt;
 		}
 		std::uint32_t const idx = free_.back();
+		auto &p = pairs_[idx];
+		if (p.read_fd < 0) {
+			auto const pair = create_pair();
+			if (!pair) {
+				return std::nullopt;
+			}
+			p = *pair;
+		}
 		free_.pop_back();
-		auto const &p = pairs_[idx];
 		return PipePair{this, idx, p.read_fd, p.write_fd, p.capacity};
 	}
 };
@@ -127,19 +146,20 @@ inline PipePair &PipePair::operator =(
 	PipePair &&o) noexcept {
 	if (this != &o) {
 		if (pool_ != nullptr) {
-			pool_->release(slot_);
+			pool_->release(slot_, reusable_);
 		}
 		pool_ = std::exchange(o.pool_, nullptr);
 		slot_ = o.slot_;
 		read_fd_ = std::exchange(o.read_fd_, -1);
 		write_fd_ = std::exchange(o.write_fd_, -1);
 		capacity_ = o.capacity_;
+		reusable_ = o.reusable_;
 	}
 	return *this;
 }
 inline PipePair::~PipePair() {
 	if (pool_ != nullptr) {
-		pool_->release(slot_);
+		pool_->release(slot_, reusable_);
 	}
 }
 

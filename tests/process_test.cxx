@@ -166,9 +166,15 @@ TEST_CASE(
 			}
 		}
 		conflux::process::SpawnOptions opts;
+		opts.stdin_ = conflux::process::Stdio::null();
 		opts.stdout_ = conflux::process::Stdio::null();
 		opts.stderr_ = conflux::process::Stdio::null();
-		auto process = conflux::process::spawn(success ? "/bin/true" : "/nonexistent/binary_xyz", {}, opts);
+		auto process = success ?
+						   conflux::process::spawn(
+							   "/bin/sh",
+							   {"-c", "test -e /proc/self/fd/0 && test -e /proc/self/fd/1 && test -e /proc/self/fd/2"},
+							   opts) :
+						   conflux::process::spawn("/nonexistent/binary_xyz", {}, opts);
 		bool const correct = success ? process && process->wait() == 0 :
 									   !process && process.error() == std::errc::no_such_file_or_directory;
 		::_exit(correct ? 0 : 2);

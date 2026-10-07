@@ -219,9 +219,11 @@ public:
 		}
 		auto buffers =
 			std::make_unique<FixedBufferPool>(table.get(), 0, options.fixed_buffer_slots, options.fixed_buffer_bytes);
-		if (!buffers->ok() || buffers->capacity() == 0) {
+		if (!buffers->ok() || buffers->capacity() != options.fixed_buffer_slots) {
 			return std::unexpected{
-				IoError{ENOTSUP, "file_io: iopoll fixed-buffer pool init"}
+				IoError{
+						buffers->error() ? buffers->error().value() : ENOTSUP,
+						"file_io: iopoll fixed-buffer pool init"}
             };
 		}
 		out->buffer_table_ = std::move(table);

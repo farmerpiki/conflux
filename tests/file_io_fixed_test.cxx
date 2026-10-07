@@ -212,6 +212,34 @@ TEST_CASE(
 	CHECK(pool.available() == 1);
 }
 TEST_CASE(
+	"file_io: failed fixed buffer registrations preserve usable capacity and errors",
+	"[file_io][uring][review-regression]") {
+	auto fx = require_ring_fixture();
+	conflux::file_io::RegisteredBufferTable table{&fx->ring, 1};
+	REQUIRE(table.ok());
+	unsigned base = 1;
+	std::size_t count = 1;
+	SECTION("first registration fails") {}
+	SECTION("failure follows a registered slab") {
+		base = 0;
+		count = 2;
+	}
+	conflux::file_io::FixedBufferPool pool{&table, base, count, 4096};
+	CHECK(pool.error() == std::errc::invalid_argument);
+	CHECK(pool.capacity() == (base == 0 ? 1 : 0));
+	CHECK(pool.available() == pool.capacity());
+	CHECK(pool.ok() == (pool.capacity() != 0));
+	auto buffer = pool.try_acquire();
+	CHECK(buffer.has_value() == pool.ok());
+	if (buffer) {
+		CHECK(buffer->slot() == 0);
+		CHECK(buffer->size() == pool.slab_bytes());
+		buffer.reset();
+		CHECK(pool.available() == 1);
+	}
+}
+
+TEST_CASE(
 	"file_io: iopoll storage ring exposes storage-only fixed read path",
 	"[file_io][uring][iopoll]") {
 #if !CONFLUX_ENABLE_IOPOLL_STORAGE_TEST

@@ -107,6 +107,7 @@ export class FixedBufferPool {
 	std::vector<UniqueAlignedBytes> slabs_{};
 	std::vector<unsigned> free_{};
 	bool ok_{false};
+	std::error_code error_{};
 
 	friend class FixedBuffer;
 	void release(
@@ -125,6 +126,7 @@ public:
 		, base_{base}
 		, slab_bytes_{slab_bytes} {
 		if (slab_count == 0 || slab_bytes == 0 || !table_->ok()) {
+			error_ = std::make_error_code(std::errc::invalid_argument);
 			return;
 		}
 		long const page = ::sysconf(_SC_PAGESIZE);
@@ -136,15 +138,19 @@ public:
 		for (std::size_t i = 0; i < slab_count; ++i) {
 			void *raw = ::aligned_alloc(align, aligned_bytes);
 			if (raw == nullptr) {
+				error_ = std::make_error_code(std::errc::not_enough_memory);
 				break;
 			}
 			::madvise(raw, aligned_bytes, MADV_DONTFORK);
 			::madvise(raw, aligned_bytes, MADV_HUGEPAGE);
-			slabs_.emplace_back(static_cast<std::byte *>(raw));
+			UniqueAlignedBytes slab{static_cast<std::byte *>(raw)};
 			iovec const iov{.iov_base = raw, .iov_len = aligned_bytes};
-			if (table_->update(base_ + static_cast<unsigned>(i), iov) < 0) {
+			int const result = table_->update(base_ + static_cast<unsigned>(i), iov);
+			if (result < 0) {
+				error_ = std::error_code{-result, std::system_category()};
 				break;
 			}
+			slabs_.push_back(std::move(slab));
 			free_.push_back(static_cast<unsigned>(i));
 		}
 		ok_ = !slabs_.empty();
@@ -155,6 +161,7 @@ public:
 	FixedBufferPool &operator =(FixedBufferPool &&) = delete;
 	~FixedBufferPool() {}
 	[[nodiscard]] bool ok() const noexcept { return ok_; }
+	[[nodiscard]] std::error_code error() const noexcept { return error_; }
 	[[nodiscard]] unsigned base() const noexcept { return base_; }
 	[[nodiscard]] std::size_t capacity() const noexcept { return slabs_.size(); }
 	[[nodiscard]] std::size_t available() const noexcept { return free_.size(); }

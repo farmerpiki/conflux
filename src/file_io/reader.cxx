@@ -892,7 +892,11 @@ public:
 			std::uint64_t file_off;
 			std::size_t remaining;
 			std::size_t delivered{0};
+			std::size_t buffered{};
+			bool filling{};
 			bool input_eof{};
+			std::optional<int> input_result{};
+			std::optional<int> output_result{};
 			std::shared_ptr<root::TaskSource<std::size_t>> src;
 		};
 		auto [task, raw_src] = root::make_task_source<std::size_t>(root::SubmitOptions{.enable_cancellation = false});
@@ -1344,83 +1348,97 @@ private:
 	[[nodiscard]] root::Task<void>
 	async_link_atomic_payload(FileHandle const &fh, int parent_dir_fd, std::string staging_name);
 	template<typename StatePtr>
+	static void fail_splice(
+		StatePtr const &st,
+		int error,
+		std::string_view operation) {
+		st->pipe.discard();
+		auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{error, std::string{operation}}));
+	}
+	template<typename StatePtr>
+	static void finish_splice_step(
+		StatePtr const &st) {
+		if (!st->input_result || !st->output_result) {
+			return;
+		}
+		if (*st->input_result < 0) {
+			fail_splice(st, -*st->input_result, "file_io: splice in");
+			return;
+		}
+		if (st->filling) {
+			auto const count = static_cast<std::size_t>(*st->input_result);
+			st->file_off += count;
+			st->buffered += count;
+			st->input_eof = count == 0;
+		}
+		if (*st->output_result < 0) {
+			if (*st->output_result == -EAGAIN && st->input_eof && st->buffered == 0) {
+				auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
+				return;
+			}
+			fail_splice(st, -*st->output_result, "file_io: splice out");
+			return;
+		}
+		auto const count = static_cast<std::size_t>(*st->output_result);
+		if (count == 0 && !st->input_eof) {
+			fail_splice(st, EIO, "file_io: splice out made no progress");
+			return;
+		}
+		st->delivered += count;
+		st->remaining -= count;
+		st->buffered -= count;
+		step_splice(st);
+	}
+	template<typename StatePtr>
 	static void step_splice(
 		StatePtr const &st) {
-		if (st->remaining == 0) {
+		if (st->remaining == 0 || (st->input_eof && st->buffered == 0)) {
 			auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
 			return;
 		}
-		std::size_t const chunk = std::min(st->remaining, st->pipe.capacity());
-		if (io_uring_sq_space_left(st->ring) < 2) {
-			auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{ENOSPC, "file_io: splice SQ full"}));
+		st->filling = st->buffered == 0;
+		std::size_t const chunk = st->filling ? std::min(st->remaining, st->pipe.capacity()) : st->buffered;
+		unsigned const sqe_count = st->filling ? 2 : 1;
+		if (io_uring_sq_space_left(st->ring) < sqe_count) {
+			fail_splice(st, ENOSPC, "file_io: splice SQ full");
 			return;
 		}
-		auto *sqe_in = io_uring_get_sqe(st->ring);
+		st->input_result.reset();
+		st->output_result.reset();
+		if (st->filling) {
+			auto *sqe_in = io_uring_get_sqe(st->ring);
+			auto sqe_in_view = conflux::uring::Sqe{sqe_in};
+			sqe_in_view.prep_splice(
+				conflux::uring::SqeFd{st->file_fd},
+				static_cast<std::int64_t>(st->file_off),
+				conflux::uring::SqeFd{st->pipe.write_fd()},
+				-1,
+				static_cast<unsigned>(chunk),
+				conflux::uring::SpliceFlags{SPLICE_F_MOVE | SPLICE_F_MORE});
+			sqe_in_view.add_flags(conflux::uring::sqe_flags::io_hardlink);
+			auto [slot_in, gen_in] = st->completions->reserve([st](IoResult r) {
+				st->input_result = r.res;
+				finish_splice_step(st);
+			});
+			io_uring_sqe_set_data64(sqe_in, st->encode_ud(slot_in, gen_in));
+		} else {
+			st->input_result = 0;
+		}
 		auto *sqe_out = io_uring_get_sqe(st->ring);
-		if (sqe_in == nullptr || sqe_out == nullptr) {
-			auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{ENOSPC, "file_io: splice SQ full"}));
-			return;
-		}
-
-		auto sqe_in_view = conflux::uring::Sqe{sqe_in};
-		sqe_in_view.prep_splice(
-			conflux::uring::SqeFd{
-				st->file_fd,
-			},
-			static_cast<std::int64_t>(st->file_off),
-			conflux::uring::SqeFd{
-				st->pipe.write_fd(),
-			},
-			-1,
-			static_cast<unsigned>(chunk),
-			conflux::uring::SpliceFlags{SPLICE_F_MOVE | SPLICE_F_MORE});
-		sqe_in_view.add_flags(conflux::uring::sqe_flags::io_hardlink);
-		auto [slot_in, gen_in] = st->completions->reserve([st, chunk](IoResult r) mutable {
-			if (r.res < 0 && r.res != -ECANCELED) {
-				auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: splice in"}));
-			} else if (r.res >= 0 && static_cast<std::size_t>(r.res) < chunk) {
-				st->input_eof = true;
-			}
-		});
-		io_uring_sqe_set_data64(sqe_in, st->encode_ud(slot_in, gen_in));
-
 		auto sqe_out_view = conflux::uring::Sqe{sqe_out};
 		sqe_out_view.prep_splice(
-			conflux::uring::SqeFd{
-				st->pipe.read_fd(),
-			},
+			conflux::uring::SqeFd{st->pipe.read_fd()},
 			-1,
-			conflux::uring::SqeFd{
-				st->dst_fd,
-			},
+			conflux::uring::SqeFd{st->dst_fd},
 			-1,
 			static_cast<unsigned>(chunk),
 			conflux::uring::SpliceFlags{SPLICE_F_MOVE | SPLICE_F_MORE | SPLICE_F_NONBLOCK});
 		if (st->dst_fixed) {
 			sqe_out_view.fixed_file(true);
 		}
-		auto [slot_out, gen_out] = st->completions->reserve([st](IoResult r) mutable {
-			if (r.res < 0) {
-				if ((r.res == -ECANCELED || r.res == -EAGAIN) && st->input_eof) {
-					auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
-					return;
-				}
-				auto _ = st->src->try_set_exception(std::make_exception_ptr(IoError{-r.res, "file_io: splice out"}));
-				return;
-			}
-			auto const n = static_cast<std::size_t>(r.res);
-			if (n == 0) {
-				auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
-				return;
-			}
-			st->delivered += n;
-			st->file_off += n;
-			st->remaining = st->remaining > n ? st->remaining - n : 0;
-			if (st->input_eof) {
-				auto _ = st->src->try_set_value(root::Success<std::size_t>{st->delivered});
-				return;
-			}
-			step_splice(st);
+		auto [slot_out, gen_out] = st->completions->reserve([st](IoResult r) {
+			st->output_result = r.res;
+			finish_splice_step(st);
 		});
 		io_uring_sqe_set_data64(sqe_out, st->encode_ud(slot_out, gen_out));
 	}

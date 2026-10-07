@@ -41,6 +41,19 @@ waits for the zero-copy notification before the
 task resolves; `async_unsafe_send_zc_sent(...)` resolves on the first send CQE
 and requires the caller to keep storage alive by other means.
 
+`splice_to_fd` tracks file input and destination output independently, drains
+buffered bytes before refilling its pipe, and detects EOF only from a zero-byte
+input completion. It waits for both linked completions before resolving a chunk.
+Failed transfers discard their pipe pair; the pool recreates it on acquisition
+so buffered bytes cannot reach another transfer. Call `PipePair::discard()`
+before releasing a manually used pair that may still contain data.
+
+`FixedBufferPool::capacity()` counts only successfully registered slabs.
+`ok()` reports whether at least one usable slab exists, while `error()` retains
+an allocation or registration error that stopped initialization. Partial pools
+remain usable at their reported capacity. `IopollStorageRing::create` requires
+the requested capacity and propagates the pool's initialization error.
+
 `owner_lane()` lazily creates a shared executor on the reader's owning thread.
 Foreign-thread submissions wake the ring with `io_uring_register_sync_msg` and
 run when its completion table is dispatched; they do not write to the ring's

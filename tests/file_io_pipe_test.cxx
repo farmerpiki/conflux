@@ -110,6 +110,32 @@ struct PipeGuard {
 	}
 };
 
+void dispatch_splice_completions(
+	RingFixture &fx,
+	unsigned count,
+	bool reverse = false) {
+	REQUIRE(::io_uring_sq_ready(&fx.ring) == count);
+	REQUIRE(::io_uring_submit(&fx.ring) == static_cast<int>(count));
+	struct Completed {
+		std::uint64_t user_data;
+		int res;
+		unsigned flags;
+	};
+	std::array<Completed, 2> completed{};
+	for (unsigned i = 0; i < count; ++i) {
+		io_uring_cqe *cqe = nullptr;
+		__kernel_timespec timeout{.tv_sec = 5, .tv_nsec = 0};
+		REQUIRE(::io_uring_wait_cqe_timeout(&fx.ring, &cqe, &timeout) == 0);
+		completed[i] = Completed{.user_data = cqe->user_data, .res = cqe->res, .flags = cqe->flags};
+		::io_uring_cqe_seen(&fx.ring, cqe);
+	}
+	for (unsigned i = 0; i < count; ++i) {
+		auto const &cqe = completed[reverse ? count - i - 1 : i];
+		auto const [slot, gen] = conflux::file_io::DefaultUdDecoder{}(cqe.user_data);
+		fx.completions.dispatch(slot, gen, cqe.res, conflux::uring::CqeFlags{cqe.flags});
+	}
+}
+
 } // namespace
 
 TEST_CASE(
@@ -153,6 +179,86 @@ TEST_CASE(
 	::close(sink_pipe[1]);
 	CHECK(off == content.size());
 	CHECK(drained == content);
+}
+
+TEST_CASE(
+	"file_io: failed splices cannot contaminate a reused pipe",
+	"[file_io][uring][review-regression]") {
+	conflux::file_io::PipePool pool{1};
+	auto fx = require_ring_fixture();
+	auto pipe = pool.try_acquire();
+	REQUIRE(pipe.has_value());
+	int sink[2]{-1, -1};
+	REQUIRE(::pipe2(sink, O_CLOEXEC | O_NONBLOCK) == 0);
+	PipeGuard const guard{sink[0], sink[1], -1, -1};
+	int const capacity = ::fcntl(sink[1], F_GETPIPE_SZ);
+	REQUIRE(capacity > 0);
+	std::string filled(static_cast<std::size_t>(capacity), 'X');
+	REQUIRE(::write(sink[1], filled.data(), filled.size()) == capacity);
+	auto first = TempFile::create(std::string(4096, 'S'));
+	int const first_fd = ::dup(first.fd);
+	REQUIRE(first_fd >= 0);
+	auto const first_handle = FileHandle::from_fd(first_fd);
+	auto task = fx->reader.splice_to_fd(first_handle, 0, 4096, sink[1], std::move(*pipe));
+	dispatch_splice_completions(*fx, 2, true);
+	try {
+		auto const _ = conflux::file_io::block_on(fx->reader, std::move(task), std::chrono::seconds{5});
+		FAIL("full destination must reject the transfer");
+	} catch (conflux::IoError const &error) { CHECK(error.errnum() == EAGAIN); }
+	CHECK(pool.available() == 1);
+	pipe = pool.try_acquire();
+	REQUIRE(pipe.has_value());
+	REQUIRE(::read(sink[0], filled.data(), filled.size()) == capacity);
+	std::string const content(4096, 'P');
+	auto second = TempFile::create(content);
+	int const second_fd = ::dup(second.fd);
+	REQUIRE(second_fd >= 0);
+	auto const second_handle = FileHandle::from_fd(second_fd);
+	CHECK(
+		conflux::file_io::block_on(
+			fx->reader,
+			fx->reader.splice_to_fd(second_handle, 0, content.size(), sink[1], std::move(*pipe)),
+			std::chrono::seconds{5})
+		== content.size());
+	std::string output(content.size(), '\0');
+	REQUIRE(::read(sink[0], output.data(), output.size()) == static_cast<ssize_t>(output.size()));
+	CHECK(output == content);
+}
+
+TEST_CASE(
+	"file_io: partial splices drain buffered data before advancing input",
+	"[file_io][uring][review-regression]") {
+	conflux::file_io::PipePool pool{1};
+	auto fx = require_ring_fixture();
+	auto pipe = pool.try_acquire();
+	REQUIRE(pipe.has_value());
+	constexpr std::size_t page = 4096;
+	REQUIRE(::fcntl(pipe->write_fd(), F_SETPIPE_SZ, 2 * page) == 2 * page);
+	int sink[2]{-1, -1};
+	REQUIRE(::pipe2(sink, O_CLOEXEC | O_NONBLOCK) == 0);
+	PipeGuard const guard{sink[0], sink[1], -1, -1};
+	REQUIRE(::fcntl(sink[1], F_SETPIPE_SZ, 2 * page) == 2 * page);
+	std::string const prefix(page, 'X');
+	REQUIRE(::write(sink[1], prefix.data(), prefix.size()) == page);
+	std::string const content = std::string(page, 'A') + std::string(page, 'B') + std::string(page, 'C');
+	auto file = TempFile::create(content);
+	int const fd = ::dup(file.fd);
+	REQUIRE(fd >= 0);
+	auto const handle = FileHandle::from_fd(fd);
+	auto task = fx->reader.splice_to_fd(handle, 0, content.size() + 1, sink[1], std::move(*pipe));
+	dispatch_splice_completions(*fx, 2, true);
+	std::string output(2 * page, '\0');
+	REQUIRE(::read(sink[0], output.data(), output.size()) == static_cast<ssize_t>(output.size()));
+	CHECK(output == prefix + std::string(page, 'A'));
+	dispatch_splice_completions(*fx, 1);
+	output.resize(page);
+	REQUIRE(::read(sink[0], output.data(), output.size()) == page);
+	CHECK(output == std::string(page, 'B'));
+	dispatch_splice_completions(*fx, 2);
+	CHECK(conflux::file_io::block_on(fx->reader, std::move(task), std::chrono::seconds{5}) == content.size());
+	REQUIRE(::read(sink[0], output.data(), output.size()) == page);
+	CHECK(output == std::string(page, 'C'));
+	CHECK(pool.available() == 1);
 }
 
 TEST_CASE(
