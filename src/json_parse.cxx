@@ -258,7 +258,7 @@ next_ws:;
 				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "truncated UTF-8"));
 			}
 			for (std::size_t k = 1; k < seq; ++k) {
-				if (!is_cont(static_cast<unsigned char>(src[pos + k]))) [[unlikely]] {
+				if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(src[pos + k]), k)) [[unlikely]] {
 					return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 continuation"));
 				}
 			}
@@ -344,7 +344,7 @@ next_ws:;
 				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "truncated UTF-8"));
 			}
 			for (std::size_t k = 1; k < seq; ++k) {
-				if (!is_cont(static_cast<unsigned char>(src[pos + k]))) [[unlikely]] {
+				if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(src[pos + k]), k)) [[unlikely]] {
 					return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 continuation"));
 				}
 			}
@@ -438,7 +438,7 @@ next_ws:;
 				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "truncated UTF-8"));
 			}
 			for (std::size_t k = 1; k < seq; ++k) {
-				if (!is_cont(static_cast<unsigned char>(src[pos + k]))) [[unlikely]] {
+				if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(src[pos + k]), k)) [[unlikely]] {
 					return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 continuation"));
 				}
 			}
@@ -511,7 +511,7 @@ next_ws:;
 				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "truncated UTF-8"));
 			}
 			for (std::size_t k = 1; k < seq; ++k) {
-				if (!is_cont(static_cast<unsigned char>(src[pos + k]))) [[unlikely]] {
+				if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(src[pos + k]), k)) [[unlikely]] {
 					return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 continuation"));
 				}
 			}
@@ -617,7 +617,6 @@ struct TreeBuilder {
 	// allocation that the v7-style local vectors paid for each container.
 	std::vector<std::uint32_t> staging;
 	std::vector<MemberEntry> staging_members;
-	static constexpr std::size_t kRecursiveDepthCeiling = 256;
 	[[nodiscard]] JsonError mk_err(
 		JsonIssueCode code,
 		std::string msg) const {
@@ -639,7 +638,7 @@ struct TreeBuilder {
 		if (tok.pos >= tok.src.size()) [[unlikely]] {
 			return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "std::unexpected end of input"));
 		}
-		if (depth > kRecursiveDepthCeiling || opts.max_depth.exceeds(depth, kDefaultMaxDepth)) [[unlikely]] {
+		if (depth > detail::kRecursiveDepthCeiling || opts.max_depth.exceeds(depth, kDefaultMaxDepth)) [[unlikely]] {
 			return std::unexpected(mk_err(JsonIssueCode::nesting_too_deep, "nesting depth limit exceeded"));
 		}
 
@@ -701,7 +700,7 @@ struct TreeBuilder {
 		if (tok.pos >= tok.src.size()) [[unlikely]] {
 			return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "std::unexpected end of input"));
 		}
-		if (depth > kRecursiveDepthCeiling || opts.max_depth.exceeds(depth, kDefaultMaxDepth)) [[unlikely]] {
+		if (depth > detail::kRecursiveDepthCeiling || opts.max_depth.exceeds(depth, kDefaultMaxDepth)) [[unlikely]] {
 			return std::unexpected(mk_err(JsonIssueCode::nesting_too_deep, "nesting depth limit exceeded"));
 		}
 

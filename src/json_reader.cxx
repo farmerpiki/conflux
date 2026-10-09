@@ -79,6 +79,10 @@ void JsonReader::skip_ws_impl() {
 			}
 		}
 		if constexpr (Mode == ParseMode::json5) {
+			if (!input_complete_ && pos_ < input_.size() && input_[pos_] == '/' && pos_ + 1 == input_.size()) {
+				set_error(mk_err(JsonIssueCode::unexpected_eof, "incomplete comment"));
+				return;
+			}
 			if (pos_ + 1 < input_.size() && input_[pos_] == '/') [[unlikely]] {
 				if (input_[pos_ + 1] == '/') {
 					pos_ += 2;
@@ -86,6 +90,10 @@ void JsonReader::skip_ws_impl() {
 					while (pos_ < input_.size() && input_[pos_] != '\n') {
 						++pos_;
 						++col_;
+					}
+					if (!input_complete_ && pos_ == input_.size()) {
+						set_error(mk_err(JsonIssueCode::unexpected_eof, "incomplete line comment"));
+						return;
 					}
 					continue;
 				}
@@ -248,6 +256,7 @@ std::expected<void, JsonError> JsonReader::parse_number_into_val() {
 }
 
 std::expected<void, JsonError> JsonReader::skip_json5_identifier_key() {
+	std::size_t const key_start = pos_;
 	if (pos_ >= input_.size()) [[unlikely]] {
 		return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in object"));
 	}
@@ -268,6 +277,9 @@ std::expected<void, JsonError> JsonReader::skip_json5_identifier_key() {
 			break;
 		}
 	}
+	if (opts_.max_string_size.exceeds(pos_ - key_start, kDefaultMaxString)) {
+		return std::unexpected(mk_err(JsonIssueCode::string_too_large, "key exceeds max_string_size"));
+	}
 	return {};
 }
 
@@ -279,6 +291,10 @@ std::expected<void, JsonError> JsonReader::skip_value_raw_impl(
 	}
 	if (pos_ >= input_.size()) [[unlikely]] {
 		return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "unexpected end of input"));
+	}
+	if (raw_depth > detail::kRecursiveDepthCeiling
+		|| opts_.max_depth.exceeds(stack_.size() + raw_depth, kDefaultMaxDepth)) [[unlikely]] {
+		return std::unexpected(mk_err(JsonIssueCode::nesting_too_deep, "nesting depth limit exceeded"));
 	}
 	char const c = input_[pos_];
 	if (c == '"') {
@@ -294,16 +310,10 @@ std::expected<void, JsonError> JsonReader::skip_value_raw_impl(
 		}
 	}
 	if (c == '{') {
-		if (opts_.max_depth.exceeds(stack_.size() + raw_depth, kDefaultMaxDepth)) [[unlikely]] {
-			return std::unexpected(mk_err(JsonIssueCode::nesting_too_deep, "nesting depth limit exceeded"));
-		}
 		adv();
 		return skip_object_body_raw_impl<Mode>(raw_depth + 1U);
 	}
 	if (c == '[') {
-		if (opts_.max_depth.exceeds(stack_.size() + raw_depth, kDefaultMaxDepth)) [[unlikely]] {
-			return std::unexpected(mk_err(JsonIssueCode::nesting_too_deep, "nesting depth limit exceeded"));
-		}
 		adv();
 		return skip_array_body_raw_impl<Mode>(raw_depth + 1U);
 	}
@@ -643,13 +653,19 @@ JsonReader::JsonReader(
 	std::string_view input,
 	JsonParseOptions const &opts)
 	: input_{input}
-	, opts_{opts} {}
+	, opts_{opts} {
+	if (auto ok = check_input_limits(input_.size(), opts_); !ok) {
+		set_error(std::move(ok).error());
+	}
+}
 
 JsonReader::JsonReader(
 	std::span<std::byte const> input,
 	JsonParseOptions const &opts)
-	: input_{reinterpret_cast<char const *>(input.data()), input.size()}
-	, opts_{opts} {}
+	: JsonReader{
+		  std::string_view{reinterpret_cast<char const *>(input.data()), input.size()},
+		  opts
+} {}
 
 template<ParseMode Mode>
 std::expected<void, JsonError> JsonReader::parse_object_key_token_impl() {
@@ -692,6 +708,10 @@ std::expected<void, JsonError> JsonReader::parse_object_key_token_impl() {
 				}
 			}
 			std::string_view raw_lex = input_.substr(key_start, pos_ - key_start);
+			if (opts_.max_string_size.exceeds(raw_lex.size(), kDefaultMaxString)) {
+				set_error(mk_err(JsonIssueCode::string_too_large, "key exceeds max_string_size"));
+				return std::unexpected(last_error_);
+			}
 			key_token_ = JsonStringToken{raw_lex, false, opts_.max_string_size};
 			key_token_.unquoted_ = true;
 			return {};
@@ -978,6 +998,9 @@ void JsonReader::reset() noexcept {
 	stack_.clear();
 	has_error_ = false;
 	last_error_ = {};
+	if (auto ok = check_input_limits(input_.size(), opts_); !ok) {
+		set_error(std::move(ok).error());
+	}
 }
 
 std::expected<JsonByteRange, JsonError> JsonReader::skip_next_value() {

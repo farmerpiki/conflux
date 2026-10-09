@@ -27,6 +27,77 @@ struct Config {
 	std::optional<std::int64_t> optional_field{};
 };
 
+struct DuplicateMetadata {
+	int first{};
+	int second{};
+};
+
+struct NumericMetadata {
+	long long integer{};
+	long double floating{};
+	std::optional<std::optional<int>> wrapped{};
+};
+
+template<>
+struct conflux::json::JsonMembers<NumericMetadata> {
+	static constexpr auto members() {
+		return std::tuple{
+			json_member("integer", &NumericMetadata::integer),
+			json_member("floating", &NumericMetadata::floating),
+			json_member("wrapped", &NumericMetadata::wrapped)};
+	}
+};
+
+TEST_CASE(
+	"json: schema generation recognizes all supported numeric types",
+	"[json][schema]") {
+	auto schema = schema_for<NumericMetadata>();
+	REQUIRE(schema);
+	auto properties = schema->root().as_object()->find_member("properties")->as_object();
+	REQUIRE(properties);
+	CHECK(*properties->find_member("integer")->as_object()->find_member("type")->as_string() == "integer");
+	CHECK(*properties->find_member("floating")->as_object()->find_member("type")->as_string() == "number");
+	CHECK(*properties->find_member("wrapped")->as_object()->find_member("type")->as_string() == "integer");
+	auto document = parse(R"({"integer":1,"floating":"invalid"})");
+	REQUIRE(document);
+	CHECK_FALSE(validate(document->root(), schema->root()).has_value());
+	auto wrapped_document = parse(R"({"integer":1,"floating":1.5,"wrapped":"invalid"})");
+	REQUIRE(wrapped_document);
+	CHECK_FALSE(validate(wrapped_document->root(), schema->root()).has_value());
+}
+
+template<>
+struct conflux::json::JsonMembers<DuplicateMetadata> {
+	static constexpr auto members() {
+		return std::tuple{
+			json_member("same", &DuplicateMetadata::first),
+			json_member("same", &DuplicateMetadata::second)};
+	}
+};
+
+TEST_CASE(
+	"json: schema generation reports duplicate member metadata",
+	"[json][schema]") {
+	auto schema = schema_for<DuplicateMetadata>();
+	REQUIRE_FALSE(schema.has_value());
+	CHECK(schema.error().code == JsonIssueCode::duplicate_member);
+}
+
+TEST_CASE(
+	"json: generated integer schema rejects non-integer number forms",
+	"[json][schema]") {
+	auto schema = schema_for<Point>();
+	REQUIRE(schema);
+	for (auto const value: {"1.5", "1.0", "1e0"}) {
+		auto document = parse_copy(std::format(R"({{"x":{},"y":2}})", value));
+		REQUIRE(document);
+		auto result = validate(document->root(), schema->root());
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().code == JsonIssueCode::wrong_kind);
+		CHECK(result.error().member_name == "x");
+	}
+}
+
 template<>
 struct conflux::json::JsonMembers<Config> {
 	static constexpr auto members() {
@@ -116,6 +187,17 @@ TEST_CASE(
 	REQUIRE(doc_r.has_value());
 	auto result = validate(doc_r->root(), schema_r->root());
 	CHECK(result.has_value());
+}
+
+TEST_CASE(
+	"json: generated optional property schema accepts explicit null",
+	"[json][schema]") {
+	auto schema = schema_for<Config>();
+	REQUIRE(schema);
+	auto document = parse(R"({"required_field":42,"optional_field":null})");
+	REQUIRE(document);
+	CHECK(validate(document->root(), schema->root()).has_value());
+	CHECK(decode_full<Config>(R"({"required_field":42,"optional_field":null})").has_value());
 }
 TEST_CASE(
 	"phase8.3: validate detects field type mismatch",

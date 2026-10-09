@@ -634,6 +634,24 @@ TEST_CASE(
 	CHECK(p->name == "Beth");
 	CHECK(p->age == 30LL);
 }
+
+TEST_CASE(
+	"json: typed decoding bounds recursive unknown member skips",
+	"[json][reader][limits]") {
+	std::string input = R"({"name":"Alice","age":30,"extra":)";
+	input.append(1024, '[');
+	input += '0';
+	input.append(1024, ']');
+	input += '}';
+	for (auto const mode: {ParseMode::strict, ParseMode::json5}) {
+		auto result = decode_full<P4Person>(
+			input,
+			JsonParseOptions{.max_depth = no_limit, .mode = mode},
+			JsonDecodeOptions{.unknown_members = UnknownMemberPolicy::ignore});
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().code == JsonIssueCode::nesting_too_deep);
+	}
+}
 TEST_CASE(
 	"phase4: JsonReader typed decode honors duplicate first_wins",
 	"[phase4][duplicates]") {

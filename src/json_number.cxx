@@ -62,7 +62,8 @@ std::expected<double, JsonError> JsonNumberView::to_f64() const {
 		return std::bit_cast<double>(raw_payload_);
 	}
 	if ((flags_ & kValKindInt) != 0) {
-		return static_cast<double>(std::bit_cast<std::int64_t>(raw_payload_));
+		auto const value = std::bit_cast<std::int64_t>(raw_payload_);
+		return value == 0 && lexeme_.starts_with('-') ? -0.0 : static_cast<double>(value);
 	}
 	if ((flags_ & kValKindUint) != 0) {
 		return static_cast<double>(raw_payload_);

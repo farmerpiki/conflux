@@ -246,6 +246,12 @@ parse_view(input, { .max_depth = LimitOption{64} });
 parse_view(input, { .max_string_size = no_limit });
 ```
 
+DOM parsing and recursive reader skips retain a recursion ceiling of 256 even
+with `max_depth = no_limit`. Input-size limits apply to readers and typed decoding
+as well as DOM parsing; the 4 GiB hard input ceiling remains in effect with
+`max_input_size = no_limit`. UTF-8 validation rejects overlong encodings,
+surrogate code points, and values above U+10FFFF.
+
 **`ParseMode::json5`** accepts a subset of JSON5: single-line `//` and block `/* */` comments, trailing commas in objects and arrays, unquoted keys (identifier characters), and single-quoted strings. This is not full JSON5; the accepted subset matches what the test suite covers.
 
 **`DuplicateKeyPolicy`** controls parser behavior when an object has repeated member names. Default is `reject` (returns `duplicate_member` error). `last_wins` and `first_wins` allow lossy ingestion of non-conforming inputs. Security note: use `reject` for untrusted input — duplicate-key ambiguity has been exploited in JSON security bypasses. Streaming typed decode honors this policy for duplicate known fields. Unknown duplicate fields under `UnknownMemberPolicy::ignore` are consumed and validated but are not tracked for duplicate-key rejection.
@@ -384,6 +390,8 @@ enum class JsonNumberForm { integer, non_integer };
 
 `to_i64`/`to_u64` require `form() == integer`; `to_f64` works for both.
 Out-of-range values return `number_out_of_range`.
+Floating conversion preserves the sign of negative zero, including the `-0`
+integer lexeme.
 
 ### JsonPath and `at()`
 
@@ -833,7 +841,7 @@ enum class JsonStage { parse, lookup, decode, build, dump };
 | `nesting_too_deep` | nesting exceeds `max_depth` |
 | `input_too_large` | input exceeds `max_input_size` |
 | `string_too_large` | string exceeds `max_string_size` |
-| `output_too_large` | dump output overflows |
+| `output_too_large` | output limit or destination buffer capacity exceeded |
 | `resource_exhausted` | allocation or effort limit hit |
 
 ---
@@ -1012,6 +1020,11 @@ when they do not require unescaping. Treat token views as valid until the next
 stream buffer. The current implementation does not compact consumed bytes, so
 `max_input_size` applies to the total fed stream, not just unread bytes.
 
+`JsonStringToken::decode_into` returns `output_too_large` when its destination
+span cannot hold the decoded string. An exact decoded-size buffer is sufficient;
+`max_decoded_size()` provides an upper bound for allocation. Bytes outside the
+span are never written. A default token decodes to an empty string.
+
 ### `NdjsonRange`
 
 Streaming range over newline-delimited JSON. Each iteration parses one line and yields `expected<Document, JsonError>`.
@@ -1076,7 +1089,12 @@ auto result = validate(data_doc->root(), schema_doc->root());
 if (!result) { /* result.error() describes the violation */ }
 ```
 
-The schema reflects the same members and types that `decode<T>` would accept. Optional fields become non-required schema properties. Custom `conflux::json::JsonCodec<T>` specializations are not introspected — only `conflux::json::JsonMembers<T>` yields a meaningful schema.
+The schema reflects the same members and types that `decode<T>` would accept.
+Optional fields become non-required, nullable schema properties. Integer
+properties require integer-form number lexemes, matching typed integer decoding.
+Duplicate member names in metadata return `duplicate_member` during schema
+generation. Custom `conflux::json::JsonCodec<T>` specializations are not
+introspected — only `conflux::json::JsonMembers<T>` yields a meaningful schema.
 
 ---
 

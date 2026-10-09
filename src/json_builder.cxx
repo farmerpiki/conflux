@@ -486,7 +486,7 @@ static std::expected<void, JsonError> validate_utf8_for_build(
 					.message = std::format("truncated UTF-8 at offset {}", i)});
 		}
 		for (std::size_t k = 1; k < seq; ++k) {
-			if (!is_cont(static_cast<unsigned char>(value[i + k]))) {
+			if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(value[i + k]), k)) {
 				return std::unexpected(
 					JsonError{
 						.stage = JsonStage::build,

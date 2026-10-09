@@ -8,6 +8,7 @@ namespace conflux::json {
 
 void JsonStreamReader::refresh_reader_input() noexcept {
 	reader_.replace_input(std::string_view{buf_.data(), buf_.size()});
+	reader_.input_complete_ = closed_;
 }
 
 void JsonStreamReader::set_error(
@@ -66,15 +67,12 @@ bool JsonStreamReader::recoverable_need_more(
 		return false;
 	}
 	if (error.code == JsonIssueCode::syntax_error) {
-		if (checkpoint_pos < buf_.size() && tail_is_prefix_of_literal(checkpoint_pos)) {
+		if (reader_.pos_ < buf_.size() && tail_is_prefix_of_literal(reader_.pos_)) {
 			return true;
 		}
 		if (reader_.pos_ >= buf_.size()) {
 			return true;
 		}
-	}
-	if (error.code == JsonIssueCode::invalid_unicode_escape) {
-		return reader_.pos_ + 4 > buf_.size();
 	}
 	if (error.code == JsonIssueCode::invalid_utf8) {
 		return trailing_utf8_prefix_needs_more();

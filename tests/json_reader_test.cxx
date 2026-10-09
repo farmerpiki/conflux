@@ -8,6 +8,103 @@ import conflux.json;
 using namespace conflux::json;
 
 TEST_CASE(
+	"json: string token decoding respects destination span bounds",
+	"[json][reader]") {
+	for (auto const mode: {ParseMode::strict, ParseMode::json5}) {
+		for (std::string_view const input: {R"("hello")", R"("a\tb")", R"("\u20ac")", R"({hello:0})"}) {
+			if (mode == ParseMode::strict && input.starts_with('{')) {
+				continue;
+			}
+			JsonReader reader{input, {.mode = mode}};
+			auto event = reader.next();
+			REQUIRE(event.has_value());
+			REQUIRE(event->has_value());
+			auto token = reader.string_token();
+			if (input.starts_with('{')) {
+				event = reader.next();
+				REQUIRE(event.has_value());
+				REQUIRE(event->has_value());
+				token = reader.key_token();
+			}
+			for (std::size_t const capacity: {0UZ, 1UZ}) {
+				std::array<char, 16> buffer{};
+				buffer.fill('#');
+				auto const decoded = token.decode_into(std::span{buffer}.first(capacity));
+				REQUIRE_FALSE(decoded.has_value());
+				CHECK(decoded.error().code == JsonIssueCode::output_too_large);
+				CHECK(std::ranges::all_of(std::span{buffer}.subspan(capacity), [](char c) { return c == '#'; }));
+			}
+			std::string expected;
+			REQUIRE(token.append_decoded_to(expected).has_value());
+			std::vector<char> exact(expected.size());
+			auto const decoded = token.decode_into(exact);
+			REQUIRE(decoded.has_value());
+			CHECK(*decoded == expected);
+		}
+	}
+}
+
+TEST_CASE(
+	"json: default string token safely borrows an empty value",
+	"[json][reader]") {
+	JsonStringToken token;
+	auto const borrowed = token.unescaped_borrow();
+	REQUIRE(borrowed.has_value());
+	CHECK(borrowed->empty());
+	CHECK(token.max_decoded_size() == 0);
+	auto const decoded = token.decode_into({});
+	REQUIRE(decoded.has_value());
+	CHECK(decoded->empty());
+}
+
+TEST_CASE(
+	"json: reader enforces input and unquoted key limits",
+	"[json][reader][limits]") {
+	JsonParseOptions options{.max_input_size = LimitOption::bound(1)};
+	JsonReader reader{"12", options};
+	for (int attempt = 0; attempt != 2; ++attempt) {
+		auto const result = reader.next();
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().code == JsonIssueCode::input_too_large);
+		reader.reset();
+	}
+	auto const decoded = decode_full<int>("12", options);
+	REQUIRE_FALSE(decoded.has_value());
+	CHECK(decoded.error().code == JsonIssueCode::input_too_large);
+	options = {.max_string_size = LimitOption::bound(2), .mode = ParseMode::json5};
+	JsonReader keys{"{abc:0}", options};
+	REQUIRE(keys.next().has_value());
+	auto const key = keys.next();
+	REQUIRE_FALSE(key.has_value());
+	CHECK(key.error().code == JsonIssueCode::string_too_large);
+	JsonReader skip{"{abc:0}", options};
+	auto const skipped = skip.skip_next_value();
+	REQUIRE_FALSE(skipped.has_value());
+	CHECK(skipped.error().code == JsonIssueCode::string_too_large);
+}
+
+TEST_CASE(
+	"json: skipped scalar values obey nesting limits",
+	"[json][reader][limits]") {
+	JsonReader reader{"[[1]]", {.max_depth = LimitOption::bound(1)}};
+	auto const skipped = reader.skip_next_value();
+	REQUIRE_FALSE(skipped.has_value());
+	CHECK(skipped.error().code == JsonIssueCode::nesting_too_deep);
+}
+
+TEST_CASE(
+	"json: recursive skips remain bounded with unlimited configured depth",
+	"[json][reader][limits]") {
+	std::string input(1024, '[');
+	input += '0';
+	input.append(1024, ']');
+	JsonReader reader{input, {.max_depth = no_limit}};
+	auto const skipped = reader.skip_next_value();
+	REQUIRE_FALSE(skipped.has_value());
+	CHECK(skipped.error().code == JsonIssueCode::nesting_too_deep);
+}
+
+TEST_CASE(
 	"phase4: JsonReader scalar events",
 	"[phase4]") {
 	{

@@ -233,7 +233,7 @@ namespace detail {
 			return root.kind() == JsonKind::string;
 		}
 		if (expected_type == "integer") {
-			return root.kind() == JsonKind::number;
+			return root.kind() == JsonKind::number && root.as_number()->form() == JsonNumberForm::integer;
 		}
 		if (expected_type == "number") {
 			return root.kind() == JsonKind::number;

@@ -718,6 +718,9 @@ struct FpLimits {
 [[nodiscard]] inline FpStatus fp_skip_value(
 	FpCursor &c,
 	FpLimits const &lim) noexcept {
+	if (c.depth > detail::kRecursiveDepthCeiling || c.depth > lim.max_depth) {
+		return FpStatus::bail;
+	}
 	c.skip_ws();
 	if (c.at_end()) {
 		return FpStatus::bail;
@@ -1625,7 +1628,7 @@ template<class T>
 	} else if (auto v = parse_opts.max_input_size.explicit_value()) {
 		max_input = *v;
 	}
-	if (input.size() > max_input) {
+	if (input.size() > max_input || input.size() >= std::numeric_limits<std::uint32_t>::max()) {
 		return FpStatus::bail;
 	}
 	FpLimits lim{

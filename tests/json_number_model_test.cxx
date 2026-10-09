@@ -8,6 +8,28 @@ import conflux.json.native_provider;
 using namespace conflux::json;
 
 TEST_CASE(
+	"json: floating conversion preserves the sign of zero across decode paths",
+	"[json][number]") {
+	for (auto const input: {"0", "-0", "-0.0", "-0e0"}) {
+		bool const negative = std::string_view{input}.starts_with('-');
+		auto document = parse(input);
+		REQUIRE(document);
+		auto number = document->root().as_number();
+		REQUIRE(number);
+		auto value = number->to_f64();
+		REQUIRE(value);
+		CHECK(*value == 0.0);
+		CHECK(std::signbit(*value) == negative);
+		for (auto const mode: {ParseMode::strict, ParseMode::json5}) {
+			auto decoded = decode_full<double>(input, JsonParseOptions{.mode = mode});
+			REQUIRE(decoded);
+			CHECK(*decoded == 0.0);
+			CHECK(std::signbit(*decoded) == negative);
+		}
+	}
+}
+
+TEST_CASE(
 	"json: number form — integer vs non_integer",
 	"[json][number]") {
 	auto check = [](std::string_view input, JsonNumberForm expected_form) {

@@ -1012,7 +1012,32 @@ namespace detail::simd {
 
 } // namespace conflux::json
 
+namespace conflux::json {
+
+[[nodiscard]] std::expected<void, JsonError>
+check_input_limits(std::size_t input_size, JsonParseOptions const &opts) noexcept;
+
+}
+
 namespace conflux::json::detail {
+
+inline constexpr std::size_t kRecursiveDepthCeiling = 256;
+
+[[nodiscard]] inline bool is_utf8_continuation(
+	unsigned char lead,
+	unsigned char byte,
+	std::size_t index) noexcept {
+	if (!is_cont(byte)) {
+		return false;
+	}
+	if (index != 1) {
+		return true;
+	}
+	return (lead != 0xE0U || byte >= 0xA0U)
+		&& (lead != 0xEDU || byte < 0xA0U)
+		&& (lead != 0xF0U || byte >= 0x90U)
+		&& (lead != 0xF4U || byte < 0x90U);
+}
 
 enum class Utf16SurrogateError : std::uint8_t {
 	none,
@@ -1291,6 +1316,9 @@ public:
 		if (unquoted_) {
 			return raw_lexeme_;
 		}
+		if (raw_lexeme_.size() < 2) {
+			return std::string_view{};
+		}
 		return raw_lexeme_.substr(1, raw_lexeme_.size() - 2);
 	}
 	[[nodiscard]] std::size_t max_decoded_size() const noexcept {
@@ -1383,6 +1411,7 @@ private:
 	};
 	std::string_view input_;
 	JsonParseOptions opts_;
+	bool input_complete_{true};
 	std::size_t pos_{0};
 	std::size_t line_{1};
 	std::size_t col_{1};

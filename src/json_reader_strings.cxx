@@ -71,6 +71,9 @@ std::expected<void, JsonError> JsonReader::parse_str_into_token(
 			if (esc == 'u') {
 				adv();
 				if (pos_ > input_.size() || input_.size() - pos_ < 4) {
+					if (!input_complete_) {
+						return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "incomplete Unicode escape"));
+					}
 					return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "invalid \\uXXXX"));
 				}
 				auto cp_opt = detail::hex4_from_sv(input_, pos_);
@@ -82,6 +85,10 @@ std::expected<void, JsonError> JsonReader::parse_str_into_token(
 				adv(4);
 				std::optional<std::uint32_t> low;
 				if (detail::is_high_surrogate(cp)) {
+					if (!input_complete_ && input_.size() - pos_ < 6) {
+						return std::unexpected(
+							mk_err(JsonIssueCode::unexpected_eof, "incomplete Unicode surrogate pair"));
+					}
 					if (pos_ > input_.size()
 						|| input_.size() - pos_ < 6
 						|| input_[pos_] != '\\'
@@ -129,7 +136,7 @@ std::expected<void, JsonError> JsonReader::parse_str_into_token(
 			return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "truncated UTF-8"));
 		}
 		for (std::size_t k = 1; k < seq; ++k) {
-			if (!is_cont(static_cast<unsigned char>(input_[pos_ + k]))) {
+			if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(input_[pos_ + k]), k)) {
 				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 continuation"));
 			}
 		}
@@ -169,6 +176,9 @@ std::expected<void, JsonError> JsonReader::parse_str_sq_into_token(
 			if (esc == 'u') {
 				adv();
 				if (pos_ > input_.size() || input_.size() - pos_ < 4) {
+					if (!input_complete_) {
+						return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "incomplete Unicode escape"));
+					}
 					return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "invalid \\uXXXX"));
 				}
 				auto cp_opt = detail::hex4_from_sv(input_, pos_);
@@ -180,6 +190,10 @@ std::expected<void, JsonError> JsonReader::parse_str_sq_into_token(
 				adv(4);
 				std::optional<std::uint32_t> low;
 				if (detail::is_high_surrogate(cp)) {
+					if (!input_complete_ && input_.size() - pos_ < 6) {
+						return std::unexpected(
+							mk_err(JsonIssueCode::unexpected_eof, "incomplete Unicode surrogate pair"));
+					}
 					if (pos_ > input_.size()
 						|| input_.size() - pos_ < 6
 						|| input_[pos_] != '\\'
@@ -228,7 +242,7 @@ std::expected<void, JsonError> JsonReader::parse_str_sq_into_token(
 			return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "truncated UTF-8"));
 		}
 		for (std::size_t k = 1; k < seq; ++k) {
-			if (!is_cont(static_cast<unsigned char>(input_[pos_ + k]))) {
+			if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(input_[pos_ + k]), k)) {
 				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 continuation"));
 			}
 		}

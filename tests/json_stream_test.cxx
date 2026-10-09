@@ -6,6 +6,106 @@ import conflux.json;
 
 using namespace conflux::json;
 
+TEST_CASE(
+	"json: stream resumes fragmented literals after whitespace and commas",
+	"[json][stream]") {
+	for (std::string_view const input: {"[true,false,null]", "[ true , false , null ]", "{\"x\": false}"}) {
+		JsonStreamReader reader;
+		std::vector<JsonReader::Event> events;
+		for (char const c: input) {
+			REQUIRE(reader.feed(std::string_view{&c, 1}).has_value());
+			for (;;) {
+				auto const next = reader.next();
+				REQUIRE(next.has_value());
+				if (!*next) {
+					break;
+				}
+				events.push_back(**next);
+			}
+		}
+		REQUIRE(reader.close().has_value());
+		auto const eof = reader.next();
+		REQUIRE(eof.has_value());
+		CHECK_FALSE(eof->has_value());
+		CHECK(events.size() == (input.starts_with('[') ? 5 : 4));
+	}
+}
+
+TEST_CASE(
+	"json: stream preserves fragmented JSON5 comments",
+	"[json][stream]") {
+	for (std::string_view const input: {"//true\nfalse", "/*true*/false", "[//true\nfalse]", "[/*true*/false]"}) {
+		JsonStreamReader reader{{.mode = ParseMode::json5}};
+		std::vector<JsonReader::Event> events;
+		for (char const c: input) {
+			REQUIRE(reader.feed(std::string_view{&c, 1}).has_value());
+			for (;;) {
+				auto const next = reader.next();
+				REQUIRE(next.has_value());
+				if (!*next) {
+					break;
+				}
+				events.push_back(**next);
+				if (**next == JsonReader::Event::bool_value) {
+					CHECK_FALSE(reader.bool_val());
+				}
+			}
+		}
+		REQUIRE(reader.close().has_value());
+		auto const eof = reader.next();
+		REQUIRE(eof.has_value());
+		CHECK_FALSE(eof->has_value());
+		CHECK(events.size() == (input.starts_with('[') ? 3 : 1));
+	}
+	JsonStreamReader reader{{.mode = ParseMode::json5}};
+	REQUIRE(reader.feed("//no newline").has_value());
+	REQUIRE(reader.close().has_value());
+	auto const eof = reader.next();
+	REQUIRE(eof.has_value());
+	CHECK_FALSE(eof->has_value());
+}
+
+TEST_CASE(
+	"json: stream decodes Unicode escapes and UTF-8 at every feed boundary",
+	"[json][stream]") {
+	for (auto const mode: {ParseMode::strict, ParseMode::json5}) {
+		for (std::string_view const input:
+			 {R"("\uD83D\uDE00")", R"("\u20AC")", "\"\xF0\x9F\x98\x80\"", R"('\uD83D\uDE00')", R"('\u20AC')"}) {
+			if (mode == ParseMode::strict && input.starts_with('\'')) {
+				continue;
+			}
+			for (std::size_t boundary = 0; boundary <= input.size(); ++boundary) {
+				CAPTURE(input, boundary, mode);
+				JsonStreamReader reader{{.mode = mode}};
+				std::string decoded;
+				std::size_t count = 0;
+				auto drain = [&] {
+					for (;;) {
+						auto event = reader.next();
+						REQUIRE(event);
+						if (!*event) {
+							break;
+						}
+						REQUIRE(**event == JsonReader::Event::string_value);
+						REQUIRE(reader.string_token().append_decoded_to(decoded));
+						++count;
+					}
+				};
+				REQUIRE(reader.feed(input.substr(0, boundary)));
+				drain();
+				REQUIRE(reader.feed(input.substr(boundary)));
+				drain();
+				REQUIRE(reader.close());
+				drain();
+				CHECK(count == 1);
+				auto expected = decode_full<std::string>(input, {.mode = mode});
+				REQUIRE(expected);
+				CHECK(decoded == *expected);
+			}
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Phase 7 — NDJSON / JsonAccumulator
 // ---------------------------------------------------------------------------

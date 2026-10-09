@@ -19,19 +19,15 @@ namespace detail {
 template<class M>
 constexpr std::string_view json_type_name() noexcept {
 	using Raw = std::remove_cvref_t<M>;
-	if constexpr (std::same_as<Raw, bool>) {
+	if constexpr (is_optional<Raw>::value) {
+		return json_type_name<typename Raw::value_type>();
+	} else if constexpr (is_nullable_type<Raw>::value) {
+		return json_type_name<nullable_inner_t<Raw>>();
+	} else if constexpr (std::same_as<Raw, bool>) {
 		return "boolean";
-	} else if constexpr (
-		std::same_as<Raw, std::int64_t>
-		|| std::same_as<Raw, std::uint64_t>
-		|| std::same_as<Raw, std::int32_t>
-		|| std::same_as<Raw, std::uint32_t>
-		|| std::same_as<Raw, std::int16_t>
-		|| std::same_as<Raw, std::uint16_t>
-		|| std::same_as<Raw, std::int8_t>
-		|| std::same_as<Raw, std::uint8_t>) {
+	} else if constexpr (std::integral<Raw>) {
 		return "integer";
-	} else if constexpr (std::same_as<Raw, double> || std::same_as<Raw, float>) {
+	} else if constexpr (std::floating_point<Raw>) {
 		return "number";
 	} else if constexpr (is_basic_string_of_char_v<Raw> || std::same_as<Raw, std::string_view>) {
 		return "string";
@@ -51,7 +47,10 @@ std::expected<void, JsonError> schema_insert_type(
 	using Raw = std::remove_cvref_t<M>;
 	if constexpr (is_optional<Raw>::value) {
 		using Inner = typename Raw::value_type;
-		return obj.insert_string("type", json_type_name<Inner>());
+		if (auto ok = obj.insert_string("type", json_type_name<Inner>()); !ok) {
+			return ok;
+		}
+		return obj.insert_bool("nullable", true);
 	} else if constexpr (is_nullable_type<Raw>::value) {
 		using Inner = nullable_inner_t<Raw>;
 		if (auto ok = obj.insert_string("type", json_type_name<Inner>()); !ok) {
@@ -92,6 +91,10 @@ std::expected<Document, JsonError> schema_for() {
 					 auto const &m = detail::jm_member(entry);
 					 using M = std::remove_reference_t<decltype(std::declval<T>().*m.pointer)>;
 					 auto field_r = props.insert_object(m.name);
+					 if (!field_r) {
+						 first_error = std::move(field_r).error();
+						 return;
+					 }
 					 auto &field = *field_r;
 					 if (auto ok = detail::schema_insert_type<M>(field); !ok) {
 						 first_error = std::move(ok).error();
