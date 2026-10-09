@@ -130,7 +130,7 @@ public:
 		return *this;
 	}
 	~BlockingTemporaryFile() noexcept {
-		if (!staging_name_.empty() && parent_fd_ >= 0) {
+		if (!staging_name_.empty() && (parent_fd_ >= 0 || parent_fd_ == AT_FDCWD)) {
 			::unlinkat(parent_fd_, staging_name_.c_str(), 0);
 		}
 	}
@@ -174,6 +174,16 @@ inline std::expected<void, IoError> do_dir_fsync(
 	TempDurability d) noexcept {
 	if (d < TempDurability::file_and_directory) {
 		return {};
+	}
+	UniqueFd current;
+	if (dir_fd == AT_FDCWD) {
+		current = UniqueFd{::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+		if (!current) {
+			return std::unexpected{
+				IoError{errno, "file_io_sync: open current directory for sync"}
+            };
+		}
+		dir_fd = current.fd();
 	}
 	int const rc = ::fsync(dir_fd);
 	if (rc < 0) {
@@ -471,6 +481,7 @@ export std::expected<void, IoError> blocking_publish_tmpfile(
 	}
 
 	auto staging = std::string{tmp.staging_name()};
+	int const staging_parent_fd = tmp.unnamed() ? parent_dir_fd : tmp.parent_fd();
 	bool need_unlink_staging = false;
 
 	if (tmp.unnamed()) {
@@ -488,20 +499,21 @@ export std::expected<void, IoError> blocking_publish_tmpfile(
 	}
 
 	if (mode == TempPublishMode::replace_existing) {
-		int const rc = ::renameat(parent_dir_fd, staging.c_str(), parent_dir_fd, final_str.c_str());
+		int const rc = ::renameat(staging_parent_fd, staging.c_str(), parent_dir_fd, final_str.c_str());
 		if (rc < 0) {
+			int const error = errno;
 			if (need_unlink_staging) {
-				::unlinkat(parent_dir_fd, staging.c_str(), 0);
+				::unlinkat(staging_parent_fd, staging.c_str(), 0);
 			}
 			return std::unexpected{
-				IoError{errno, "file_io_sync: renameat"}
+				IoError{error, "file_io_sync: renameat"}
             };
 		}
 	} else {
 		// create_new — use renameat2 RENAME_NOREPLACE
 		int const rc = static_cast<int>(::syscall(
 			SYS_renameat2,
-			parent_dir_fd,
+			staging_parent_fd,
 			staging.c_str(),
 			parent_dir_fd,
 			final_str.c_str(),
@@ -509,7 +521,7 @@ export std::expected<void, IoError> blocking_publish_tmpfile(
 		if (rc < 0) {
 			int const e = errno;
 			if (need_unlink_staging) {
-				::unlinkat(parent_dir_fd, staging.c_str(), 0);
+				::unlinkat(staging_parent_fd, staging.c_str(), 0);
 			}
 			if (e == ENOSYS) {
 				return std::unexpected{
@@ -522,6 +534,11 @@ export std::expected<void, IoError> blocking_publish_tmpfile(
 		}
 	}
 
+	if (staging_parent_fd != parent_dir_fd) {
+		if (auto synced = do_dir_fsync(staging_parent_fd, durability); !synced) {
+			return synced;
+		}
+	}
 	auto r = do_dir_fsync(parent_dir_fd, durability);
 	// fd cleanup happens via BlockingTemporaryFile destructor
 	return r;
@@ -625,6 +642,11 @@ export std::expected<FileStat, IoError> blocking_stat_at(
 	std::string_view path,
 	int flags = 0,
 	unsigned mask = STATX_BASIC_STATS | STATX_MTIME | STATX_CTIME) noexcept {
+	if (path.find('\0') != std::string_view::npos) {
+		return std::unexpected{
+			IoError{EINVAL, "file_io_sync: NUL in stat path"}
+        };
+	}
 	std::string p{path};
 	struct statx stx{};
 	int const rc = ::statx(dir_fd, p.c_str(), flags, mask, &stx);

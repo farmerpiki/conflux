@@ -118,7 +118,10 @@ inline bool raw_send_all(
 		if (!wait_fd(fd, POLLOUT, timeout_sec)) {
 			return false;
 		}
-		auto const n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+		auto const n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+			continue;
+		}
 		if (n <= 0) {
 			return false;
 		}
@@ -271,7 +274,7 @@ public:
 		}
 		auto reply = read_reply();
 		if (reply) {
-			ehlo_caps_ = reply->text;
+			ehlo_caps_ = reply->code == 250 ? reply->text : std::string{};
 		}
 		return reply;
 	}
@@ -293,7 +296,11 @@ public:
 		if (tls_active_) {
 			return false;
 		}
-		if (ehlo_caps_.find("STARTTLS") == std::string::npos) {
+		bool const advertised = std::ranges::any_of(conflux::utils::LineRange{ehlo_caps_}, [](auto line) {
+			auto const token = line.text.substr(0, line.text.find_first_of(" \t"));
+			return conflux::utils::ascii_lower(token) == "starttls";
+		});
+		if (!advertised) {
 			return false;
 		}
 		if (!write_line("STARTTLS\r\n")) {
@@ -304,6 +311,7 @@ public:
 			return false;
 		}
 		rx_buf_.clear();
+		ehlo_caps_.clear();
 		return start_tls_handshake(host, verify_peer);
 	}
 	// AUTH PLAIN with base64(\0user\0pass).
@@ -350,7 +358,7 @@ public:
 	}
 	bool mail_from(
 		std::string_view addr) {
-		if (!smtp_detail::valid_command_argument(addr)) {
+		if (!addr.empty() && !smtp_detail::valid_command_argument(addr)) {
 			return false;
 		}
 		if (!write_line(std::format("MAIL FROM:<{}>\r\n", addr))) {
@@ -459,18 +467,21 @@ private:
 		for (;;) {
 			std::size_t const nl = rx_buf_.find("\r\n");
 			if (nl == std::string::npos) {
+				if (rx_buf_.size() > 511) {
+					return std::nullopt;
+				}
 				if (!read_some(rx_buf_)) {
 					return std::nullopt;
 				}
 				continue;
 			}
-			if (nl < 4) {
+			if (nl < 3 || nl > 510) {
 				return std::nullopt;
 			}
 			std::string_view const line{rx_buf_.data(), nl};
 			int code = 0;
 			auto const res = std::from_chars(line.data(), line.data() + 3, code);
-			if (res.ec != std::errc{}) {
+			if (res.ec != std::errc{} || res.ptr != line.data() + 3 || code < 200 || code > 599 || line[1] > '5') {
 				return std::nullopt;
 			}
 			if (reply.code == 0) {
@@ -478,11 +489,13 @@ private:
 			} else if (reply.code != code) {
 				return std::nullopt;
 			}
-			char const sep = line[3];
+			char const sep = line.size() == 3 ? ' ' : line[3];
 			if (!reply.text.empty()) {
 				reply.text.push_back('\n');
 			}
-			reply.text.append(line.substr(4));
+			if (line.size() > 4) {
+				reply.text.append(line.substr(4));
+			}
 			rx_buf_.erase(0, nl + 2);
 			if (sep == ' ') {
 				return reply;
@@ -504,6 +517,7 @@ private:
 			fd_ = -1;
 		}
 		rx_buf_.clear();
+		ehlo_caps_.clear();
 	}
 };
 

@@ -317,7 +317,9 @@ std::size_t find_matching_pair(
 	for (std::size_t i = open_pos; i < s.size(); ++i) {
 		char const c = s[i];
 		if (in_str) {
-			if (c == quote && (i == 0 || s[i - 1] != '\\')) {
+			if (c == '\\') {
+				++i;
+			} else if (c == quote) {
 				in_str = false;
 			}
 			continue;
@@ -357,10 +359,15 @@ static std::size_t find_top_level_match(
 	for (std::size_t i = 0; i < haystack.size(); ++i) {
 		char const c = haystack[i];
 		if (in_str) {
-			if (c == quote && (i == 0 || haystack[i - 1] != '\\')) {
+			if (c == '\\') {
+				++i;
+			} else if (c == quote) {
 				in_str = false;
 			}
 			continue;
+		}
+		if (depth == 0 && i + max_width <= haystack.size() && match(i)) {
+			return i;
 		}
 		if (is_quote(c)) {
 			in_str = true;
@@ -374,9 +381,6 @@ static std::size_t find_top_level_match(
 		if (c == ')' || c == ']' || c == '}') {
 			--depth;
 			continue;
-		}
-		if (depth == 0 && i + max_width <= haystack.size() && match(i)) {
-			return i;
 		}
 	}
 	return std::string_view::npos;
@@ -683,6 +687,9 @@ static std::optional<CompiledMacroCall> compile_macro_call(
 	for (auto &arg: raw_args) {
 		std::size_t eq = 0;
 		while (eq < arg.size() && (std::isalnum(static_cast<unsigned char>(arg[eq])) || arg[eq] == '_')) {
+			++eq;
+		}
+		while (eq < arg.size() && std::isspace(static_cast<unsigned char>(arg[eq]))) {
 			++eq;
 		}
 		if (eq > 0 && eq < arg.size() && arg[eq] == '=' && (eq + 1 >= arg.size() || arg[eq + 1] != '=')) {

@@ -848,8 +848,9 @@ as `http::text(...)`, `http::not_found(...)`, `http::bad_request(...)`,
 `http::content_too_large()`, and `http::gateway_timeout()`.
 
 `Response::unauthorized(challenge)` and `http::unauthorized(challenge)` require
-an explicit, nonempty `WWW-Authenticate` field value. Empty or SP/HTAB-only
-challenges and values containing forbidden field controls throw
+an explicit, nonempty `WWW-Authenticate` field value. Empty challenges,
+challenges containing only spaces or tabs, and values containing forbidden
+field controls throw
 `std::invalid_argument`. `http::problem::unauthorized(challenge, code, detail)`
 uses the same challenge-first contract and includes the field in its problem
 response. Choose the authentication scheme for the application.
@@ -1423,7 +1424,7 @@ in both add and remove modes, including bare flags, repeated fields, percent-esc
 query fields without a raw query or explicit delimiter are percent-encoded from
 those fields.
 
-Buffered and streaming form-data require one valid Content-Disposition field with a name parameter for each part. Boundary lines accept up to 1024 bytes of SP/HTAB transport padding. Sending an empty raw SSE frame succeeds without queueing or waking the transport; closed channels still reject it. HTTP dates use English names independently of the application locale.
+Buffered and streaming form-data require one valid Content-Disposition field with a name parameter for each part. Boundary lines accept up to 1024 bytes of spaces or tabs as transport padding. Sending an empty raw SSE frame succeeds without queueing or waking the transport; closed channels still reject it. HTTP dates use English names independently of the application locale.
 
 Forced shutdown disconnects a socket with a pending zero-copy notification, retaining its response storage until the kernel releases it. Normal draining allows the client to continue reading the in-flight response.
 

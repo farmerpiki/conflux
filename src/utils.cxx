@@ -185,9 +185,8 @@ void append_json_u_escape_(
 			std::memcpy(&word, p + i, sizeof(word));
 			std::uint64_t const q = word ^ kQuote;
 			std::uint64_t const b = word ^ kBackslash;
-			std::uint64_t const bad = ((q - kOnes) & ~q & kMsb)
-				| ((b - kOnes) & ~b & kMsb)
-				| ((word - kSpace) & ~word & kMsb);
+			std::uint64_t const bad =
+				((q - kOnes) & ~q & kMsb) | ((b - kOnes) & ~b & kMsb) | ((word - kSpace) & ~word & kMsb);
 			if (bad != 0U) {
 				return i + static_cast<std::size_t>(std::countr_zero(bad) >> 3U);
 			}
@@ -221,9 +220,22 @@ void append_json_u_escape_(
 
 } // namespace
 
+[[nodiscard]] bool aliases_string_storage(
+	std::string const &out,
+	std::string_view value) noexcept {
+	return !value.empty()
+		&& !std::less<char const *>{}(value.data(), out.data())
+		&& !std::less<char const *>{}(out.data() + out.size(), value.data());
+}
+
 export void append_json_string_content_fallback(
 	std::string &out,
 	std::string_view value) {
+	std::string owned;
+	if (aliases_string_storage(out, value)) {
+		owned = value;
+		value = owned;
+	}
 	char const *const p = value.data();
 	std::size_t const n = value.size();
 	std::size_t i = 0;
@@ -263,6 +275,11 @@ export [[nodiscard]] std::string json_string_content_fallback(
 export void append_json_string_fallback(
 	std::string &out,
 	std::string_view value) {
+	std::string owned;
+	if (aliases_string_storage(out, value)) {
+		owned = value;
+		value = owned;
+	}
 	out += '"';
 	append_json_string_content_fallback(out, value);
 	out += '"';
@@ -398,6 +415,11 @@ void append_url_encoded_impl_(
 	std::string &out,
 	std::string_view s,
 	bool space_as_plus) {
+	std::string owned;
+	if (aliases_string_storage(out, s)) {
+		owned = s;
+		s = owned;
+	}
 	for (auto const raw_c: s) {
 		unsigned char const c = static_cast<unsigned char>(raw_c);
 		if (is_url_unreserved(c)) {
@@ -551,7 +573,7 @@ std::optional<T> try_pton(
 	int af,
 	std::string_view s) noexcept {
 	std::array<char, INET6_ADDRSTRLEN> buf{};
-	if (s.size() >= buf.size()) {
+	if (s.empty() || s.size() >= buf.size() || s.find('\0') != std::string_view::npos) {
 		return std::nullopt;
 	}
 	memcpy(buf.data(), s.data(), s.size());
@@ -594,12 +616,15 @@ void apply_prefix(
 // Strip zone ID (%...) and surrounding brackets from an address S.
 constexpr std::string_view strip_ip_decorators(
 	std::string_view s) noexcept {
-	if (auto z = s.find('%'); z != std::string_view::npos) {
-		s.remove_suffix(s.size() - z);
+	if (s.find('\0') != std::string_view::npos) {
+		return {};
 	}
 	if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
 		s.remove_prefix(1);
 		s.remove_suffix(1);
+	}
+	if (auto z = s.find('%'); z != std::string_view::npos) {
+		s.remove_suffix(s.size() - z);
 	}
 	return s;
 }
@@ -660,6 +685,9 @@ export std::optional<IpCidr> parse_cidr(
 export bool cidr_match(
 	IpCidr const &cidr,
 	IpAddr const &ip) noexcept {
+	if (cidr.prefix > 128) {
+		return false;
+	}
 	unsigned const full = cidr.prefix / 8U;
 	unsigned const rem = cidr.prefix % 8U;
 	for (unsigned i = 0U; i < full; ++i) {
@@ -669,7 +697,7 @@ export bool cidr_match(
 	}
 	if (rem > 0U) {
 		auto const mask = static_cast<std::uint8_t>(0xFFU << (8U - rem));
-		if ((ip.s6_addr[full] & mask) != cidr.network.s6_addr[full]) {
+		if ((ip.s6_addr[full] & mask) != (cidr.network.s6_addr[full] & mask)) {
 			return false;
 		}
 	}
@@ -850,7 +878,12 @@ export bool wait_fd(
 	short events,
 	int timeout_sec) {
 	pollfd pfd{.fd = fd, .events = events, .revents = 0};
-	int const rc = ::poll(&pfd, 1, timeout_sec < 0 ? -1 : timeout_sec * 1000);
+	int const timeout_ms =
+		timeout_sec < 0 ?
+			-1 :
+			static_cast<int>(
+				std::min<std::int64_t>(static_cast<std::int64_t>(timeout_sec) * 1000, std::numeric_limits<int>::max()));
+	int const rc = ::poll(&pfd, 1, timeout_ms);
 	return rc > 0 && (pfd.revents & (events | POLLERR | POLLHUP)) != 0;
 }
 

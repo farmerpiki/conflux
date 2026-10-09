@@ -64,6 +64,14 @@ export struct UringCompletionDecoder {
 
 namespace uring_wait_detail {
 
+std::chrono::steady_clock::time_point deadline_after(
+	std::chrono::milliseconds budget) noexcept {
+	auto const now = std::chrono::steady_clock::now();
+	auto const maximum =
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now);
+	return now + std::clamp(budget, std::chrono::milliseconds::zero(), maximum);
+}
+
 template<class Done, class Decode>
 [[nodiscard]] UringPumpResult pump_until_deadline(
 	::io_uring &ring,
@@ -165,8 +173,7 @@ T sync_wait_strict_task(
 		ring,
 		completions,
 		done,
-		options.wait_budget ? std::make_optional(std::chrono::steady_clock::now() + *options.wait_budget) :
-							  std::nullopt,
+		options.wait_budget ? std::make_optional(deadline_after(*options.wait_budget)) : std::nullopt,
 		decode);
 	if (result.stop == UringPumpStop::completed) {
 		return unwrap_outcome(root::blocking_join(root::into_join_handle(std::move(task))));
@@ -178,7 +185,7 @@ T sync_wait_strict_task(
 		ring,
 		completions,
 		done,
-		std::make_optional(std::chrono::steady_clock::now() + options.cleanup_budget),
+		std::make_optional(deadline_after(options.cleanup_budget)),
 		decode);
 	if (cleanup.stop != UringPumpStop::completed) {
 		std::terminate();
@@ -200,7 +207,7 @@ export template<class Done, class Decode = UringCompletionDecoder>
 		ring,
 		completions,
 		done,
-		budget ? std::make_optional(std::chrono::steady_clock::now() + *budget) : std::nullopt,
+		budget ? std::make_optional(uring_wait_detail::deadline_after(*budget)) : std::nullopt,
 		decode);
 }
 

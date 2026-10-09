@@ -1256,10 +1256,17 @@ TEST_CASE(
 			REQUIRE(client.send("0\r\nX-Trailer: ignored\r\n\r\n") > 0);
 		}
 		REQUIRE(client.send("GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") > 0);
-		auto const first = client.read_one_response();
-		CHECK(first.ends_with("validated|one|" + std::string(1024, 'x')));
-		auto const second = client.read_one_response();
-		CHECK(second.ends_with("next"));
+		auto const received = read_until_close_with_state(client.fd());
+		REQUIRE(received.closed());
+		auto const first_header_end = received.bytes.find("\r\n\r\n");
+		REQUIRE(first_header_end != std::string::npos);
+		auto const expected_body = "validated|one|" + std::string(1024, 'x');
+		REQUIRE(received.bytes.size() >= first_header_end + 4 + expected_body.size());
+		CHECK(received.bytes.starts_with("HTTP/1.1 200"));
+		CHECK(received.bytes.substr(first_header_end + 4, expected_body.size()) == expected_body);
+		auto const second = std::string_view{received.bytes}.substr(first_header_end + 4 + expected_body.size());
+		CHECK(second.starts_with("HTTP/1.1 200"));
+		CHECK(second.ends_with("\r\n\r\nnext"));
 	}
 }
 

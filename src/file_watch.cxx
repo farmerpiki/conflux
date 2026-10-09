@@ -229,6 +229,9 @@ public:
 	void watch_directory(
 		std::string path,
 		WatchOptions options = {}) {
+		if (path.find('\0') != std::string::npos) {
+			throw std::invalid_argument{"FileWatcher path contains NUL"};
+		}
 		std::scoped_lock const fd_lk{impl_->fd_mtx};
 		if (impl_->fd < 0 || impl_->stopped.test(std::memory_order_acquire)) {
 			throw std::logic_error{"FileWatcher is stopped"};

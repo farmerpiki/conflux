@@ -522,6 +522,9 @@ bool constant_time_eq(
 
 namespace {
 
+constexpr std::uint64_t kMaxAesGcmPayloadBytes = (std::uint64_t{1} << 36) - 32;
+constexpr std::uint64_t kMaxAesGcmAadBytes = std::numeric_limits<std::uint64_t>::max() / 8;
+
 std::unexpected<std::string> aes_gcm_accelerated_backend_required(
 	std::string_view operation) {
 	return std::unexpected(std::format("{}: AES-GCM requires AES-NI/PCLMUL/SSE4.1 support", operation));
@@ -530,7 +533,8 @@ std::unexpected<std::string> aes_gcm_accelerated_backend_required(
 std::expected<void, std::string> validate_aes_gcm_decrypt_inputs(
 	std::span<unsigned char const> key,
 	std::span<unsigned char const> iv,
-	std::span<unsigned char const> ciphertext_and_tag) {
+	std::span<unsigned char const> ciphertext_and_tag,
+	std::span<unsigned char const> aad) {
 	if (key.size() != 32) {
 		return std::unexpected(std::string{"aes_gcm_decrypt: key must be 32 bytes"});
 	}
@@ -539,6 +543,9 @@ std::expected<void, std::string> validate_aes_gcm_decrypt_inputs(
 	}
 	if (ciphertext_and_tag.size() < 16) {
 		return std::unexpected(std::string{"aes_gcm_decrypt: input too short (need at least tag)"});
+	}
+	if (ciphertext_and_tag.size() - 16 > kMaxAesGcmPayloadBytes || aad.size() > kMaxAesGcmAadBytes) {
+		return std::unexpected(std::string{"aes_gcm_decrypt: input exceeds GCM length limits"});
 	}
 	return {};
 }
@@ -585,6 +592,9 @@ std::expected<std::vector<unsigned char>, std::string> aes_gcm_encrypt(
 	if (iv.size() != 12) {
 		return std::unexpected(std::string{"aes_gcm_encrypt: iv must be 12 bytes"});
 	}
+	if (plaintext.size() > kMaxAesGcmPayloadBytes || aad.size() > kMaxAesGcmAadBytes) {
+		return std::unexpected(std::string{"aes_gcm_encrypt: input exceeds GCM length limits"});
+	}
 
 #if defined(CONFLUX_CRYPTO_USE_AESNI)
 	#if CONFLUX_CPU_FEATURE_PROBES_RUNTIME
@@ -614,7 +624,7 @@ std::expected<std::vector<unsigned char>, std::string> aes_gcm_decrypt(
 	std::span<unsigned char const> iv,
 	std::span<unsigned char const> ciphertext_and_tag,
 	std::span<unsigned char const> aad) {
-	if (auto valid = validate_aes_gcm_decrypt_inputs(key, iv, ciphertext_and_tag); !valid.has_value()) {
+	if (auto valid = validate_aes_gcm_decrypt_inputs(key, iv, ciphertext_and_tag, aad); !valid.has_value()) {
 		return std::unexpected(std::move(valid.error()));
 	}
 

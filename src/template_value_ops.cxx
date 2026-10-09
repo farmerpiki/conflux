@@ -61,7 +61,7 @@ std::string to_decimal_string(
 
 std::string to_template_float_string(
 	double value) {
-	std::array<char, 128> buffer{};
+	std::array<char, std::numeric_limits<double>::max_exponent10 + 16> buffer{};
 	auto const [ptr, ec] =
 		std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, std::chars_format::fixed, 6);
 	if (ec != std::errc{}) {

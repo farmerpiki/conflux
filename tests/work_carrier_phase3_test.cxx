@@ -9,6 +9,19 @@ import conflux.work.carrier.scope;
 import conflux.work.carrier.deadline;
 
 namespace root = conflux::work::root;
+
+TEST_CASE(
+	"carrier: extreme deadline durations remain representable",
+	"[work][review-regression]") {
+	using conflux::work::carrier::DeadlineScope;
+	DeadlineScope maximum{std::chrono::milliseconds::max()};
+	CHECK_FALSE(maximum.is_cancelled());
+	DeadlineScope infinite{std::chrono::duration<double>{std::numeric_limits<double>::infinity()}};
+	CHECK_FALSE(infinite.is_cancelled());
+	CHECK_THROWS_AS(
+		DeadlineScope{std::chrono::duration<double>{std::numeric_limits<double>::quiet_NaN()}},
+		std::invalid_argument);
+}
 namespace carrier = conflux::work::carrier;
 namespace carrier = conflux::work::carrier;
 // ---------------------------------------------------------------------------

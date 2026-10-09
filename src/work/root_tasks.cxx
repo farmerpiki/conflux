@@ -493,7 +493,15 @@ template<class Fn>
 [[nodiscard]] auto spawn(
 	Fn &&fn,
 	std::source_location loc = std::source_location::current()) -> std::invoke_result_t<Fn> {
-	auto task = std::invoke(std::forward<Fn>(fn));
+	auto task = [](std::decay_t<Fn> body) -> std::invoke_result_t<Fn> {
+		using T = typename std::invoke_result_t<Fn>::value_type;
+		if constexpr (std::same_as<T, void>) {
+			co_await std::invoke(std::forward_like<Fn>(body));
+			co_return;
+		} else {
+			co_return co_await std::invoke(std::forward_like<Fn>(body));
+		}
+	}(std::forward<Fn>(fn));
 	task.set_spawn_location(loc);
 	return task;
 }
@@ -1194,12 +1202,13 @@ template<class Fn>
 	auto parent_control = task.control();
 	auto shared_src = std::shared_ptr<TaskSource<T>>{new TaskSource<T>(std::move(src))};
 	try {
-		auto child = std::invoke(fn_t{std::forward<Fn>(fn)}, Cancellation{parent_control});
+		auto body = std::make_shared<fn_t>(std::forward<Fn>(fn));
+		auto child = std::invoke(*body, Cancellation{parent_control});
 		auto child_handle =
 			std::shared_ptr<TaskJoinHandle<T>>{new TaskJoinHandle<T>(into_join_handle(std::move(child)))};
 		auto const generation = parent_control.bind_child_for_cancellation(child_handle->control());
 		child_handle->control().set_on_ready_or_run(
-			[shared_src, child_handle, parent_control, generation]() mutable noexcept {
+			[shared_src, child_handle, parent_control, generation, body = std::move(body)]() mutable noexcept {
 				parent_control.clear_child_for_cancellation(generation);
 				try {
 					auto outcome = join_ready(std::move(*child_handle));

@@ -41,14 +41,19 @@ void Pipeline::start_wire_sync_(
 	st->entered_pipeline = true;
 	std::unordered_map<std::string, std::shared_ptr<StatementCache::Entry const>> planned_prepares;
 	while (!st->batch.empty()) {
-		auto item = std::move(st->batch.front());
-		st->batch.pop_front();
+		auto &item = st->batch.front();
 		int send = 0;
 		if (item.kind == PendingKind::exec_cached) {
 			if (!item.stmt || !item.stmt->sql) {
 				auto _ =
 					item.dst->try_set_exception(std::make_exception_ptr(PgError{"conflux.pg: null cached statement"}));
+				st->batch.pop_front();
 				continue;
+			}
+			if (item.stmt->name.find('\0') != std::string::npos || item.stmt->sql->find('\0') != std::string::npos) {
+				fail_wire_sync_(st, std::make_exception_ptr(PgError{"conflux.pg: SQL or statement name contains NUL"}));
+				conn->op_done_();
+				return;
 			}
 			if (auto prepared = conn->prepared_statements_.find(item.stmt->name);
 				prepared != conn->prepared_statements_.end()) {
@@ -104,6 +109,11 @@ void Pipeline::start_wire_sync_(
 				return;
 			}
 		} else {
+			if (item.sql.find('\0') != std::string::npos) {
+				fail_wire_sync_(st, std::make_exception_ptr(PgError{"conflux.pg: SQL contains NUL"}));
+				conn->op_done_();
+				return;
+			}
 			int const n = item.params.count();
 			send = ::PQsendQueryParams(
 				conn->conn_.get(),
@@ -128,6 +138,7 @@ void Pipeline::start_wire_sync_(
 				.dst = item.dst,
 				.label = "conflux.pg: pipeline query",
 			});
+		st->batch.pop_front();
 	}
 	if (::PQpipelineSync(conn->conn_.get()) == 0) {
 		fail_wire_sync_(

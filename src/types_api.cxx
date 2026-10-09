@@ -180,6 +180,30 @@ public:
 		std::size_t max_entries)
 		: max_{std::max<std::size_t>(max_entries, 1)} {}
 
+	StringLruMap(
+		StringLruMap const &other)
+		requires std::copy_constructible<Value>
+		: max_{other.max_}
+		, order_{other.order_}
+		, map_{other.map_} {
+		for (auto it = order_.begin(); it != order_.end(); ++it) {
+			map_.find(*it)->second.order_it = it;
+		}
+	}
+
+	StringLruMap &operator =(
+		StringLruMap const &other)
+		requires std::copy_constructible<Value>
+	{
+		if (this != &other) {
+			*this = StringLruMap{other};
+		}
+		return *this;
+	}
+
+	StringLruMap(StringLruMap &&) = default;
+	StringLruMap &operator =(StringLruMap &&) = default;
+
 	[[nodiscard]] Value *find(
 		std::string_view key) noexcept {
 		auto it = map_.find(key);
@@ -198,22 +222,22 @@ public:
 			return {.value = value};
 		}
 
-		bool evicted = false;
-		if (map_.size() >= max_) {
-			map_.erase(order_.front());
-			order_.pop_front();
-			evicted = true;
-		}
-
 		auto owned = std::string{key};
+		auto value = std::invoke(std::forward<Factory>(make_value));
 		order_.push_back(owned);
-		auto [it, _] = map_.emplace(
-			std::move(owned),
-			Entry{
-				.value = std::invoke(std::forward<Factory>(make_value)),
-				.order_it = std::prev(order_.end()),
-			});
-		return {.value = &it->second.value, .inserted = true, .evicted = evicted};
+		try {
+			auto [it, inserted] =
+				map_.emplace(std::move(owned), Entry{.value = std::move(value), .order_it = std::prev(order_.end())});
+			if (!inserted) {
+				order_.pop_back();
+				return {.value = find(it->first)};
+			}
+			bool const evicted = map_.size() > max_ && evict_lru();
+			return {.value = &it->second.value, .inserted = true, .evicted = evicted};
+		} catch (...) {
+			order_.pop_back();
+			throw;
+		}
 	}
 
 	bool erase(
@@ -242,19 +266,19 @@ public:
 			return &it->second.value;
 		}
 
-		if (map_.size() >= max_) {
-			(void)evict_lru();
-		}
-
 		auto owned = std::string{key};
 		order_.push_back(owned);
-		auto [inserted, _] = map_.emplace(
-			std::move(owned),
-			Entry{
-				.value = std::move(value),
-				.order_it = std::prev(order_.end()),
-			});
-		return &inserted->second.value;
+		try {
+			auto [inserted, _] =
+				map_.emplace(std::move(owned), Entry{.value = std::move(value), .order_it = std::prev(order_.end())});
+			if (map_.size() > max_) {
+				auto _ = evict_lru();
+			}
+			return &inserted->second.value;
+		} catch (...) {
+			order_.pop_back();
+			throw;
+		}
 	}
 
 	bool evict_lru() {

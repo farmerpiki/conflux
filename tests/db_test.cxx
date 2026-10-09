@@ -8,6 +8,13 @@ import conflux.work;
 import conflux.pg;
 
 using namespace conflux::pg;
+
+TEST_CASE(
+	"db: statement cache rejects null SQL handles",
+	"[db][review-regression]") {
+	StatementCache cache;
+	CHECK_THROWS_AS(cache.get(std::shared_ptr<std::string const>{}), PgError);
+}
 namespace root = conflux::work::root;
 
 static_assert(std::same_as<
@@ -86,6 +93,49 @@ PGresult *make_text_result(
 
 } // namespace
 TEST_CASE(
+	"db: moved parameter builders can be reused",
+	"[db][review-regression]") {
+	for (int count: {1, 9}) {
+		Params original;
+		for (int i = 0; i < count; ++i) {
+			original.add(std::int32_t{i});
+		}
+		REQUIRE(original.values() != nullptr);
+		Params moved{std::move(original)};
+		CHECK(moved.count() == count);
+		CHECK(std::string_view{moved.values()[count - 1]} == std::to_string(count - 1));
+		CHECK(original.count() == 0);
+		CHECK(original.values() == nullptr);
+		original.add("reused");
+		CHECK(original.count() == 1);
+		CHECK(std::string_view{original.values()[0]} == "reused");
+		original = std::move(moved);
+		CHECK(original.count() == count);
+		CHECK(moved.count() == 0);
+		moved.add("assigned");
+		CHECK(std::string_view{moved.values()[0]} == "assigned");
+	}
+}
+
+TEST_CASE(
+	"db: text parameters reject embedded NUL",
+	"[db][review-regression]") {
+	Params params;
+	CHECK_THROWS_AS(params.add(std::string_view{"a\0b", 3}), std::invalid_argument);
+	CHECK(params.count() == 0);
+	params.add("valid");
+	CHECK(std::string_view{params.values()[0]} == "valid");
+}
+
+TEST_CASE(
+	"db: column names reject embedded NUL",
+	"[db][review-regression]") {
+	Result result{PGResultPtr{make_text_result({{{"value"}}}, {"name"})}};
+	std::string_view name{"name\0suffix", 11};
+	CHECK(result.column_index(name) == -1);
+	CHECK_THROWS_AS(result[0].get(name), PgError);
+}
+TEST_CASE(
 	"db: Params builder add/null/count",
 	"[db][unit]") {
 	Params p;
@@ -114,6 +164,25 @@ TEST_CASE(
 	REQUIRE(fmts != nullptr);
 	CHECK(fmts[0] == 0); // text v1
 	CHECK(p.result_format() == 0);
+}
+TEST_CASE(
+	"db: Params can append views of their own values",
+	"[db][review-regression]") {
+	for (auto const binary: {false, true}) {
+		Params params;
+		std::string const original(128, 'x');
+		params.add(original);
+		for (int index = 1; index < 20; ++index) {
+			auto const value = std::string_view{params.values()[0], original.size()}.substr(1);
+			if (binary) {
+				params.add_binary(std::as_bytes(std::span{value.data(), value.size()}));
+			} else {
+				params.add(value);
+			}
+			CHECK(std::string_view{params.values()[index], original.size() - 1} == original.substr(1));
+			CHECK(params.lengths()[index] == static_cast<int>(original.size() - 1));
+		}
+	}
 }
 TEST_CASE(
 	"db: Params null C string binds SQL NULL",

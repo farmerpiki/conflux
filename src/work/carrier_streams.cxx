@@ -57,7 +57,17 @@ public:
 		root::TaskJoinHandle<T> &&h)
 		: state_{std::make_unique<DrainState>(DrainState{std::move(h), {}})} {}
 	DroppableSlot(DroppableSlot &&) noexcept = default;
-	DroppableSlot &operator =(DroppableSlot &&) noexcept = default;
+	DroppableSlot &operator =(
+		DroppableSlot &&other) noexcept {
+		if (this != &other) {
+			if (!consumed_ && state_) {
+				drain_();
+			}
+			state_ = std::move(other.state_);
+			consumed_ = std::exchange(other.consumed_, true);
+		}
+		return *this;
+	}
 	DroppableSlot(DroppableSlot const &) = delete;
 	DroppableSlot &operator =(DroppableSlot const &) = delete;
 	~DroppableSlot() noexcept {

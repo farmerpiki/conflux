@@ -307,6 +307,8 @@ struct alignas(
 	bool is_deferred = false;
 	bool deferred_head_only = false; // HEAD on deferred route → strip body when ready
 	bool closing = false; // close SQE already submitted for this generation
+	bool shutdown_requested = false;
+	bool shutdown_completed = false;
 	bool close_after_send = false; // true → close instead of re-arming recv
 	std::chrono::steady_clock::time_point close_after_send_deadline{}; // force-close grace deadline during shutdown
 	int sse_efd = -1;

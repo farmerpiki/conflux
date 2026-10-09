@@ -328,7 +328,9 @@ template<class Wait>
 				bool cancelled = false;
 				{
 					std::unique_lock lk{state->mu};
-					cancelled = state->cv.wait_for(lk, duration, [&] { return state->cancelled; });
+					auto const now = std::chrono::steady_clock::now();
+					auto const deadline = now + std::min(duration, std::chrono::steady_clock::time_point::max() - now);
+					cancelled = state->cv.wait_until(lk, deadline, [&] { return state->cancelled; });
 					cancel_reason = state->cancel_reason;
 				}
 				detail::complete_blocking_fallback_trigger(*src, cancelled, cancel_reason);
@@ -346,7 +348,8 @@ template<class Wait>
 	std::string_view label,
 	std::chrono::steady_clock::time_point deadline,
 	root::CancelReason reason = root::CancelReason::deadline) {
-	return timeout_after(label, deadline - std::chrono::steady_clock::now(), reason);
+	auto const now = std::chrono::steady_clock::now();
+	return timeout_after(label, deadline <= now ? std::chrono::steady_clock::duration::zero() : deadline - now, reason);
 }
 
 [[nodiscard]] race_trigger timeout_at(

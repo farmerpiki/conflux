@@ -10,6 +10,14 @@ namespace root = conflux::work::root;
 namespace carrier = conflux::work::carrier;
 namespace race = conflux::work::race;
 
+TEST_CASE(
+	"work.race: extreme past deadlines complete immediately",
+	"[work][review-regression]") {
+	auto timeout = race::timeout_at(std::chrono::steady_clock::time_point::min());
+	CHECK(timeout.handle.control().ready());
+	CHECK(root::join_ready(std::move(timeout.handle)).is_success());
+}
+
 namespace {
 
 struct OwnerCap {};

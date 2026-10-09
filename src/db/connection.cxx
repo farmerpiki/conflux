@@ -126,6 +126,9 @@ public:
 	[[nodiscard]] std::shared_ptr<Entry const> get(
 		std::shared_ptr<std::string const> sql,
 		std::vector<Oid> param_types = {}) {
+		if (!sql) {
+			throw PgError{"conflux.pg: null SQL handle"};
+		}
 		std::string const name = stable_name(*sql);
 		{
 			std::shared_lock const lk{mu_};
@@ -540,7 +543,10 @@ root::Task<std::shared_ptr<Connection>> Connection::connect(
 	st->reader = reader;
 	st->cancel_pool = params.cancel_pool != nullptr ? params.cancel_pool : detail::make_default_cancel_pool();
 	st->dst = shared_src;
-	st->deadline = std::chrono::steady_clock::now() + params.connect_deadline;
+	auto const now = std::chrono::steady_clock::now();
+	auto const max_timeout =
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now);
+	st->deadline = now + std::clamp(params.connect_deadline, std::chrono::milliseconds::zero(), max_timeout);
 	st->start();
 	return std::move(task);
 }
@@ -655,6 +661,12 @@ void Connection::run_query_(
 	std::string const &sql,
 	Params const &params,
 	std::shared_ptr<root::TaskSource<Result>> const &dst) {
+	if (sql.find('\0') != std::string::npos) {
+		auto error = std::make_exception_ptr(PgError{"conflux.pg: SQL contains NUL"});
+		op_done_();
+		auto _ = dst->try_set_exception(std::move(error));
+		return;
+	}
 	int const n = params.count();
 	int const send = ::PQsendQueryParams(
 		conn_.get(),
@@ -734,6 +746,12 @@ void Connection::run_prepare_(
 	std::string const &sql,
 	std::vector<Oid> oids,
 	std::shared_ptr<root::TaskSource<void>> const &dst) {
+	if (sql.find('\0') != std::string::npos || name.find('\0') != std::string::npos) {
+		auto error = std::make_exception_ptr(PgError{"conflux.pg: SQL or statement name contains NUL"});
+		op_done_();
+		auto _ = dst->try_set_exception(std::move(error));
+		return;
+	}
 	int const send = ::PQsendPrepare(
 		conn_.get(),
 		name.c_str(),
@@ -774,6 +792,12 @@ void Connection::run_exec_prepared_(
 	std::string const &name,
 	Params const &params,
 	std::shared_ptr<root::TaskSource<Result>> const &dst) {
+	if (name.find('\0') != std::string::npos) {
+		auto error = std::make_exception_ptr(PgError{"conflux.pg: statement name contains NUL"});
+		op_done_();
+		auto _ = dst->try_set_exception(std::move(error));
+		return;
+	}
 	int const n = params.count();
 	int const send = ::PQsendQueryPrepared(
 		conn_.get(),
@@ -792,6 +816,13 @@ void Connection::run_exec_prepared_(
 root::Task<Result> Connection::exec_cached(
 	std::shared_ptr<StatementCache::Entry const> const &stmt,
 	Params params) {
+	if (std::this_thread::get_id() != owner_) {
+		auto [task, shared_src] =
+			root::make_shared_task_source<Result>(root::SubmitOptions{.enable_cancellation = false});
+		auto _ = shared_src->try_set_exception(
+			std::make_exception_ptr(PgError{"conflux.pg: exec_cached off owner std::thread"}));
+		return std::move(task);
+	}
 	if (!stmt || !stmt->sql) {
 		auto [task, shared_src] =
 			root::make_shared_task_source<Result>(root::SubmitOptions{.enable_cancellation = false});

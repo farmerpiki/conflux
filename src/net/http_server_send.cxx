@@ -1011,6 +1011,10 @@ void Ring::handle_send_zc(
 		},
 		send_zc_enabled_);
 	conn.written += outcome.bytes_sent;
+	if (conn.shutdown_requested && conn.zc_state.waiting_notification) {
+		queue_close(fd);
+		return;
+	}
 	switch (outcome.action) {
 	case conflux::http::SendZcCqeAction::complete_response:
 		if (is_mapped) {

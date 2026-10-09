@@ -14,6 +14,34 @@ import conflux.work;
 
 using conflux::work::sync_wait;
 using conflux::work::WorkPool;
+
+TEST_CASE(
+	"process: spawn rejects embedded NUL in its image",
+	"[process][review-regression]") {
+	using namespace conflux::process;
+	std::filesystem::path exe{"/bin/true"};
+	std::vector<std::string_view> args;
+	SpawnOptions options;
+	SECTION("executable") {
+		exe = std::string{"/bin/true\0ignored", 17};
+	}
+	SECTION("argument") {
+		args.emplace_back("a\0b", 3);
+	}
+	SECTION("environment") {
+		options.extra_env.emplace_back("A=b\0c", 5);
+	}
+	SECTION("working directory") {
+		options.working_dir = std::string{"/tmp\0ignored", 12};
+	}
+	auto process = spawn(exe, args, options);
+	if (process) {
+		auto status = process->wait();
+		CHECK(status);
+	}
+	REQUIRE_FALSE(process);
+	CHECK(process.error() == std::errc::invalid_argument);
+}
 namespace {
 
 std::string drain_stdout(

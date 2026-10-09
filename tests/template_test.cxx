@@ -13,6 +13,36 @@ namespace templates = conflux::templates;
 using namespace templates;
 
 TEST_CASE(
+	"template: tag delimiters respect quotes and nested values",
+	"[template][review-regression]") {
+	auto env = Environment{"/nonexistent"};
+	CHECK(env.render_string("{{ '}}' }}{% set token = '%}' %}{{ token }}", "{}") == "}}%}");
+	CHECK(env.render_string("{{ {'a':1}}}", "{}") == R"({"a":1})");
+	CHECK(env.render_string(R"({{ ('ends\\' ~ 'x') }})", "{}") == R"(ends\\x)");
+}
+
+TEST_CASE(
+	"template: large finite floating values render completely",
+	"[template][review-regression]") {
+	auto env = Environment{"/nonexistent"};
+	auto output = env.render_string("{{ huge }}", R"({"huge":1.7976931348623157e308})");
+	CHECK(output.size() == 309);
+	CHECK(output.starts_with("17976931348623157"));
+	CHECK(env.render_string("{{ huge }}", R"({"huge":-1.7976931348623157e308})") == "-" + output);
+}
+
+TEST_CASE(
+	"template: active macro survives replacement of its binding",
+	"[template][review-regression]") {
+	auto env = Environment{"/nonexistent"};
+	CHECK(
+		env.render_string(
+			"{% macro f() %}before{% macro f() %}replacement{% endmacro %}after{% endmacro %}{{ f() }}|{{ f() }}",
+			"{}")
+		== "beforeafter|replacement");
+}
+
+TEST_CASE(
 	"template: min filter selects an element",
 	"[template][review-regression]") {
 	auto env = Environment{"/nonexistent"};
@@ -33,6 +63,9 @@ TEST_CASE(
 	CHECK(env.render_string(macro + "{{ pair('replacement', a) }}|{{a}}", context) == "replacement:original|original");
 	CHECK(
 		env.render_string(macro + "{{ pair(a='replacement', b=a) }}|{{a}}", context)
+		== "replacement:original|original");
+	CHECK(
+		env.render_string(macro + "{{ pair(a = 'replacement', b = a) }}|{{a}}", context)
 		== "replacement:original|original");
 	CHECK(env.render_string(macro + "{{ pair('replacement') }}", context) == "replacement:replacement");
 }

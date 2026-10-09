@@ -88,7 +88,7 @@ export struct NameserverEndpoint {
 // literal so callers can surface a useful diagnostic.
 export [[nodiscard]] std::expected<NameserverEndpoint, std::string> parse_nameserver(
 	std::string_view literal) {
-	if (literal.empty()) {
+	if (literal.empty() || literal.find('\0') != std::string_view::npos) {
 		return std::unexpected{std::string{"empty nameserver literal"}};
 	}
 
@@ -218,7 +218,7 @@ export [[nodiscard]] std::optional<Endpoint> try_parse_ip_literal(
 	std::uint16_t port) noexcept {
 	// inet_pton needs a NUL-terminated string. Stack-buffer common case.
 	std::array<char, 64> buf{};
-	if (host.size() >= buf.size()) {
+	if (host.size() >= buf.size() || host.find('\0') != std::string_view::npos) {
 		return std::nullopt;
 	}
 	std::ranges::copy(host, buf.begin());
@@ -332,6 +332,9 @@ export [[nodiscard]] std::vector<std::uint8_t> encode_query(
 	std::string_view qname,
 	QType qtype,
 	std::optional<Edns0Options> edns = Edns0Options{}) {
+	if (!qname.empty() && qname != "." && !is_valid_hostname(qname)) {
+		throw DnsError{DnsErrorKind::invalid_hostname, std::format("encode_query: invalid name '{}'", qname)};
+	}
 	std::vector<std::uint8_t> out;
 	out.reserve(64);
 

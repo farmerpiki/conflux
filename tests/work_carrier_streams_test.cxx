@@ -8,6 +8,26 @@ import conflux.work.carrier;
 import conflux.work.carrier.streams;
 
 namespace root = conflux::work::root;
+
+TEST_CASE(
+	"carrier: move assignment drains the replaced droppable slot",
+	"[work][review-regression]") {
+	using conflux::work::carrier::DroppableSlot;
+	auto [first, first_source] = root::make_task_source<int>();
+	auto [second, second_source] = root::make_task_source<int>();
+	int dropped = 0;
+	{
+		DroppableSlot<int> left{root::into_join_handle(std::move(first))};
+		left.on_drop([&](root::Outcome<int> outcome) noexcept { dropped += outcome.success().value; });
+		DroppableSlot<int> right{root::into_join_handle(std::move(second))};
+		right.on_drop([&](root::Outcome<int> outcome) noexcept { dropped += outcome.success().value; });
+		left = std::move(right);
+		REQUIRE(first_source.try_set_value(root::Success<int>{1}));
+		CHECK(dropped == 1);
+	}
+	REQUIRE(second_source.try_set_value(root::Success<int>{2}));
+	CHECK(dropped == 3);
+}
 namespace carrier = conflux::work::carrier;
 namespace carrier = conflux::work::carrier;
 namespace {

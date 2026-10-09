@@ -12,8 +12,9 @@ auto problem = http::problem::unauthorized("Bearer", "login_required", "sign in"
 ```
 
 The problem helper now takes the challenge first, followed by code and detail,
-and sends `WWW-Authenticate`. These helpers reject empty or SP/HTAB-only
-challenges and forbidden field controls with `std::invalid_argument`. They do
+and sends `WWW-Authenticate`. These helpers reject empty challenges, challenges
+containing only spaces or tabs, and forbidden field controls with
+`std::invalid_argument`. They do
 not select an authentication scheme for callers. `method_not_allowed()` remains
 valid and now sends `Allow` with an empty value when no methods are listed.
 

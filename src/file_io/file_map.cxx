@@ -35,6 +35,11 @@ export std::expected<MappedFileLease, FileMapError> blocking_map_file_readonly(
 	int dir_fd,
 	std::string_view relative,
 	std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) noexcept {
+	if (relative.empty() || relative.find('\0') != std::string_view::npos) {
+		return std::unexpected{
+			FileMapError{EINVAL, "file_map: invalid path"}
+        };
+	}
 	open_how how{};
 	how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
 	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;

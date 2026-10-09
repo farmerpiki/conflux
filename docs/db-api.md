@@ -387,13 +387,13 @@ struct TxOptions {
 
 ```cpp
 template<class Body>
-root::Task<...> with_transaction(Connection& c, TxOptions opt, Body&& body);
+root::Task<...> with_transaction(Connection& c, TxOptions opt, Body body);
 
 template<class Body>
-root::Task<...> with_transaction(Pool& p, TxOptions opt, Body&& body);
+root::Task<...> with_transaction(Pool& p, TxOptions opt, Body body);
 ```
 
-`body` is a coroutine lambda that receives a `Connection&`. On success it commits and returns the body value. On body or commit exception it rolls back best-effort and rethrows. `PgError` values with serialization (`40001`) or deadlock (`40P01`) SQLSTATEs retry until `max_retries` is exhausted.
+`body` is a callable owned by the transaction that receives a `Connection&` and returns a task. On success it commits and returns the body value. On body or commit exception it rolls back best-effort and rethrows. `PgError` values with serialization (`40001`) or deadlock (`40P01`) SQLSTATEs retry until `max_retries` is exhausted.
 
 ```cpp
 auto id = co_await with_transaction(pool, {},

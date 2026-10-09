@@ -37,8 +37,9 @@ struct TempDir {
 			std::filesystem::remove_all(path, ec);
 		}
 	}
-	static TempDir create() {
-		std::string p = "/tmp/conflux_fio_sync_XXXXXX";
+	static TempDir create(
+		std::string_view parent = "/tmp") {
+		std::string p = std::format("{}/conflux_fio_sync_XXXXXX", parent);
 		auto *r = ::mkdtemp(p.data());
 		REQUIRE(r != nullptr);
 		int f = ::open(p.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -83,6 +84,89 @@ struct TempDir {
 };
 
 } // namespace
+
+TEST_CASE(
+	"file_io_sync: mapping and stat reject embedded NUL paths",
+	"[file_io_sync][review-regression]") {
+	auto dir = TempDir::create();
+	dir.write_file("data", "contents");
+	std::string_view path{"data\0ignored", 12};
+	auto mapped = conflux::file_map::blocking_map_file_readonly(dir.fd, path);
+	REQUIRE_FALSE(mapped);
+	CHECK(mapped.error().code().value() == EINVAL);
+	auto stat = conflux::file_io_sync::blocking_stat_at(dir.fd, path);
+	REQUIRE_FALSE(stat);
+	CHECK(stat.error().code().value() == EINVAL);
+}
+TEST_CASE(
+	"file_io_sync: named temporary files publish across directories",
+	"[file_io_sync][review-regression]") {
+	using namespace conflux::file_io_sync;
+	for (auto const mode: {TempPublishMode::replace_existing, TempPublishMode::create_new}) {
+		for (auto const fail: {false, true}) {
+			auto source = TempDir::create();
+			auto destination = TempDir::create();
+			if (fail) {
+				destination.mkdir_sub("target");
+			}
+			auto temporary = blocking_open_tmpfile(source.fd, TempFileOptions{.prefer_otmpfile = false});
+			REQUIRE(temporary.has_value());
+			auto const staging = std::string{temporary->staging_name()};
+			REQUIRE(::write(temporary->fd(), "published", 9) == 9);
+			auto result = blocking_publish_tmpfile(std::move(*temporary), destination.fd, "target", mode);
+			if (fail) {
+				REQUIRE_FALSE(result);
+				CHECK(result.error().code().value() == (mode == TempPublishMode::create_new ? EEXIST : EISDIR));
+				CHECK(std::filesystem::is_directory(destination.path + "/target"));
+			} else {
+				REQUIRE(result.has_value());
+				CHECK(destination.read_file("target") == "published");
+			}
+			CHECK_FALSE(source.file_exists(staging));
+		}
+	}
+}
+
+TEST_CASE(
+	"file_io_sync: failed rename preserves its error when cleanup also fails",
+	"[file_io_sync][review-regression]") {
+	using namespace conflux::file_io_sync;
+	auto dir = TempDir::create();
+	auto temporary = blocking_open_tmpfile(dir.fd, TempFileOptions{.prefer_otmpfile = false});
+	REQUIRE(temporary.has_value());
+	std::string const staging{temporary->staging_name()};
+	REQUIRE(::unlinkat(dir.fd, staging.c_str(), 0) == 0);
+	REQUIRE(::mkdirat(dir.fd, staging.c_str(), 0700) == 0);
+	dir.write_file("target", "original");
+	auto result = blocking_publish_tmpfile(std::move(*temporary), dir.fd, "target");
+	REQUIRE_FALSE(result);
+	CHECK(result.error().code().value() == ENOTDIR);
+	CHECK(dir.read_file("target") == "original");
+}
+
+TEST_CASE(
+	"file_io_sync: current-directory temporary files clean up and publish",
+	"[file_io_sync][review-regression]") {
+	for (auto publish: {false, true}) {
+		auto destination = TempDir::create(".");
+		std::string staging;
+		{
+			auto temporary = conflux::file_io_sync::blocking_open_tmpfile(
+				AT_FDCWD,
+				conflux::file_io_sync::TempFileOptions{.prefer_otmpfile = false});
+			REQUIRE(temporary.has_value());
+			staging = temporary->staging_name();
+			if (publish) {
+				REQUIRE(::write(temporary->fd(), "published", 9) == 9);
+				auto result =
+					conflux::file_io_sync::blocking_publish_tmpfile(std::move(*temporary), destination.fd, "target");
+				REQUIRE(result.has_value());
+				CHECK(destination.read_file("target") == "published");
+			}
+		}
+		CHECK_FALSE(std::filesystem::exists(staging));
+	}
+}
 TEST_CASE(
 	"file_io_sync: temporary move assignment removes the replaced staging file",
 	"[file_io_sync][review-regression]") {

@@ -9,6 +9,7 @@ import std;
 import conflux.types;
 import conflux.crypto;
 import conflux.net.smtp;
+
 namespace {
 
 struct ScriptStep {
@@ -76,6 +77,129 @@ void send_all(
 }
 
 } // namespace
+
+TEST_CASE(
+	"SMTP accepts bare reply codes and null reverse paths",
+	"[smtp][review-regression]") {
+	std::uint16_t port = 0;
+	int const listener = make_listener(port);
+	std::string received;
+	std::jthread server{[&] {
+		int const fd = ::accept(listener, nullptr, nullptr);
+		if (fd < 0) {
+			return;
+		}
+		send_all(fd, "220\r\n");
+		received = recv_line(fd);
+		send_all(fd, "250\r\n");
+		auto _ = ::close(fd);
+	}};
+	{
+		conflux::smtp::SmtpClient client;
+		client.set_timeout(2);
+		CHECK(client.connect("127.0.0.1", port));
+		CHECK(client.mail_from(""));
+	}
+	server.join();
+	CHECK(received == "MAIL FROM:<>\r\n");
+	CHECK(::close(listener) == 0);
+}
+
+TEST_CASE(
+	"SMTP rejects partial codes and oversized reply lines",
+	"[smtp][review-regression]") {
+	std::string reply = "22x invalid\r\n";
+	SECTION("partial code") {}
+	SECTION("oversized line") {
+		reply = "250 " + std::string(507, 'x') + "\r\n";
+	}
+	std::uint16_t port = 0;
+	int const listener = make_listener(port);
+	std::jthread server{[&] {
+		int const fd = ::accept(listener, nullptr, nullptr);
+		if (fd < 0) {
+			return;
+		}
+		send_all(fd, "220 ready\r\n");
+		auto command = recv_line(fd);
+		if (!command.empty()) {
+			send_all(fd, reply);
+		}
+		auto _ = ::close(fd);
+	}};
+	{
+		conflux::smtp::SmtpClient client;
+		client.set_timeout(2);
+		REQUIRE(client.connect("127.0.0.1", port));
+		CHECK_FALSE(client.ehlo("localhost"));
+	}
+	server.join();
+	CHECK(::close(listener) == 0);
+}
+
+TEST_CASE(
+	"SMTP sends time out when the peer stops reading",
+	"[smtp][review-regression]") {
+	std::uint16_t port = 0;
+	int const listener = make_listener(port);
+	std::jthread server{[&] {
+		int const fd = ::accept(listener, nullptr, nullptr);
+		if (fd < 0) {
+			return;
+		}
+		send_all(fd, "220 ready\r\n");
+		auto command = recv_line(fd);
+		if (!command.empty()) {
+			send_all(fd, "354 send data\r\n");
+			std::this_thread::sleep_for(std::chrono::seconds{3});
+		}
+		auto _ = ::close(fd);
+	}};
+	{
+		conflux::smtp::SmtpClient client;
+		client.set_timeout(1);
+		REQUIRE(client.connect("127.0.0.1", port));
+		int const send_buffer = 4096;
+		REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)) == 0);
+		std::string const body(4 * 1024 * 1024, 'x');
+		auto const start = std::chrono::steady_clock::now();
+		CHECK_FALSE(client.data(body));
+		CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{2});
+	}
+	server.join();
+	CHECK(::close(listener) == 0);
+}
+
+TEST_CASE(
+	"SMTP requires an exact STARTTLS extension token",
+	"[smtp][review-regression]") {
+	std::uint16_t port = 0;
+	int const listener = make_listener(port);
+	std::string received;
+	std::jthread server{[&] {
+		int const fd = ::accept(listener, nullptr, nullptr);
+		if (fd < 0) {
+			return;
+		}
+		send_all(fd, "220 ready\r\n");
+		auto command = recv_line(fd);
+		if (!command.empty()) {
+			send_all(fd, "250-localhost\r\n250 XSTARTTLS\r\n");
+			received = recv_line(fd);
+		}
+		auto _ = ::close(fd);
+	}};
+	{
+		conflux::smtp::SmtpClient client;
+		client.set_timeout(1);
+		REQUIRE(client.connect("127.0.0.1", port));
+		REQUIRE(client.ehlo("localhost"));
+		CHECK_FALSE(client.starttls("localhost", false));
+	}
+	server.join();
+	CHECK(received.empty());
+	CHECK(::close(listener) == 0);
+}
 TEST_CASE(
 	"SMTP envelope round-trip AUTH PLAIN",
 	"[smtp]") {

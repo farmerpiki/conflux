@@ -464,7 +464,10 @@ constexpr int kExecFailed = 127;
 [[noreturn]] void child_exit_with_errno(
 	int exec_err_fd,
 	int err) noexcept {
-	[[maybe_unused]] auto wr = ::write(exec_err_fd, reinterpret_cast<char const *>(&err), sizeof(int));
+	ssize_t written = 0;
+	do {
+		written = ::write(exec_err_fd, reinterpret_cast<char const *>(&err), sizeof(int));
+	} while (written < 0 && errno == EINTR);
 	::_exit(kExecFailed);
 }
 
@@ -679,6 +682,13 @@ export std::expected<Process, std::error_code> spawn_clone(
 	constexpr std::uint64_t supported_flags =
 		CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS;
 	if ((clone_flags & ~supported_flags) != 0) {
+		return std::unexpected{std::make_error_code(std::errc::invalid_argument)};
+	}
+	auto const contains_nul = [](std::string_view value) { return value.find('\0') != std::string_view::npos; };
+	if (contains_nul(exe.native())
+		|| contains_nul(opts.working_dir.native())
+		|| std::ranges::any_of(args, contains_nul)
+		|| std::ranges::any_of(opts.extra_env, contains_nul)) {
 		return std::unexpected{std::make_error_code(std::errc::invalid_argument)};
 	}
 	auto image = prepare_spawn_image(exe, args, opts);

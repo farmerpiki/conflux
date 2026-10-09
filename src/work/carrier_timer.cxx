@@ -196,6 +196,7 @@ private:
 	}
 	void compact_() {
 		std::vector<Entry> survivors;
+		survivors.reserve(heap_.size());
 		while (!heap_.empty()) {
 			auto e = std::move(const_cast<Entry &>(heap_.top()));
 			heap_.pop();

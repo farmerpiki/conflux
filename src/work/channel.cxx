@@ -288,6 +288,7 @@ public:
 	void abandon_receiver() {
 		std::optional<source_type> waiter;
 		std::deque<writable_source_type> writable;
+		std::unique_ptr<std::optional<T>[]> discarded;
 		{
 			std::lock_guard const lock{mutex_};
 			if (!receiver_alive_) {
@@ -295,9 +296,7 @@ public:
 			}
 			receiver_alive_ = false;
 			terminal_ = true;
-			for (std::size_t i = 0; i < size_; ++i) {
-				queue_[(head_ + i) % capacity_].reset();
-			}
+			discarded = std::move(queue_);
 			head_ = 0;
 			size_ = 0;
 			waiter = std::exchange(waiter_, std::nullopt);

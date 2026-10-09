@@ -17,7 +17,7 @@ inline int fnumber_sv_(
 	PGresult const *res,
 	std::string_view col) noexcept {
 	constexpr std::size_t kStackBuf = 128;
-	if (col.size() >= kStackBuf) {
+	if (col.size() >= kStackBuf || col.find('\0') != std::string_view::npos) {
 		return -1;
 	}
 	std::array<char, kStackBuf> buf{};

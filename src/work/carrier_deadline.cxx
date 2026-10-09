@@ -28,9 +28,22 @@ public:
 	template<class Rep, class Period>
 	explicit DeadlineScope(
 		std::chrono::duration<Rep, Period> timeout)
-		: DeadlineScope(
-			  std::chrono::steady_clock::now()
-			  + std::chrono::duration_cast<std::chrono::steady_clock::duration>(timeout)) {}
+		: DeadlineScope([timeout] {
+			using Clock = std::chrono::steady_clock;
+			using Seconds = std::chrono::duration<long double>;
+			auto const now = Clock::now();
+			auto const seconds = Seconds{timeout};
+			if (std::isnan(seconds.count())) {
+				throw std::invalid_argument{"deadline duration cannot be NaN"};
+			}
+			if (seconds <= Seconds::zero()) {
+				return now;
+			}
+			if (seconds >= Seconds{Clock::time_point::max() - now}) {
+				return Clock::time_point::max();
+			}
+			return now + std::chrono::duration_cast<Clock::duration>(seconds);
+		}()) {}
 	~DeadlineScope() = default;
 
 	DeadlineScope(DeadlineScope &&) = delete;

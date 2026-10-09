@@ -1,5 +1,6 @@
 // Plain TU — not a module unit.
 #include <catch2/catch_test_macros.hpp>
+#include <sys/mman.h>
 
 import std;
 import conflux.types;
@@ -21,6 +22,24 @@ void require_aes_gcm_available(
 }
 
 } // namespace
+
+TEST_CASE(
+	"crypto: AES-GCM rejects payloads exceeding its counter limit",
+	"[crypto][review-regression]") {
+	constexpr std::size_t size = (std::size_t{1} << 36) - 32 + 17;
+	auto *mapping = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	REQUIRE(mapping != MAP_FAILED);
+	std::array<unsigned char, 32> key{};
+	std::array<unsigned char, 12> iv{};
+	std::span<unsigned char const> const input{static_cast<unsigned char const *>(mapping), size};
+	auto encrypted = conflux::crypto::aes_gcm_encrypt(key, iv, input.first(size - 16), {});
+	auto decrypted = conflux::crypto::aes_gcm_decrypt(key, iv, input, {});
+	CHECK(::munmap(mapping, size) == 0);
+	REQUIRE_FALSE(encrypted.has_value());
+	REQUIRE_FALSE(decrypted.has_value());
+	CHECK(encrypted.error().find("length limits") != std::string::npos);
+	CHECK(decrypted.error().find("length limits") != std::string::npos);
+}
 
 // ---------------------------------------------------------------------------
 // base64

@@ -17,6 +17,7 @@ using conflux::work::Cancelled;
 using conflux::work::root::Task;
 using conflux::work::WorkPool;
 using conflux::work::WorkPoolOptions;
+
 namespace {
 
 constexpr std::uint64_t pack_ud(
@@ -438,6 +439,74 @@ TEST_CASE(
 	conflux::file_io::block_on(fx->reader, std::move(sync), std::chrono::seconds{30});
 	auto r = conflux::file_io::block_on(fx->reader, std::move(slow), std::chrono::seconds{30});
 	REQUIRE(r.ok());
+}
+
+TEST_CASE(
+	"db: pipeline preparation failures reject every queued query",
+	"[db][integration][review-regression]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	auto conn = connect_or_skip(*fx, *ci);
+	auto pipeline = conflux::file_io::block_on(fx->reader, conn->pipeline(), std::chrono::seconds{30});
+	auto first = std::make_shared<StatementCache::Entry const>(StatementCache::Entry{
+		.name = "collision",
+		.sql = std::make_shared<std::string const>("SELECT 1"),
+		.param_types = {}});
+	auto second = std::make_shared<StatementCache::Entry const>(StatementCache::Entry{
+		.name = "collision",
+		.sql = std::make_shared<std::string const>("SELECT 2"),
+		.param_types = {}});
+	auto a = pipeline.exec_cached(first);
+	auto b = pipeline.exec_cached(second);
+	CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, pipeline.sync(), std::chrono::seconds{30}), PgError);
+	CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, std::move(a), std::chrono::seconds{30}), PgError);
+	CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, std::move(b), std::chrono::seconds{30}), PgError);
+}
+
+TEST_CASE(
+	"db: libpq text inputs reject embedded NUL without truncating",
+	"[db][integration][review-regression]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	auto conn = connect_or_skip(*fx, *ci);
+	std::string const sql{"SELECT 1\0ignored", 16};
+	std::string const name{"test\0ignored", 12};
+	SECTION("query") {
+		CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, conn->query(sql), std::chrono::seconds{30}), PgError);
+	}
+	SECTION("prepare SQL") {
+		CHECK_THROWS_AS(
+			conflux::file_io::block_on(fx->reader, conn->prepare("test", sql), std::chrono::seconds{30}),
+			PgError);
+	}
+	SECTION("prepare name") {
+		CHECK_THROWS_AS(
+			conflux::file_io::block_on(fx->reader, conn->prepare(name, "SELECT 1"), std::chrono::seconds{30}),
+			PgError);
+	}
+	SECTION("execute name") {
+		conflux::file_io::block_on(fx->reader, conn->prepare("test", "SELECT 1"), std::chrono::seconds{30});
+		CHECK_THROWS_AS(
+			conflux::file_io::block_on(fx->reader, conn->exec_prepared(name), std::chrono::seconds{30}),
+			PgError);
+	}
+	SECTION("pipeline") {
+		auto pipeline = conflux::file_io::block_on(fx->reader, conn->pipeline(), std::chrono::seconds{30});
+		auto query = pipeline.query(sql);
+		CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, pipeline.sync(), std::chrono::seconds{30}), PgError);
+		CHECK_THROWS_AS(conflux::file_io::block_on(fx->reader, std::move(query), std::chrono::seconds{30}), PgError);
+		return;
+	}
+	auto result = conflux::file_io::block_on(fx->reader, conn->query("SELECT 42"), std::chrono::seconds{30});
+	CHECK(result[0].as<int>(0) == 42);
 }
 
 TEST_CASE(
@@ -900,6 +969,27 @@ TEST_CASE(
 		std::chrono::seconds{30});
 	REQUIRE(r.rows() == 1);
 	CHECK(r[0].as<std::int64_t>(0) == 0);
+}
+
+TEST_CASE(
+	"db: transactions retain temporary bodies across suspension",
+	"[db][integration][review-regression]") {
+	auto ci = conninfo();
+	if (!ci) {
+		SKIP("PG_TEST_CONNINFO not set");
+	}
+	auto fx = require_ring_fixture();
+	conflux::file_io::CurrentFileReaderScope const scope{&fx->reader};
+	auto conn = connect_or_skip(*fx, *ci);
+	std::weak_ptr<int> weak;
+	auto value = std::make_shared<int>(42);
+	weak = value;
+	auto transaction = with_transaction(*conn, TxOptions{}, [value = std::move(value)](Connection &) -> Task<int> {
+		co_return *value;
+	});
+	CHECK_FALSE(weak.expired());
+	CHECK(conflux::file_io::block_on(fx->reader, std::move(transaction), std::chrono::seconds{30}) == 42);
+	CHECK(weak.expired());
 }
 
 TEST_CASE(

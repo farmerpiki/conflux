@@ -670,7 +670,7 @@ struct JoinState : std::enable_shared_from_this<JoinState<Ts...>> {
 			if constexpr (std::is_void_v<T>) {
 				std::get<I>(slots).emplace();
 			} else {
-				std::get<I>(slots) = std::move(outcome).success().value;
+				std::get<I>(slots).emplace(std::move(outcome).success().value);
 			}
 		} else if (outcome.is_failure()) {
 			std::scoped_lock lk{mtx};

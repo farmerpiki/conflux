@@ -6,12 +6,48 @@ import conflux.types;
 import conflux.work.root;
 
 namespace root = conflux::work::root;
+
+TEST_CASE(
+	"work.root: task helpers retain suspended coroutine callables",
+	"[work][root][review-regression]") {
+	auto [pending, source] = root::make_task_source<int>();
+	std::weak_ptr<int> weak;
+	auto make_value = [&] {
+		auto value = std::make_shared<int>(42);
+		weak = value;
+		return value;
+	};
+	root::Task<int> task;
+	SECTION("spawn") {
+		task = root::spawn([value = make_value(), pending = std::move(pending)]() mutable -> root::Task<int> {
+			co_await std::move(pending);
+			co_return *value;
+		});
+	}
+	SECTION("make_cancellable_task") {
+		task = root::make_cancellable_task(
+			[value = make_value(), pending = std::move(pending)](root::Cancellation) mutable -> root::Task<int> {
+				co_await std::move(pending);
+				co_return *value;
+			});
+	}
+	CHECK_FALSE(weak.expired());
+	REQUIRE(source.try_set_value(root::Success<int>{1}));
+	CHECK(root::value(std::move(task)) == 42);
+	CHECK(weak.expired());
+}
 namespace {
 
 struct OwnerCap {};
 struct DriverCap {};
 struct InnerCap {};
 struct OuterCap : InnerCap {};
+root::Task<int> spawn_named_value() {
+	co_return 42;
+}
+root::Task<void> spawn_named_void() {
+	co_return;
+}
 root::Task<int> await_task_value(
 	root::Task<int> task) {
 	co_return co_await std::move(task);
@@ -38,6 +74,16 @@ root::Task<int> stats_probe_task() {
 #endif
 
 } // namespace
+
+TEST_CASE(
+	"work.root: spawn accepts named coroutine functions",
+	"[work][root][review-regression]") {
+	CHECK(root::value(root::spawn(spawn_named_value)) == 42);
+	CHECK(root::blocking_join(root::spawn(spawn_named_void)).is_success());
+	CHECK(root::value(root::spawn(&spawn_named_value)) == 42);
+	CHECK(root::blocking_join(root::spawn(&spawn_named_void)).is_success());
+}
+
 namespace conflux::work::root {
 
 template<>

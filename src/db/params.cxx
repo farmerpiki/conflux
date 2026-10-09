@@ -49,8 +49,13 @@ class Params {
 	std::ptrdiff_t push_text_(
 		std::string_view v) {
 		auto const off = static_cast<std::ptrdiff_t>(arena_.size());
+		auto const aliases = !v.empty()
+						  && !arena_.empty()
+						  && !std::less<char const *>{}(v.data(), arena_.data())
+						  && std::less<char const *>{}(v.data(), arena_.data() + arena_.size());
+		auto const source_offset = aliases ? v.data() - arena_.data() : 0;
 		arena_.resize(arena_.size() + v.size() + 1);
-		std::copy_n(v.data(), v.size(), arena_.data() + off);
+		std::copy_n(aliases ? arena_.data() + source_offset : v.data(), v.size(), arena_.data() + off);
 		arena_[static_cast<std::size_t>(off) + v.size()] = '\0';
 		dirty_ = true;
 		return off;
@@ -59,11 +64,17 @@ class Params {
 		void const *data,
 		std::size_t n) {
 		auto const off = static_cast<std::ptrdiff_t>(arena_.size());
+		auto const *source = static_cast<char const *>(data);
+		auto const aliases = n != 0
+						  && !arena_.empty()
+						  && !std::less<char const *>{}(source, arena_.data())
+						  && std::less<char const *>{}(source, arena_.data() + arena_.size());
+		auto const source_offset = aliases ? source - arena_.data() : 0;
 		arena_.resize(arena_.size() + (n == 0 ? 1 : n));
 		if (n == 0) {
 			arena_[static_cast<std::size_t>(off)] = '\0';
 		} else {
-			std::copy_n(static_cast<char const *>(data), n, arena_.data() + off);
+			std::copy_n(aliases ? arena_.data() + source_offset : source, n, arena_.data() + off);
 		}
 		dirty_ = true;
 		return off;
@@ -173,6 +184,12 @@ public:
 	}
 	Params &add(
 		std::string_view v) {
+		if (v.find('\0') != std::string_view::npos) {
+			throw std::invalid_argument{"text parameters cannot contain NUL"};
+		}
+		if (v.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+			throw std::length_error{"text parameter exceeds libpq length limit"};
+		}
 		auto const off = push_text_(v);
 		push_(off, static_cast<int>(v.size()), 0, 0);
 		return *this;
@@ -236,6 +253,9 @@ public:
 	Params &add_binary(
 		std::span<std::byte const> bytes,
 		Oid oid = conflux::pg::oids::bytea) {
+		if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+			throw std::length_error{"binary parameter exceeds libpq length limit"};
+		}
 		auto const off = push_bytes_(bytes.data(), bytes.size());
 		push_(off, static_cast<int>(bytes.size()), 1, oid);
 		return *this;
@@ -278,7 +298,39 @@ public:
 	}
 	[[nodiscard]] int result_format() const noexcept { return result_fmt_; }
 };
-Params::Params(Params &&) noexcept = default;
-Params &Params::operator =(Params &&) noexcept = default;
+Params::Params(
+	Params &&other) noexcept
+	: ioff_{other.ioff_}
+	, ilen_{other.ilen_}
+	, ifmt_{other.ifmt_}
+	, ioid_{other.ioid_}
+	, voff_{std::move(other.voff_)}
+	, vlen_{std::move(other.vlen_)}
+	, vfmt_{std::move(other.vfmt_)}
+	, void_{std::move(other.void_)}
+	, arena_{std::move(other.arena_)}
+	, count_{std::exchange(other.count_, 0)}
+	, result_fmt_{std::exchange(other.result_fmt_, 0)} {
+	other.dirty_ = true;
+}
+Params &Params::operator =(
+	Params &&other) noexcept {
+	if (this != &other) {
+		ioff_ = other.ioff_;
+		ilen_ = other.ilen_;
+		ifmt_ = other.ifmt_;
+		ioid_ = other.ioid_;
+		voff_ = std::move(other.voff_);
+		vlen_ = std::move(other.vlen_);
+		vfmt_ = std::move(other.vfmt_);
+		void_ = std::move(other.void_);
+		arena_ = std::move(other.arena_);
+		count_ = std::exchange(other.count_, 0);
+		result_fmt_ = std::exchange(other.result_fmt_, 0);
+		dirty_ = true;
+		other.dirty_ = true;
+	}
+	return *this;
+}
 
 } // namespace conflux::pg

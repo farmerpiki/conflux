@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <liburing.h>
 
 import std;
 
@@ -67,6 +68,20 @@ namespace root = conflux::work::root;
 }
 
 } // namespace
+
+TEST_CASE(
+	"work uring executor: extreme budgets preserve ready results",
+	"[work][uring_executor][review-regression]") {
+	::io_uring ring{};
+	conflux::uring::CompletionTable completions;
+	auto const done = [] { return true; };
+	for (auto budget: {std::chrono::milliseconds::min(), std::chrono::milliseconds::max()}) {
+		CHECK(work::sync_pump_uring_until(ring, completions, done, budget).stop == work::UringPumpStop::completed);
+		work::UringTaskWaitOptions const options{.wait_budget = budget, .cleanup_budget = budget};
+		CHECK(work::sync_wait_uring_task(ring, completions, ready_int(42), options) == 42);
+		CHECK(work::sync_wait_uring_task(ring, completions, root::require_join(ready_int(43)), options) == 43);
+	}
+}
 
 TEST_CASE(
 	"work uring executor: invalid options fail before ring startup",

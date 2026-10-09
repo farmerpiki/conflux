@@ -40,7 +40,7 @@ std::string Environment::Impl::render_expr_node(
 					pos_args.push_back(std::move(argument));
 				}
 			}
-			auto &[params, defaults, body] = it->second;
+			auto const [params, defaults, body] = it->second;
 			auto saved = save_scope(context, params);
 			for (std::size_t i = 0; i < params.size(); ++i) {
 				if (i < pos_args.size()) {

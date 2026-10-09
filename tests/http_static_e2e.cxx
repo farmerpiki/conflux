@@ -1353,6 +1353,9 @@ TEST_CASE(
 	});
 	router.serve_static("/files", mounted, {.allow_delete = true});
 	auto config = mw_config();
+	config.fixed_buffer_slabs = 4;
+	config.fixed_buffer_bytes = 64UZ * 1024UZ;
+	config.splice_pipe_pairs = 4;
 	config.rings = 1;
 	config.sqpoll = false;
 	ScopedTestServer server{config, std::move(router)};

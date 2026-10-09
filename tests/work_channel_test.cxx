@@ -9,6 +9,23 @@ namespace work = conflux::work;
 namespace root = conflux::work::root;
 
 TEST_CASE(
+	"bounded channel discards values outside its mutex",
+	"[work][channel][review-regression]") {
+	auto [sender, receiver] = work::make_bounded_channel<std::shared_ptr<void>>(1);
+	bool destroyed = false;
+	struct Value {
+		work::BoundedChannelSender<std::shared_ptr<void>> &sender;
+		bool &destroyed;
+		~Value() { destroyed = sender.closed(); }
+	};
+	auto value = std::make_shared<Value>(sender, destroyed);
+	REQUIRE(sender.try_send(std::move(value)) == work::ChannelSendResult::sent);
+	receiver = {};
+	CHECK(destroyed);
+	CHECK(sender.size() == 0);
+}
+
+TEST_CASE(
 	"bounded channel rejects zero capacity",
 	"[work][channel]") {
 	CHECK_THROWS_AS(work::make_bounded_channel<int>(0), std::invalid_argument);

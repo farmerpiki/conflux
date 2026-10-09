@@ -40,6 +40,14 @@ struct RingContext {
 } // namespace
 
 TEST_CASE(
+	"file_watch: directory paths reject embedded NUL",
+	"[file_watch][review-regression]") {
+	WatchDir directory;
+	conflux::file_watch::FileWatcher watcher;
+	CHECK_THROWS_AS(watcher.watch_directory(directory.path + std::string{"\0ignored", 8}), std::invalid_argument);
+}
+
+TEST_CASE(
 	"file_watch: stopping drains active and queued polls",
 	"[file_watch][review-regression]") {
 	bool submitted = false;

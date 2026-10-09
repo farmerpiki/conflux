@@ -14,6 +14,30 @@ using namespace conflux::net::dns;
 using namespace conflux::net::dns::codec;
 using conflux::work::WorkPool;
 using conflux::work::WorkPoolOptions;
+
+TEST_CASE(
+	"dns: IP literals reject embedded NUL",
+	"[dns][review-regression]") {
+	std::string_view literal{"127.0.0.1\0suffix", 16};
+	CHECK_FALSE(try_parse_ip_literal(literal, 53));
+	CHECK_FALSE(parse_nameserver(literal));
+}
+
+TEST_CASE(
+	"dns: encoding refuses malformed names",
+	"[dns][review-regression]") {
+	for (auto name: {
+			 std::string_view{"a..b"},
+			 std::string_view{".a"},
+			 std::string_view{"a\0b", 3}
+    }) {
+		CHECK_THROWS_AS(encode_query(1, name, QType::a), DnsError);
+	}
+	std::string label(63, 'a');
+	CHECK_THROWS_AS(encode_query(1, label + "." + label + "." + label + "." + label, QType::a), DnsError);
+	CHECK(decode_message(encode_query(1, "", QType::a)).questions[0].name.empty());
+	CHECK(decode_message(encode_query(1, ".", QType::a)).questions[0].name.empty());
+}
 // ---------------------------------------------------------------------------
 // is_valid_hostname — RFC 2181 §11 length-only rules
 // ---------------------------------------------------------------------------

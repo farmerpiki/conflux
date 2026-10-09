@@ -167,14 +167,14 @@ private:
 	bool closed_{false};
 };
 export template<class Body>
-	requires requires(Body &&b, Connection &c) {
-		typename detail::awaitable_value<std::invoke_result_t<Body, Connection &>>::type;
+	requires requires(Body &b, Connection &c) {
+		typename detail::awaitable_value<std::invoke_result_t<Body &, Connection &>>::type;
 	}
 auto with_transaction(
 	Connection &c,
 	TxOptions opt,
-	Body &&body) -> root::Task<detail::awaitable_value_t<std::invoke_result_t<Body, Connection &>>> {
-	using R = detail::awaitable_value_t<std::invoke_result_t<Body, Connection &>>;
+	Body body) -> root::Task<detail::awaitable_value_t<std::invoke_result_t<Body &, Connection &>>> {
+	using R = detail::awaitable_value_t<std::invoke_result_t<Body &, Connection &>>;
 	std::string const begin_stmt = detail::begin_sql(opt);
 	for (int attempt = 0;; ++attempt) {
 		if (attempt > 0) {
@@ -227,14 +227,14 @@ auto with_transaction(
 	}
 }
 export template<class Body>
-	requires requires(Body &&b, Connection &c) {
-		typename detail::awaitable_value<std::invoke_result_t<Body, Connection &>>::type;
+	requires requires(Body &b, Connection &c) {
+		typename detail::awaitable_value<std::invoke_result_t<Body &, Connection &>>::type;
 	}
 auto with_transaction(
 	Pool &p,
 	TxOptions opt,
-	Body &&body) -> root::Task<detail::awaitable_value_t<std::invoke_result_t<Body, Connection &>>> {
-	using R = detail::awaitable_value_t<std::invoke_result_t<Body, Connection &>>;
+	Body body) -> root::Task<detail::awaitable_value_t<std::invoke_result_t<Body &, Connection &>>> {
+	using R = detail::awaitable_value_t<std::invoke_result_t<Body &, Connection &>>;
 	auto lease = co_await p.acquire();
 	if constexpr (std::same_as<R, void>) {
 		co_await with_transaction(*lease, opt, std::forward<Body>(body));

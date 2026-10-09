@@ -19,6 +19,24 @@ using conflux::work::sync_wait;
 using conflux::work::WorkPool;
 using conflux::work::WorkPoolOptions;
 using conflux::work::WorkPoolQueueMode;
+
+TEST_CASE(
+	"work: join_all accepts values without move assignment",
+	"[work][review-regression]") {
+	struct Value {
+		int number;
+		explicit Value(
+			int n) noexcept
+			: number{n} {}
+		Value(Value &&) noexcept = default;
+		Value &operator =(Value &&) = delete;
+	};
+	auto [task, source] = root::make_task_source<Value>();
+	auto joined = join_all(std::move(task));
+	REQUIRE(source.try_set_value(root::Success<Value>{Value{42}}));
+	auto result = sync_wait(std::move(joined));
+	CHECK(std::get<0>(result).number == 42);
+}
 struct RejectingQueueTarget {
 	template<class Job>
 	bool enqueue(

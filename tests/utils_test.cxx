@@ -9,6 +9,116 @@ import conflux.utils;
 
 using namespace conflux::utils;
 
+TEST_CASE(
+	"utils: encoders can append views of their destination",
+	"[utils][review-regression]") {
+	using Append = void (*)(std::string &, std::string_view);
+	using Encode = std::string (*)(std::string_view);
+	std::array const encoders{
+		std::pair<Append, Encode>{         append_url_percent_encoded,           url_percent_encode},
+		std::pair<Append, Encode>{            append_url_form_encoded,              url_form_encode},
+		std::pair<Append, Encode>{append_json_string_content_fallback, json_string_content_fallback},
+		std::pair<Append, Encode>{        append_json_string_fallback,         json_string_fallback}
+    };
+	for (auto const &[append, encode]: encoders) {
+		for (auto const length: {15U, 128U}) {
+			for (auto const offset: {0U, 1U}) {
+				std::string output(length, '\"');
+				output[1] = ' ';
+				output[2] = '\n';
+				auto const original = output;
+				auto const expected = original + encode(std::string_view{original}.substr(offset));
+				append(output, std::string_view{output}.substr(offset));
+				CHECK(output == expected);
+			}
+		}
+		std::string output(15, 'x');
+		auto const expected = output + encode(std::string_view{"\0", 1});
+		append(output, std::string_view{output.data() + output.size(), 1});
+		CHECK(output == expected);
+	}
+}
+
+TEST_CASE(
+	"utils: copied LRU caches own their ordering state",
+	"[utils][review-regression]") {
+	using Cache = conflux::support::StringLruMap<int>;
+	Cache copied{2};
+	Cache assigned{1};
+	{
+		Cache original{2};
+		REQUIRE(*original.insert_or_assign("first", 1) == 1);
+		REQUIRE(*original.insert_or_assign("second", 2) == 2);
+		copied = Cache{original};
+		assigned = original;
+	}
+	for (auto *cache: std::array{&copied, &assigned}) {
+		auto *first = cache->find("first");
+		REQUIRE(first != nullptr);
+		CHECK(*first == 1);
+		CHECK(cache->evict_lru());
+		CHECK(cache->find("second") == nullptr);
+		CHECK(cache->erase("first"));
+		CHECK(cache->empty());
+	}
+}
+
+TEST_CASE(
+	"utils: failed LRU factories preserve cache capacity and order",
+	"[utils][review-regression]") {
+	conflux::support::StringLruMap<int> cache{2};
+	CHECK_THROWS_AS(
+		cache.get_or_create("ghost", []() -> int { throw std::runtime_error{"factory"}; }),
+		std::runtime_error);
+	auto first = cache.get_or_create("first", [] { return 1; });
+	auto second = cache.get_or_create("second", [] { return 2; });
+	CHECK(first.inserted);
+	CHECK(second.inserted);
+	CHECK_THROWS_AS(
+		cache.get_or_create("failed", []() -> int { throw std::runtime_error{"factory"}; }),
+		std::runtime_error);
+	CHECK(cache.size() == 2);
+	REQUIRE(cache.find("first") != nullptr);
+	REQUIRE(cache.find("second") != nullptr);
+	auto third = cache.get_or_create("third", [] { return 3; });
+	CHECK(third.evicted);
+	CHECK(cache.size() == 2);
+	CHECK(cache.find("first") == nullptr);
+	REQUIRE(cache.find("second") != nullptr);
+	REQUIRE(cache.find("third") != nullptr);
+}
+
+TEST_CASE(
+	"utils: IP parsing rejects embedded NUL and handles bracketed zones",
+	"[utils][review-regression]") {
+	CHECK_FALSE(parse_ipv4(std::string_view{}));
+	CHECK_FALSE(parse_ip(std::string_view{}));
+	std::string nul_ipv4{"127.0.0.1\0suffix", 16};
+	std::string nul_ipv6{"::1\0suffix", 10};
+	CHECK_FALSE(parse_ipv4(nul_ipv4));
+	CHECK_FALSE(parse_ip(nul_ipv4));
+	CHECK_FALSE(parse_ip(nul_ipv6));
+	CHECK_FALSE(parse_cidr(nul_ipv4 + "/32"));
+	auto scoped = parse_ip("[fe80::1%eth0]");
+	REQUIRE(scoped);
+	CHECK(ip_to_string(*scoped) == "fe80::1");
+}
+
+TEST_CASE(
+	"utils: CIDR matching validates prefixes and masks host bits",
+	"[utils][review-regression]") {
+	auto address = parse_ip("2001:db8::1");
+	REQUIRE(address);
+	CHECK_FALSE(cidr_match(IpCidr{.network = *address, .prefix = 255}, *address));
+	CHECK(cidr_match(IpCidr{.network = *address, .prefix = 127}, *address));
+}
+
+TEST_CASE(
+	"utils: large poll timeouts do not overflow",
+	"[utils][review-regression]") {
+	CHECK(wait_fd(STDOUT_FILENO, POLLOUT, std::numeric_limits<int>::max()));
+}
+
 // ---------------------------------------------------------------------------
 // url_decode
 // ---------------------------------------------------------------------------

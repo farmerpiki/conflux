@@ -83,6 +83,8 @@ void Ring::conn_erase(
 	conn.last_recv_cqe_flags = {};
 	conn.have_last_recv_cqe_flags = false;
 	conn.closing = false;
+	conn.shutdown_requested = false;
+	conn.shutdown_completed = false;
 	conn.close_after_send = false;
 	conn.has_response = false;
 	conn.own_response.clear();
@@ -309,11 +311,18 @@ void Ring::handle_fd_shutdown(
 	if (ufd >= fd_table.size() || fd_table[ufd].gen != gen) {
 		return;
 	}
+	fd_table[ufd].shutdown_completed = true;
+	if (fd_table[ufd].zc_state.waiting_notification) {
+		fd_table[ufd].closing = false;
+		queue_close(fd);
+		return;
+	}
 	if (fd_table[ufd].send_queued) {
 		fd_table[ufd].close_after_send = true;
 		fd_table[ufd].closing = false;
 		return;
 	}
+	fd_table[ufd].closing = true;
 	submit_conn_close_or_defer(fd, gen);
 }
 
@@ -392,12 +401,22 @@ void Ring::queue_close(
 		if (fd_table[ufd].zc_state.waiting_notification) {
 			fd_table[ufd].zc_state.close_after_notification = true;
 			fd_table[ufd].closing = true;
-			invalidate_recv_if_armed(fd);
+			if (!fd_table[ufd].shutdown_requested) {
+				invalidate_recv_if_armed(fd);
+			}
 			abort_zc_connection_or_defer(fd, fd_table[ufd].gen);
+			return;
+		}
+		if (fd_table[ufd].shutdown_requested) {
+			if (!fd_table[ufd].send_queued && fd_table[ufd].shutdown_completed) {
+				fd_table[ufd].closing = true;
+				submit_conn_close_or_defer(fd, gen);
+			}
 			return;
 		}
 		if (fd_table[ufd].send_queued) {
 			fd_table[ufd].close_after_send = true;
+			fd_table[ufd].shutdown_requested = true;
 			submit_fd_shutdown_or_defer(fd, gen);
 			return;
 		}

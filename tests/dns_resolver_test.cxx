@@ -85,6 +85,7 @@ public:
 		bool truncated{false};
 		std::chrono::milliseconds response_delay{0};
 		std::vector<std::uint8_t> raw_response;
+		bool foreign_malformed_response{false};
 	};
 	struct ReceivedQuery {
 		std::string name;
@@ -209,6 +210,20 @@ private:
 			}
 
 			auto const reply = build_response(wire, resp);
+			if (resp.foreign_malformed_response) {
+				int const foreign = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+				if (foreign >= 0) {
+					std::array<std::uint8_t, 3> bytes{wire[0], wire[1], 0x80};
+					auto _ = ::sendto(
+						foreign,
+						bytes.data(),
+						bytes.size(),
+						0,
+						reinterpret_cast<::sockaddr const *>(&src),
+						src_len);
+					_ = ::close(foreign);
+				}
+			}
 			::sendto(fd_, reply.data(), reply.size(), 0, reinterpret_cast<::sockaddr const *>(&src), src_len);
 		}
 	}
@@ -507,6 +522,28 @@ void pump_ring_once(
 }
 
 } // namespace
+
+TEST_CASE(
+	"dns: malformed datagrams from other peers do not abort queries",
+	"[dns][review-regression]") {
+	auto ring = RingGuard::make();
+	REQUIRE(ring->ok);
+	Resolver resolver{&ring->ring, &ring->ct, pack_ud};
+	DnsMockServer server;
+	server.set_response(
+		"foreign.test",
+		1,
+		{
+			.kind = DnsMockServer::RespKind::noerror,
+			.records = {{.rdata = {192, 0, 2, 1}, .ttl = 60}},
+			.foreign_malformed_response = true,
+		});
+	auto options = mock_opts(server);
+	options.allow_v6 = false;
+	auto result = resolver.resolve_blocking("foreign.test", 80, options);
+	REQUIRE(result);
+	REQUIRE(result->endpoints.size() == 1);
+}
 // ---------------------------------------------------------------------------
 // Tests: native_udp backend via resolve_blocking (spins its own temp ring)
 // ---------------------------------------------------------------------------
@@ -1060,6 +1097,58 @@ TEST_CASE(
 	REQUIRE(result.has_value());
 	CHECK(result->endpoints.empty());
 	CHECK(elapsed < std::chrono::milliseconds{500});
+}
+
+TEST_CASE(
+	"dns: total timeout is shared across nameserver retries",
+	"[dns][resolver][native][review-regression]") {
+	auto g = RingGuard::make();
+	REQUIRE(g->ok);
+	DnsMockServer mock;
+	mock.set_response("budget.test", 1, {.kind = DnsMockServer::RespKind::no_response, .records = {}});
+	TempTextFile const resolv{"budget", "options attempts:8\n"};
+	ResolverOptions config;
+	config.resolv_conf = resolv.path();
+	Resolver resolver{&g->ring, &g->ct, pack_ud, std::move(config)};
+	auto options = mock_opts(mock);
+	options.allow_v6 = false;
+	options.query_timeout = std::chrono::milliseconds{200};
+	options.total_timeout = std::chrono::milliseconds{300};
+	auto const start = std::chrono::steady_clock::now();
+	ResolveResult result;
+	SECTION("blocking") {
+		auto resolved = resolver.resolve_blocking("budget.test", 80, options);
+		REQUIRE(resolved.has_value());
+		result = std::move(*resolved);
+	}
+	SECTION("asynchronous") {
+		conflux::file_io::FileReader reader{&g->ring, &g->ct, pack_ud};
+		result =
+			conflux::file_io::block_on(reader, resolver.resolve("budget.test", 80, options), std::chrono::seconds{2});
+	}
+	auto const elapsed = std::chrono::steady_clock::now() - start;
+	CHECK(result.endpoints.empty());
+	CHECK(elapsed < std::chrono::milliseconds{700});
+	CHECK(mock.query_count("budget.test", 1) <= 2);
+}
+
+TEST_CASE(
+	"dns: literal addresses respect address family options",
+	"[dns][resolver][review-regression]") {
+	WorkPool pool{WorkPoolOptions{.threads = 1}};
+	Resolver resolver{pool};
+	ResolveOptions options;
+	options.allow_v4 = false;
+	auto v4 = resolver.resolve_blocking("127.0.0.1", 80, options);
+	REQUIRE(v4.has_value());
+	CHECK(v4->endpoints.empty());
+	CHECK(conflux::work::root::value(resolver.resolve("127.0.0.1", 80, options)).endpoints.empty());
+	options.allow_v4 = true;
+	options.allow_v6 = false;
+	auto v6 = resolver.resolve_blocking("::1", 80, options);
+	REQUIRE(v6.has_value());
+	CHECK(v6->endpoints.empty());
+	CHECK(conflux::work::root::value(resolver.resolve("::1", 80, options)).endpoints.empty());
 }
 TEST_CASE(
 	"dns: native resolver tries next nameserver after empty response",

@@ -372,7 +372,7 @@ TEST_CASE(
 		config.direct_accept = direct;
 		conflux::http::Router router;
 		router.get("/large", [](conflux::http::RequestView const &) {
-			return conflux::http::Response::text(std::string(2 * 1024 * 1024, 'x'));
+			return conflux::http::Response::text(std::string(32 * 1024 * 1024, 'x'));
 		});
 		ScopedTestServer server{config, std::move(router)};
 		LocalTcpClient client{server.port()};

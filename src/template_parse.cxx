@@ -62,19 +62,21 @@ static std::vector<Token> tokenize(
 		}
 
 		if (next == next_expr) {
-			auto end = source.find("}}", next + 2);
+			auto end = find_top_level_token(std::string_view{source}.substr(next + 2), "}}");
 			if (end == std::string::npos) {
 				tokens.push_back({TokenType::Text, source.substr(next)});
 				break;
 			}
+			end += next + 2;
 			tokens.push_back({TokenType::Expr, std::string{trim(source.substr(next + 2, end - next - 2))}});
 			pos = end + 2;
 		} else if (next == next_tag) {
-			auto end = source.find("%}", next + 2);
+			auto end = find_top_level_token(std::string_view{source}.substr(next + 2), "%}");
 			if (end == std::string::npos) {
 				tokens.push_back({TokenType::Text, source.substr(next)});
 				break;
 			}
+			end += next + 2;
 			auto content = source.substr(next + 2, end - next - 2);
 			bool const trim_left = !content.empty() && content.front() == '-';
 			bool const trim_right = !content.empty() && content.back() == '-';

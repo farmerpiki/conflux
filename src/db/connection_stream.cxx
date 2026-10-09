@@ -70,6 +70,11 @@ void Connection::run_query_rows_(
 	std::string const &sql,
 	Params const &params,
 	std::shared_ptr<detail::QueryRowsState> const &state) {
+	if (sql.find('\0') != std::string::npos) {
+		fail_stream_(state, std::make_exception_ptr(PgError{"conflux.pg: SQL contains NUL"}));
+		op_done_();
+		return;
+	}
 	if (state->sender.closed()) {
 		op_done_();
 		return;

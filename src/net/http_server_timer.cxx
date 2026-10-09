@@ -126,7 +126,7 @@ bool Ring::handle_drain_deadline(
 		++pressure_counters_.drain_deadline_hit;
 	}
 	for (auto &conn: fd_table) {
-		if (conn.fd >= 0 && !conn.closing) {
+		if (conn.fd >= 0 && !conn.closing && !conn.shutdown_requested) {
 			if (conn.deferred_response) {
 				conn.deferred_response->cancel_shutdown();
 			}

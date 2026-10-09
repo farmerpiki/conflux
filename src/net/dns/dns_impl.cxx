@@ -52,6 +52,15 @@ namespace {
 thread_local Resolver *tls_current_resolver{nullptr};
 void ignore_best_effort_dns_failure() noexcept {}
 
+template<class Rep, class Period>
+std::chrono::steady_clock::time_point dns_deadline_after(
+	std::chrono::duration<Rep, Period> timeout) noexcept {
+	using Duration = std::chrono::duration<Rep, Period>;
+	auto const now = std::chrono::steady_clock::now();
+	auto const maximum = std::chrono::duration_cast<Duration>(std::chrono::steady_clock::time_point::max() - now);
+	return now + std::clamp(timeout, Duration::zero(), maximum);
+}
+
 } // namespace
 [[nodiscard]] Resolver *current_resolver() noexcept {
 	return tls_current_resolver;
@@ -81,11 +90,9 @@ struct ResolvConfig {
 		return std::nullopt;
 	}
 	size_t out = 0;
-	for (char const c: sv) {
-		if (c < '0' || c > '9') {
-			return std::nullopt;
-		}
-		out = (out * 10U) + static_cast<size_t>(c - '0');
+	auto const [end, error] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+	if (error != std::errc{} || end != sv.data() + sv.size()) {
+		return std::nullopt;
 	}
 	return out;
 }
@@ -111,8 +118,11 @@ void parse_resolv_options(
 			return parse_decimal_size(value.substr(prefix.size()));
 		};
 
-		if (auto timeout = parse_after_colon(token, "timeout:"); timeout.has_value() && *timeout > 0) {
-			cfg.query_timeout = std::chrono::seconds{*timeout};
+		if (auto timeout = parse_after_colon(token, "timeout:");
+			timeout.has_value()
+			&& *timeout > 0
+			&& *timeout <= static_cast<size_t>(std::chrono::milliseconds::max().count() / 1000)) {
+			cfg.query_timeout = std::chrono::milliseconds{static_cast<std::int64_t>(*timeout) * 1000};
 		} else if (auto attempts = parse_after_colon(token, "attempts:"); attempts.has_value() && *attempts > 0) {
 			cfg.attempts = *attempts;
 		} else if (auto ndots = parse_after_colon(token, "ndots:"); ndots.has_value()) {
@@ -450,7 +460,7 @@ struct ActiveTaskGuard {
 			ns.addr,
 			ns.addr_len);
 		check_cancelled();
-		auto const deadline = std::chrono::steady_clock::now() + timeout;
+		auto const deadline = dns_deadline_after(timeout);
 		for (;;) {
 			auto const now = std::chrono::steady_clock::now();
 			if (now >= deadline) {
@@ -460,10 +470,15 @@ struct ActiveTaskGuard {
 			auto recv_task = sock.async_recv_from(std::span<std::uint8_t>{rx_buf.data(), rx_buf.size()}, remaining);
 			ActiveTaskGuard const g{*state, recv_task.control()};
 			auto const result = co_await std::move(recv_task);
-			auto msg = codec::decode_message(std::span<std::uint8_t const>{rx_buf.data(), result.bytes});
 			if (!same_dns_peer(result.from, result.from_len, ns)) {
 				continue;
 			}
+			if (result.bytes < 2
+				|| static_cast<std::uint16_t>((static_cast<std::uint16_t>(rx_buf[0]) << 8U) | rx_buf[1])
+					   != expected_id) {
+				continue;
+			}
+			auto msg = codec::decode_message(std::span<std::uint8_t const>{rx_buf.data(), result.bytes});
 			if (!has_expected_question(msg, expected_id, expected_qname, expected_qtype)) {
 				continue;
 			}
@@ -549,7 +564,7 @@ struct ActiveTaskGuard {
 		framed.push_back(static_cast<std::uint8_t>(wlen & 0xFFU));
 		framed.insert(framed.end(), wire.begin(), wire.end());
 		int const family = static_cast<int>(ns.addr.ss_family);
-		auto const deadline = std::chrono::steady_clock::now() + timeout;
+		auto const deadline = dns_deadline_after(timeout);
 		auto remaining_or_throw = [&]() -> std::chrono::milliseconds {
 			auto const now = std::chrono::steady_clock::now();
 			if (now >= deadline) {
@@ -715,6 +730,7 @@ struct EndpointBatch {
 	AddressFamily fam,
 	std::chrono::milliseconds timeout,
 	codec::Edns0Options edns) {
+	auto const deadline = dns_deadline_after(timeout);
 	auto wire = codec::encode_query(qid, hostname, qtype, edns);
 	auto wire_ptr = std::make_shared<std::vector<std::uint8_t>>(wire); // copy for TCP fallback
 	auto expected_qname = lowercase_ascii(hostname);
@@ -747,7 +763,12 @@ struct EndpointBatch {
 	auto _ = needs_tcp_fallback; // always true here
 	// TCP fallback (co_await must be outside catch block):
 	try {
-		auto tcp_task = tcp_single_query(ring, ns, *wire_ptr, qid, lowercase_ascii(hostname), qtype, timeout);
+		auto const remaining =
+			std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+		if (remaining <= std::chrono::milliseconds::zero()) {
+			co_return EndpointBatch{.fail_reason = BatchFailReason::truncated, .was_queried = true};
+		}
+		auto tcp_task = tcp_single_query(ring, ns, *wire_ptr, qid, lowercase_ascii(hostname), qtype, remaining);
 		auto const msg2 = co_await std::move(tcp_task);
 		EndpointBatch b;
 		b.was_queried = true;
@@ -842,13 +863,19 @@ struct EndpointBatch {
 	bool do_v6,
 	AddressFamily prefer,
 	std::chrono::milliseconds timeout,
-	codec::Edns0Options edns) {
+	codec::Edns0Options edns,
+	std::chrono::steady_clock::time_point deadline) {
 	if (index >= nameservers.size()) {
 		throw DnsError{DnsErrorKind::no_servers, "dns: no nameservers configured"};
 	}
 	auto const ns = nameservers[index];
 	auto query_host = hostname;
-	auto udp_task = build_native_udp_flow(ring, ns, query_host, port, do_v4, do_v6, prefer, timeout, edns);
+	auto const remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+	if (remaining <= std::chrono::milliseconds::zero()) {
+		co_return ResolveResult{};
+	}
+	auto udp_task =
+		build_native_udp_flow(ring, ns, query_host, port, do_v4, do_v6, prefer, std::min(timeout, remaining), edns);
 	auto result = co_await std::move(udp_task);
 	if (!result.endpoints.empty() || index + 1 >= nameservers.size()) {
 		co_return std::move(result);
@@ -863,7 +890,8 @@ struct EndpointBatch {
 		do_v6,
 		prefer,
 		timeout,
-		edns);
+		edns,
+		deadline);
 	co_return co_await std::move(next_task);
 }
 [[nodiscard]] root::Task<ResolveResult> build_native_udp_flow_with_candidates(
@@ -876,7 +904,8 @@ struct EndpointBatch {
 	bool do_v6,
 	AddressFamily prefer,
 	std::chrono::milliseconds timeout,
-	codec::Edns0Options edns) {
+	codec::Edns0Options edns,
+	std::chrono::steady_clock::time_point deadline) {
 	if (index >= candidates.size()) {
 		throw DnsError{DnsErrorKind::nxdomain, "dns: name not found"};
 	}
@@ -894,7 +923,8 @@ struct EndpointBatch {
 			do_v6,
 			prefer,
 			timeout,
-			edns);
+			edns,
+			deadline);
 		co_return co_await std::move(ns_task);
 	} catch (DnsError const &de) {
 		if (de.kind != DnsErrorKind::nxdomain || index + 1 >= candidates.size()) {
@@ -914,7 +944,8 @@ struct EndpointBatch {
 		do_v6,
 		prefer,
 		timeout,
-		edns);
+		edns,
+		deadline);
 	co_return co_await std::move(next_task);
 }
 // ─── LRU TTL cache ──────────────────────────────────────────────────────────
@@ -948,7 +979,7 @@ public:
 		std::string_view key,
 		ResolveResult result,
 		std::chrono::seconds ttl) {
-		auto const expires = std::chrono::steady_clock::now() + ttl;
+		auto const expires = dns_deadline_after(ttl);
 		std::scoped_lock const lk{mtx_};
 		(void)entries_.insert_or_assign(key, DnsCacheEntry{std::move(result), expires});
 	}
@@ -997,13 +1028,15 @@ public:
 	std::uint16_t port = ns.port;
 	if (ns.addr.ss_family == AF_INET && ns.addr_len >= static_cast<::socklen_t>(sizeof(::sockaddr_in))) {
 		auto const *sin = reinterpret_cast<::sockaddr_in const *>(&ns.addr);
-		if (::inet_ntop(AF_INET, &sin->sin_addr, host_buf.data(), static_cast<::socklen_t>(host_buf.size())) == nullptr) {
+		if (::inet_ntop(AF_INET, &sin->sin_addr, host_buf.data(), static_cast<::socklen_t>(host_buf.size()))
+			== nullptr) {
 			return {};
 		}
 		port = ntohs(sin->sin_port);
 	} else if (ns.addr.ss_family == AF_INET6 && ns.addr_len >= static_cast<::socklen_t>(sizeof(::sockaddr_in6))) {
 		auto const *sin6 = reinterpret_cast<::sockaddr_in6 const *>(&ns.addr);
-		if (::inet_ntop(AF_INET6, &sin6->sin6_addr, host_buf.data(), static_cast<::socklen_t>(host_buf.size())) == nullptr) {
+		if (::inet_ntop(AF_INET6, &sin6->sin6_addr, host_buf.data(), static_cast<::socklen_t>(host_buf.size()))
+			== nullptr) {
 			return {};
 		}
 		port = ntohs(sin6->sin6_port);
@@ -1475,7 +1508,9 @@ root::Task<ResolveResult> Resolver::resolve_native_udp(
 		do_v6,
 		opts.prefer,
 		timeout,
-		edns);
+		edns,
+		opts.total_timeout.count() > 0 ? dns_deadline_after(opts.total_timeout) :
+										 std::chrono::steady_clock::time_point::max());
 	auto inner_control = inner_task.control();
 	auto [out_task, out_raw_src] =
 		root::make_task_source<ResolveResult>(root::SubmitOptions{.enable_cancellation = true});
@@ -1499,7 +1534,9 @@ root::Task<ResolveResult> Resolver::resolve_flow(
 	auto const effective_opts = apply_resolv_defaults(per_opts, impl_->resolv_query_timeout);
 	if (auto ep = try_parse_ip_literal(host, port); ep.has_value()) {
 		ResolveResult r;
-		r.endpoints.push_back(*ep);
+		if (endpoint_family_allowed(*ep, effective_opts)) {
+			r.endpoints.push_back(*ep);
+		}
 		return ready_resolve_success(std::move(r));
 	}
 
@@ -1515,18 +1552,17 @@ root::Task<ResolveResult> Resolver::resolve_flow(
 		}
 	}
 
-	std::string const cache_key =
-		effective_opts.bypass_cache ?
-			std::string{} :
-			make_cache_key(
-				host,
-				port,
-				effective_opts.prefer,
-				effective_opts.allow_v4,
-				effective_opts.allow_v6,
-				impl_->backend == ResolverBackend::native_udp ?
-					nameserver_cache_context(native_udp_nameservers(impl_, effective_opts)) :
-					std::string_view{"nss"});
+	std::string const cache_key = effective_opts.bypass_cache ?
+									  std::string{} :
+									  make_cache_key(
+										  host,
+										  port,
+										  effective_opts.prefer,
+										  effective_opts.allow_v4,
+										  effective_opts.allow_v6,
+										  impl_->backend == ResolverBackend::native_udp ?
+											  nameserver_cache_context(native_udp_nameservers(impl_, effective_opts)) :
+											  std::string_view{"nss"});
 
 	// LRU cache lookup
 	if (impl_->cache && !cache_key.empty()) {
@@ -1682,7 +1718,8 @@ void cache_blocking_dns_negative_result(
 	std::uint16_t port,
 	ResolveOptions const &effective_opts,
 	codec::Edns0Options const &edns,
-	std::string const &cache_key) {
+	std::string const &cache_key,
+	std::chrono::steady_clock::time_point deadline) {
 	auto flow = build_native_udp_flow_with_nameservers(
 		tmp_str,
 		ns_list,
@@ -1693,9 +1730,16 @@ void cache_blocking_dns_negative_result(
 		effective_opts.allow_v6,
 		effective_opts.prefer,
 		effective_native_timeout(effective_opts),
-		edns);
+		edns,
+		deadline);
 	try {
-		auto budget = effective_native_timeout(effective_opts) + std::chrono::milliseconds{500};
+		auto const now = std::chrono::steady_clock::now();
+		auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+		auto const maximum =
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now)
+			- std::chrono::milliseconds{500};
+		auto const budget =
+			std::clamp(remaining, std::chrono::milliseconds::zero(), maximum) + std::chrono::milliseconds{500};
 		auto result = sync_wait_socket_task(tmp_str, std::move(flow), budget);
 		if (result.endpoints.empty()) {
 			return result;
@@ -1739,6 +1783,8 @@ void cache_blocking_dns_negative_result(
 			return (static_cast<std::uint64_t>(gen) << 32U) | slot;
 		}};
 	codec::Edns0Options const edns{.udp_size = impl->opts.edns0_udp_size};
+	auto const deadline = effective_opts.total_timeout.count() > 0 ? dns_deadline_after(effective_opts.total_timeout) :
+																	 std::chrono::steady_clock::time_point::max();
 	std::optional<DnsError> last_nxdomain;
 	for (auto const &candidate: resolve_candidates(host, impl->search_domains, impl->ndots)) {
 		std::string const cache_key = blocking_dns_cache_key(impl, candidate, port, effective_opts);
@@ -1749,8 +1795,16 @@ void cache_blocking_dns_negative_result(
 			last_nxdomain = cached->error();
 			continue;
 		}
-		auto result =
-			resolve_blocking_native_candidate(impl, tmp_str, ns_list, candidate, port, effective_opts, edns, cache_key);
+		auto result = resolve_blocking_native_candidate(
+			impl,
+			tmp_str,
+			ns_list,
+			candidate,
+			port,
+			effective_opts,
+			edns,
+			cache_key,
+			deadline);
 		if (result) {
 			return std::move(*result);
 		}
@@ -1779,7 +1833,9 @@ std::expected<ResolveResult, DnsError> Resolver::resolve_blocking(
 
 	if (auto ep = try_parse_ip_literal(host, port); ep.has_value()) {
 		ResolveResult r;
-		r.endpoints.push_back(*ep);
+		if (endpoint_family_allowed(*ep, effective_opts)) {
+			r.endpoints.push_back(*ep);
+		}
 		return r;
 	}
 
