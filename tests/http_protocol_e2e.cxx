@@ -29,6 +29,112 @@ using namespace conflux::json;
 using namespace conflux::tests;
 
 TEST_CASE(
+	"HTTP streaming upload failures preserve pending 100 Continue sends") {
+	for (bool const fixed_send_buffers: {false, true}) {
+		auto config = mw_config();
+		config.direct_accept = false;
+		config.send_buffer_slabs = fixed_send_buffers ? 8 : 0;
+		config.max_body_size = 3;
+		conflux::http::Router router;
+		router.add_upload_context_with_timeout(
+			"POST",
+			"/upload",
+			nullptr,
+			[](conflux::http::RequestView,
+			   conflux::http::RequestContext const &context) -> conflux::work::Task<conflux::http::Response> {
+				conflux::http::UploadBody upload{context.upload_body};
+				for (;;) {
+					auto chunk = co_await upload.read();
+					if (!chunk) {
+						co_return conflux::http::upload_error_response(chunk.error());
+					}
+					if (!*chunk) {
+						break;
+					}
+				}
+				co_return conflux::http::Response::text("unexpected");
+			});
+		ScopedTestServer server{config, std::move(router)};
+		for (bool const oversized: {false, true}) {
+			CAPTURE(fixed_send_buffers, oversized);
+			LocalTcpClient client{server.port()};
+			client.set_recv_timeout(std::chrono::seconds{3});
+			auto const request =
+				std::string{
+					"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+					"Expect: 100-continue\r\nConnection: close\r\n\r\n"}
+				+ (oversized ? "4\r\nabcd\r\n0\r\n\r\n" : "Z\r\n");
+			REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+			auto const response = read_until_close_with_state(client.fd());
+			REQUIRE(response.closed());
+			constexpr std::string_view interim = "HTTP/1.1 100 Continue\r\n\r\n";
+			REQUIRE(response.bytes.starts_with(interim));
+			auto const final = std::string_view{response.bytes}.substr(interim.size());
+			CHECK(final.starts_with(oversized ? "HTTP/1.1 413 " : "HTTP/1.1 400 "));
+			CHECK(final.contains("Connection: close\r\n"));
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP streaming upload completion preserves 100 Continue and pipeline ordering") {
+	for (bool const fixed_send_buffers: {false, true}) {
+		for (bool const delayed: {false, true}) {
+			for (bool const chunked: {false, true}) {
+				auto config = mw_config();
+				config.direct_accept = false;
+				config.send_buffer_slabs = fixed_send_buffers ? 8 : 0;
+				auto pending = std::make_shared<conflux::http::DeferredResponse>();
+				conflux::http::Router router;
+				router.add_upload_context_with_timeout(
+					"POST",
+					"/upload",
+					nullptr,
+					[pending, delayed](conflux::http::RequestView, conflux::http::RequestContext const &context)
+						-> conflux::work::Task<conflux::http::Response> {
+						conflux::http::UploadBody upload{context.upload_body};
+						std::string payload;
+						for (;;) {
+							auto chunk = co_await upload.read();
+							if (!chunk) {
+								co_return conflux::http::upload_error_response(chunk.error());
+							}
+							if (!*chunk) {
+								break;
+							}
+							payload += (*chunk)->text_view();
+						}
+						co_return delayed ? conflux::http::Response::deferred(pending) :
+											conflux::http::Response::text(std::move(payload));
+					});
+				router.get("/next", [](conflux::http::RequestView const &) {
+					return conflux::http::Response::text("next");
+				});
+				ScopedTestServer server{config, std::move(router)};
+				std::jthread complete{[pending] {
+					std::this_thread::sleep_for(std::chrono::milliseconds{100});
+					pending->complete(conflux::http::Response::text("uploaded"));
+				}};
+				CAPTURE(fixed_send_buffers, delayed, chunked);
+				LocalTcpClient client{server.port()};
+				client.set_recv_timeout(std::chrono::seconds{3});
+				auto const request = std::format(
+					"POST /upload HTTP/1.1\r\nHost: localhost\r\n{}Expect: 100-continue\r\n\r\n{}"
+					"GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+					chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: 3\r\n",
+					chunked ? "3\r\nabc\r\n0\r\n\r\n" : "abc");
+				REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+				auto const response = read_until_close_with_state(client.fd());
+				REQUIRE(response.closed());
+				REQUIRE(response.bytes.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 "));
+				CHECK(response.bytes.contains(delayed ? "\r\n\r\nuploadedHTTP/1.1 200 " : "\r\n\r\nabcHTTP/1.1 200 "));
+				CHECK(response.bytes.ends_with("\r\n\r\nnext"));
+			}
+		}
+	}
+}
+
+TEST_CASE(
 	"http1: streaming requests preserve query presence through public request ownership",
 	"[http1][uri]") {
 	conflux::http::Router router;

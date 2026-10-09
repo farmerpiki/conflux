@@ -282,6 +282,7 @@ void queue_expect_continue_response(
 	conn.written = 0;
 	conn.request_bytes = 0;
 	conn.expect_continue_sent = true;
+	conn.http1_continue_send_pending = true;
 	conn.close_after_send = false;
 }
 
@@ -1041,8 +1042,6 @@ void fail_http1_upload(
 	conn.deferred_request_files.reset();
 	conn.deferred_head_only = false;
 	conn.http1_continue_final_close_after_send = false;
-	conn.own_response = conflux::http::format_response(response, ring.alt_svc_header, true, conn.http1_is_http10);
-	conn.has_response = true;
 	conn.close_after_send = true;
 	conn.request_bytes = 0;
 	conn.expect_continue_sent = false;
@@ -1062,6 +1061,7 @@ void fail_http1_upload(
 		default: break;
 		}
 	}
+	ring.install_http1_deferred_response(conn.fd, conn, std::move(response));
 }
 
 [[nodiscard]] bool push_http1_upload_chunk(

@@ -683,6 +683,21 @@ bool Ring::handle_sse_send_complete(
 void Ring::handle_http_response_send_complete(
 	int fd,
 	Conn &conn) {
+	if (std::exchange(conn.http1_continue_send_pending, false)) {
+		if (conn.http1_pending_response) {
+			auto ready = std::move(*conn.http1_pending_response);
+			conn.http1_pending_response.reset();
+			install_http1_deferred_response(fd, conn, std::move(ready));
+			return;
+		}
+		if (conn.is_deferred) {
+			queue_deferred_wait(fd);
+			if (conn.http1_upload_body && !conn.recv_armed) {
+				queue_multishot_recv(fd);
+			}
+			return;
+		}
+	}
 	if (drain_control != nullptr && drain_control->active.load(std::memory_order_acquire)) {
 		drain_control->requests_finished.fetch_add(1, std::memory_order_relaxed);
 	}

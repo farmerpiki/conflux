@@ -50,9 +50,8 @@ void emit_timeout_rejection(
 	if (ring.observability_hooks_.rejection) {
 		ring.observability_hooks_.rejection(reason, r.status);
 	}
-	conn.own_response = conflux::http::format_response(r, ring.alt_svc_header, true, conn.http1_is_http10);
-	conn.has_response = true;
 	conn.close_after_send = true;
+	ring.install_http1_deferred_response(conn.fd, conn, std::move(r));
 }
 
 } // namespace

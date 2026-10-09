@@ -43,6 +43,14 @@ HTTP lifecycle tests; configuration defaults live in `tests/config_test.cxx`.
 - `Transfer-Encoding: CHUNKED` is accepted as the canonical case-insensitive
   form.
 
+`tests/http_protocol_e2e.cxx` also covers streaming uploads with headers and body
+received together:
+`POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nZ\r\n`.
+The pending `100 Continue` send retains its storage until completion, followed
+by a complete `400` response. An oversized chunk similarly produces a complete
+`413` response. Successful uploads send their final response before the next
+pipelined request, including when the upload handler returns a deferred response.
+
 ### Chunked body bounds
 
 - too many chunks return `400`;

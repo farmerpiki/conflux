@@ -218,6 +218,10 @@ void Ring::install_http1_deferred_response(
 	int fd,
 	Conn &conn,
 	conflux::http::Response &&ready) {
+	if (conn.http1_continue_send_pending) {
+		conn.http1_pending_response = std::move(ready);
+		return;
+	}
 	if (ready.is_deferred()) {
 		if (conn.deferred_efd >= 0) {
 			deferred_waits.erase(conn.deferred_efd);
