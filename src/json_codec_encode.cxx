@@ -74,10 +74,11 @@ std::expected<void, JsonError> encode_dispatch(
 		JsonError first_err;
 		apply(
 			[&](auto const &...ms) {
-				(([&](auto const &m) {
+				(([&](auto const &entry) {
 					 if (!ok) {
 						 return;
 					 }
+					 auto const &m = jm_member(entry);
 					 using M = std::remove_cvref_t<decltype(value.*m.pointer)>;
 					 auto res = obj.template insert<M>(m.name, value.*m.pointer);
 					 if (!res) {

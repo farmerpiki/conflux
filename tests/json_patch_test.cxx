@@ -7,6 +7,178 @@ import conflux.json;
 using namespace conflux::json;
 
 TEST_CASE(
+	"json: patch rejects builder inputs beyond the recursive depth ceiling",
+	"[json][patch][limits]") {
+	constexpr std::size_t kDepthCeiling = 256;
+	ValueBuilder builder;
+	auto root = builder.begin_array();
+	REQUIRE(root);
+	std::vector<ArrayBuilder> arrays;
+	arrays.reserve(kDepthCeiling + 2);
+	arrays.push_back(std::move(*root));
+	for (std::size_t i = 0; i <= kDepthCeiling; ++i) {
+		auto child = arrays.back().append_array();
+		REQUIRE(child);
+		arrays.push_back(std::move(*child));
+	}
+	while (!arrays.empty()) {
+		std::move(arrays.back()).commit();
+		arrays.pop_back();
+	}
+	auto target = std::move(builder).finish();
+	auto patch = parse("[]");
+	REQUIRE(target);
+	REQUIRE(patch);
+	auto result = conflux::json::apply_patch(*target, *patch);
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error().stage == JsonStage::json_patch);
+	CHECK(result.error().code == JsonIssueCode::nesting_too_deep);
+}
+
+TEST_CASE(
+	"json: patch copies cannot grow beyond the recursive depth ceiling",
+	"[json][patch][limits]") {
+	auto target = parse(R"({"a":null})");
+	std::string operations = "[";
+	constexpr std::size_t kDepthCeiling = 256;
+	constexpr std::string_view kCopyOperation = R"({"op":"copy","from":"","path":"/a"})";
+	for (std::size_t i = 0; i < kDepthCeiling; ++i) {
+		if (i != 0) {
+			operations += ',';
+		}
+		operations += kCopyOperation;
+	}
+	operations += ']';
+	auto patch = parse_copy(operations);
+	REQUIRE(target);
+	REQUIRE(patch);
+	auto result = conflux::json::apply_patch(*target, *patch);
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error().stage == JsonStage::json_patch);
+	CHECK(result.error().code == JsonIssueCode::nesting_too_deep);
+	CHECK(result.error().operation_index == kDepthCeiling - 1);
+	operations.resize(operations.size() - kCopyOperation.size() - 2);
+	operations += ']';
+	auto within_limit = parse_copy(operations);
+	REQUIRE(within_limit);
+	CHECK(conflux::json::apply_patch(*target, *within_limit).has_value());
+}
+
+TEST_CASE(
+	"json: patch tests distinguish numbers without floating rounding",
+	"[json][patch]") {
+	for (auto const &[left, right]: std::array{
+			 std::pair{       "9007199254740992",        "9007199254740993"},
+			 std::pair{   "18446744073709551614",    "18446744073709551615"},
+			 std::pair{ "0.12345678901234567890",  "0.12345678901234567891"},
+			 std::pair{                 "1e-999",                  "2e-999"},
+			 std::pair{                "-1e-999",                       "0"},
+			 std::pair{                  "1e999",                   "2e999"},
+			 std::pair{"1e100000000000000000000", "1e100000000000000000001"}
+    }) {
+		CAPTURE(left, right);
+		auto target = parse(left);
+		auto patch = parse_copy(std::format(R"([{{"op":"test","path":"","value":{}}}])", right));
+		REQUIRE(target);
+		REQUIRE(patch);
+		auto result = conflux::json::apply_patch(*target, *patch);
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().code == JsonIssueCode::patch_test_failed);
+	}
+}
+
+TEST_CASE(
+	"json: patch tests compare equivalent decimal spellings exactly",
+	"[json][patch]") {
+	for (auto const &[left, right]: std::array{
+			 std::pair{						"1",                       "1.0"},
+			 std::pair{					   "-0",                     "0e999"},
+			 std::pair{                      "100",                       "1e2"},
+			 std::pair{                   "0.0010",                      "1e-3"},
+			 std::pair{                    "-1200",                     "-12e2"},
+			 std::pair{                    "1e999",                    "10e998"},
+			 std::pair{                   "1e-999",                  "0.1e-998"},
+			 std::pair{  "1e100000000000000000000",   "10e99999999999999999999"},
+			 std::pair{ "1e-100000000000000000000", "0.1e-99999999999999999999"},
+			 std::pair{"10e-100000000000000000000",   "1e-99999999999999999999"},
+			 std::pair{  "0e100000000000000000000", "-0e-100000000000000000000"}
+    }) {
+		CAPTURE(left, right);
+		auto target = parse(left);
+		auto patch = parse_copy(std::format(R"([{{"op":"test","path":"","value":{}}}])", right));
+		REQUIRE(target);
+		REQUIRE(patch);
+		CHECK(conflux::json::apply_patch(*target, *patch).has_value());
+	}
+	for (int exponent = -12; exponent <= 12; ++exponent) {
+		for (std::size_t zeros = 0; zeros <= 12; ++zeros) {
+			for (std::string_view const sign: {"", "-"}) {
+				auto target = parse_copy(std::format("{}1e{}", sign, exponent));
+				REQUIRE(target);
+				for (auto const &equivalent:
+					 {std::format("{}1{}e{}", sign, std::string(zeros, '0'), exponent - static_cast<int>(zeros)),
+					  std::format(
+						  "{}0.{}1e{}",
+						  sign,
+						  std::string(zeros, '0'),
+						  exponent + static_cast<int>(zeros) + 1)}) {
+					CAPTURE(exponent, zeros, sign, equivalent);
+					auto patch = parse_copy(std::format(R"([{{"op":"test","path":"","value":{}}}])", equivalent));
+					REQUIRE(patch);
+					CHECK(conflux::json::apply_patch(*target, *patch).has_value());
+				}
+			}
+		}
+	}
+	auto target = parse(R"({"a":[9007199254740992],"b":1})");
+	auto patch = parse(R"([{"op":"test","path":"","value":{"b":1.0,"a":[9007199254740993]}}])");
+	REQUIRE(target);
+	REQUIRE(patch);
+	auto result = conflux::json::apply_patch(*target, *patch);
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error().code == JsonIssueCode::patch_test_failed);
+}
+
+TEST_CASE(
+	"json: patch move to the same root succeeds",
+	"[json][patch]") {
+	auto patch = parse(R"([{"op":"move","from":"","path":""}])");
+	REQUIRE(patch);
+	for (std::string_view const input: {"null", "1", "[]", R"({"a":1,"b":2})"}) {
+		auto target = parse(input);
+		REQUIRE(target);
+		auto result = conflux::json::apply_patch(*target, *patch);
+		REQUIRE(result);
+		CHECK(is_value_equal_exact(result->root(), target->root()));
+	}
+}
+
+TEST_CASE(
+	"json: missing remove policy preserves invalid path errors",
+	"[json][patch]") {
+	auto target = parse(R"({"array":[1],"scalar":1})");
+	REQUIRE(target);
+	for (auto const &[path, code]: std::array{
+			 std::pair{  "/array/01", JsonIssueCode::patch_array_index_invalid},
+			 std::pair{   "/array/-", JsonIssueCode::patch_array_index_invalid},
+			 std::pair{  "/array/no", JsonIssueCode::patch_array_index_invalid},
+			 std::pair{"/array/01/x", JsonIssueCode::patch_array_index_invalid},
+			 std::pair{  "/scalar/x",      JsonIssueCode::patch_parent_missing}
+    }) {
+		auto patch = parse_copy(std::format(R"([{{"op":"remove","path":"{}"}}])", path));
+		REQUIRE(patch);
+		auto result = conflux::json::apply_patch(*target, *patch, {.allow_missing_remove = true});
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().code == code);
+	}
+	for (std::string_view const path: {"/array/2", "/missing/x"}) {
+		auto patch = parse_copy(std::format(R"([{{"op":"remove","path":"{}"}}])", path));
+		REQUIRE(patch);
+		CHECK(conflux::json::apply_patch(*target, *patch, {.allow_missing_remove = true}).has_value());
+	}
+}
+
+TEST_CASE(
 	"json: at_pointer parses and resolves in one call",
 	"[json][pointer]") {
 	auto doc = parse(R"({"users":[{"name":"Ada"}]})");

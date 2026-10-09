@@ -839,45 +839,47 @@ struct FpLimits {
 // types; everything else bails to the JsonReader-based decoder.
 // ---------------------------------------------------------------------------
 
-template<class T>
+template<class T, class... Seen>
 struct fp_supported : std::false_type {};
-template<>
-struct fp_supported<bool> : std::true_type {};
-template<class T>
+template<class... Seen>
+struct fp_supported<bool, Seen...> : std::true_type {};
+template<class T, class... Seen>
 	requires(std::integral<T> && !std::same_as<T, bool>)
-struct fp_supported<T> : std::true_type {};
-template<class T>
+struct fp_supported<T, Seen...> : std::true_type {};
+template<class T, class... Seen>
 	requires std::floating_point<T>
-struct fp_supported<T> : std::true_type {};
-template<class Traits, class Alloc>
-struct fp_supported<std::basic_string<char, Traits, Alloc>> : std::true_type {};
-template<class T>
-struct fp_supported<std::optional<T>> : fp_supported<std::remove_cvref_t<T>> {};
-template<class T, class Alloc>
-struct fp_supported<std::vector<T, Alloc>> : fp_supported<std::remove_cvref_t<T>> {};
-template<class T, std::size_t N>
-struct fp_supported<std::array<T, N>>
+struct fp_supported<T, Seen...> : std::true_type {};
+template<class Traits, class Alloc, class... Seen>
+struct fp_supported<std::basic_string<char, Traits, Alloc>, Seen...> : std::true_type {};
+template<class T, class... Seen>
+struct fp_supported<std::optional<T>, Seen...> : fp_supported<std::remove_cvref_t<T>, Seen...> {};
+template<class T, class Alloc, class... Seen>
+struct fp_supported<std::vector<T, Alloc>, Seen...> : fp_supported<std::remove_cvref_t<T>, Seen...> {};
+template<class T, std::size_t N, class... Seen>
+struct fp_supported<std::array<T, N>, Seen...>
 	: std::bool_constant<(std::integral<T> && !std::same_as<T, bool>) || std::floating_point<T>> {};
 
-template<class T>
+template<class T, class... Seen>
 consteval bool fp_members_all_supported() {
 	using MembersTuple = std::remove_cvref_t<decltype(conflux::json::JsonMembers<T>::members())>;
 	constexpr std::size_t member_count = std::tuple_size_v<MembersTuple>;
-	if constexpr (member_count > 64U) {
+	if constexpr ((std::same_as<T, Seen> || ...) || member_count > 64U) {
 		return false;
 	} else {
 		return []<std::size_t... Is>(std::index_sequence<Is...>) {
 			return (
 				fp_supported<
-					std::remove_cvref_t<json_member_entry_value_type_t<std::tuple_element_t<Is, MembersTuple>>>>::value
+					std::remove_cvref_t<json_member_entry_value_type_t<std::tuple_element_t<Is, MembersTuple>>>,
+					T,
+					Seen...>::value
 				&& ...);
 		}(std::make_index_sequence<member_count>{});
 	}
 }
 
-template<class T>
+template<class T, class... Seen>
 	requires(has_members_spec<T>::value && !has_codec_spec<T>::value)
-struct fp_supported<T> : std::bool_constant<fp_members_all_supported<T>()> {};
+struct fp_supported<T, Seen...> : std::bool_constant<fp_members_all_supported<T, Seen...>()> {};
 
 template<class T>
 inline constexpr bool fp_supported_v = fp_supported<std::remove_cvref_t<T>>::value;

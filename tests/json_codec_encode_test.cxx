@@ -71,6 +71,18 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"json: streaming maps decode custom codec values",
+	"[json][codec][reader]") {
+	for (auto const mode: {ParseMode::strict, ParseMode::json5}) {
+		auto result =
+			decode_full<std::map<std::string, Color>>(R"({"primary":"red","secondary":"blue"})", {.mode = mode});
+		REQUIRE(result);
+		CHECK(result->at("primary") == Color::red);
+		CHECK(result->at("secondary") == Color::blue);
+	}
+}
+
+TEST_CASE(
 	"json: encode std::vector<std::int64_t> via set<T>",
 	"[json][builder][codec]") {
 	auto b = value_builder();

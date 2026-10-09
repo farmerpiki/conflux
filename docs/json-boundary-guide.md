@@ -55,6 +55,11 @@ Native providers map those fields onto `JsonDomPolicy` and `JsonDecodeOptions`;
 other providers should preserve the semantics even if their internal parser shape
 differs.
 
+The native provider rejects targets containing borrowed views for either
+`copy_input` setting. Detection follows container values, pairs, tuples, and
+nested or recursive `JsonMembers` fields. Custom native codecs with borrowed
+fields must specialize `JsonBorrowedViewFields<T>` so the same guard applies.
+
 Typed HTTP app/router body helpers default their `DecodeOptions` to
 `copy_input = false`. The request body bytes remain alive for the decode call,
 and handlers receive the already-decoded `BodyValue`; this selects the native

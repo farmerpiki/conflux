@@ -7,6 +7,25 @@ import conflux.json;
 
 using namespace conflux::json;
 
+TEST_CASE(
+	"json: SAX requires one complete document root",
+	"[json][sax]") {
+	for (auto const mode: {ParseMode::strict, ParseMode::json5}) {
+		for (std::string_view const input: {"", " \t\n"}) {
+			JsonDefaultHandler handler;
+			auto result = parse_sax(input, handler, {.mode = mode});
+			REQUIRE_FALSE(result.has_value());
+			CHECK(result.error().code == JsonIssueCode::unexpected_eof);
+		}
+		for (std::string_view const input: {"1 2", "{} []", "truefalse", "null\nnull"}) {
+			JsonDefaultHandler handler;
+			auto result = parse_sax(input, handler, {.mode = mode});
+			REQUIRE_FALSE(result.has_value());
+			CHECK(result.error().code == JsonIssueCode::trailing_garbage);
+		}
+	}
+}
+
 // ─── Phase 3 — SAX / Event Interface ────────────────────────────────────────
 
 TEST_CASE(

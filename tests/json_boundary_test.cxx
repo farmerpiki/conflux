@@ -8,6 +8,70 @@ import conflux.json.native_provider;
 namespace cj = conflux::json;
 namespace jb = conflux::json::boundary;
 
+struct OwningTree {
+	std::int64_t value{};
+	std::vector<OwningTree> children;
+};
+
+template<>
+struct cj::JsonMembers<OwningTree> {
+	static constexpr auto members() {
+		return std::tuple{
+			cj::json_member("value", &OwningTree::value),
+			cj::json_member("children", &OwningTree::children)};
+	}
+};
+
+struct BorrowingTree {
+	std::string_view value;
+	std::vector<BorrowingTree> children;
+};
+
+template<>
+struct cj::JsonMembers<BorrowingTree> {
+	static constexpr auto members() {
+		return std::tuple{
+			cj::json_member("children", &BorrowingTree::children),
+			cj::json_member("value", &BorrowingTree::value)};
+	}
+};
+
+TEST_CASE(
+	"json boundary: borrowed view detection handles recursive member types",
+	"[json][boundary]") {
+	for (bool const copy: {false, true}) {
+		auto owning = jb::decode_with<jb::NativeJsonProvider, OwningTree>(
+			R"({"value":1,"children":[{"value":2,"children":[]}]})",
+			{.copy_input = copy});
+		REQUIRE(owning);
+		CHECK(owning->value == 1);
+		REQUIRE(owning->children.size() == 1);
+		CHECK(owning->children[0].value == 2);
+		auto borrowing = jb::decode_with<jb::NativeJsonProvider, BorrowingTree>(
+			R"({"value":"one","children":[]})",
+			{.copy_input = copy});
+		REQUIRE_FALSE(borrowing.has_value());
+		CHECK(borrowing.error().code == jb::ErrorCode::invalid_value);
+	}
+}
+
+TEST_CASE(
+	"json boundary: provider rejects borrowed views nested in every supported container",
+	"[json][boundary]") {
+	for (bool const copy: {false, true}) {
+		auto check = [&]<class T>(std::string_view input) {
+			auto result = jb::decode_with<jb::NativeJsonProvider, T>(input, {.copy_input = copy});
+			REQUIRE_FALSE(result.has_value());
+			CHECK(result.error().code == jb::ErrorCode::invalid_value);
+		};
+		check.operator ()<std::map<std::string, std::string_view>>(R"({"key":"value"})");
+		check.operator ()<std::unordered_map<std::string, std::string_view>>(R"({"key":"value"})");
+		check.operator ()<std::pair<std::int64_t, std::string_view>>(R"([1,"value"])");
+		check.operator ()<std::tuple<std::int64_t, std::vector<std::string_view>>>(R"([1,["value"]])");
+		check.operator ()<std::vector<std::map<std::string, std::optional<std::string_view>>>>(R"([{"key":"value"}])");
+	}
+}
+
 TEST_CASE(
 	"json boundary: native provider dumps documents without HTTP depending on Document directly",
 	"[json][boundary]") {

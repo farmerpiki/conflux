@@ -32,28 +32,115 @@ struct PatchOperation {
 	std::optional<PatchValue> value;
 };
 
-[[nodiscard]] bool count_patch_nodes_within(
+[[nodiscard]] std::string shift_patch_exponent(
+	std::string_view exponent,
+	std::int64_t shift) {
+	constexpr int kDecimalBase = 10;
+	constexpr std::size_t kShiftBufferSize = 32;
+	bool negative = exponent.starts_with('-');
+	if (negative || exponent.starts_with('+')) {
+		exponent.remove_prefix(1);
+	}
+	auto const first = exponent.find_first_not_of('0');
+	std::string magnitude = first == std::string_view::npos ? "0" : std::string{exponent.substr(first)};
+	if (magnitude == "0") {
+		negative = false;
+	}
+	if (shift != 0) {
+		bool const shift_negative = shift < 0;
+		std::array<char, kShiftBufferSize> buffer{};
+		auto const converted =
+			std::to_chars(buffer.data(), buffer.data() + buffer.size(), shift_negative ? -shift : shift);
+		std::string delta{buffer.data(), converted.ptr};
+		bool const add = negative == shift_negative;
+		if (!add && (magnitude.size() < delta.size() || (magnitude.size() == delta.size() && magnitude < delta))) {
+			magnitude.swap(delta);
+			negative = shift_negative;
+		}
+		std::string result(std::max(magnitude.size(), delta.size()), '0');
+		int carry = 0;
+		for (std::size_t i = 0; i < result.size(); ++i) {
+			int const lhs = i < magnitude.size() ? magnitude[magnitude.size() - 1 - i] - '0' : 0;
+			int const rhs = i < delta.size() ? delta[delta.size() - 1 - i] - '0' : 0;
+			int digit = add ? lhs + rhs + carry : lhs - rhs - carry;
+			carry = add ? digit / kDecimalBase : (digit < 0 ? 1 : 0);
+			if (digit < 0) {
+				digit += kDecimalBase;
+			}
+			result[result.size() - 1 - i] = static_cast<char>('0' + digit % kDecimalBase);
+		}
+		if (carry != 0) {
+			result.insert(result.begin(), '1');
+		}
+		auto const nonzero = result.find_first_not_of('0');
+		magnitude = nonzero == std::string::npos ? "0" : result.substr(nonzero);
+	}
+	if (negative && magnitude != "0") {
+		magnitude.insert(magnitude.begin(), '-');
+	}
+	return magnitude;
+}
+
+struct PatchNumber {
+	std::string digits;
+	std::string exponent;
+	bool negative{};
+	bool operator ==(PatchNumber const &) const = default;
+};
+
+[[nodiscard]] PatchNumber normalize_patch_number(
+	std::string_view lexeme) {
+	PatchNumber number{.digits = {}, .exponent = {}, .negative = lexeme.starts_with('-')};
+	if (number.negative) {
+		lexeme.remove_prefix(1);
+	}
+	auto const exponent_start = lexeme.find_first_of("eE");
+	std::string_view const mantissa = lexeme.substr(0, exponent_start);
+	auto const dot = mantissa.find('.');
+	std::size_t const fraction = dot == std::string_view::npos ? 0 : mantissa.size() - dot - 1;
+	number.digits = mantissa.substr(0, dot);
+	if (dot != std::string_view::npos) {
+		number.digits.append(mantissa.substr(dot + 1));
+	}
+	auto const first = number.digits.find_first_not_of('0');
+	if (first == std::string::npos) {
+		return {};
+	}
+	number.digits.erase(0, first);
+	std::size_t const trailing = number.digits.size() - number.digits.find_last_not_of('0') - 1;
+	number.digits.resize(number.digits.size() - trailing);
+	number.exponent = shift_patch_exponent(
+		exponent_start == std::string_view::npos ? std::string_view{} : lexeme.substr(exponent_start + 1),
+		static_cast<std::int64_t>(trailing) - static_cast<std::int64_t>(fraction));
+	return number;
+}
+
+[[nodiscard]] std::expected<void, JsonIssueCode> check_patch_tree_limits(
 	PatchValue const &value,
 	std::size_t limit,
-	std::size_t &count) {
+	std::size_t &count,
+	std::size_t depth = 0) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(JsonIssueCode::nesting_too_deep);
+	}
 	if (count >= limit) {
-		return false;
+		return std::unexpected(JsonIssueCode::output_too_large);
 	}
 	++count;
 	if (auto const *arr = std::get_if<PatchValue::Array>(std::addressof(value.value))) {
 		for (auto const &child: *arr) {
-			if (!count_patch_nodes_within(child, limit, count)) {
-				return false;
+			if (auto result = check_patch_tree_limits(child, limit, count, depth + 1); !result) {
+				return result;
 			}
 		}
 	} else if (auto const *obj = std::get_if<PatchValue::Object>(std::addressof(value.value))) {
 		for (auto const &[_, child]: *obj) {
-			if (!count_patch_nodes_within(child, limit, count)) {
-				return false;
+			if (auto result = check_patch_tree_limits(child, limit, count, depth + 1); !result) {
+				return result;
 			}
 		}
 	}
-	return true;
+	return {};
 }
 
 [[nodiscard]] JsonError patch_error(
@@ -79,7 +166,7 @@ struct PatchOperation {
 	return err;
 }
 
-[[nodiscard]] std::expected<void, JsonError> check_result_node_limit(
+[[nodiscard]] std::expected<void, JsonError> check_patch_result_limits(
 	PatchValue const &candidate,
 	JsonPatchOptions const &opts,
 	std::optional<std::size_t> op_index = std::nullopt,
@@ -87,10 +174,11 @@ struct PatchOperation {
 	std::string_view path = {},
 	std::string_view from = {}) {
 	std::size_t count{};
-	if (!count_patch_nodes_within(candidate, opts.max_result_nodes, count)) {
+	if (auto result = check_patch_tree_limits(candidate, opts.max_result_nodes, count); !result) {
 		return std::unexpected(patch_error(
-			JsonIssueCode::output_too_large,
-			"JSON Patch result node limit exceeded",
+			result.error(),
+			result.error() == JsonIssueCode::nesting_too_deep ? "JSON Patch result depth limit exceeded" :
+																"JSON Patch result node limit exceeded",
 			op_index,
 			op,
 			path,
@@ -181,14 +269,15 @@ struct PatchOperation {
 	return index;
 }
 
-[[nodiscard]] std::expected<PatchValue, JsonError> patch_value_from_node(NodeRef node);
+[[nodiscard]] std::expected<PatchValue, JsonError> patch_value_from_node(NodeRef node, std::size_t depth = 0);
 
 [[nodiscard]] std::expected<PatchValue::Object, JsonError> patch_object_from_node(
-	ObjectView obj) {
+	ObjectView obj,
+	std::size_t depth) {
 	PatchValue::Object out;
 	out.reserve(obj.size());
 	for (auto const &[name, value]: obj.members()) {
-		auto child = patch_value_from_node(value);
+		auto child = patch_value_from_node(value, depth + 1);
 		if (!child) {
 			return std::unexpected(std::move(child).error());
 		}
@@ -198,11 +287,12 @@ struct PatchOperation {
 }
 
 [[nodiscard]] std::expected<PatchValue::Array, JsonError> patch_array_from_node(
-	ArrayView arr) {
+	ArrayView arr,
+	std::size_t depth) {
 	PatchValue::Array out;
 	out.reserve(arr.size());
 	for (auto value: arr.elements()) {
-		auto child = patch_value_from_node(value);
+		auto child = patch_value_from_node(value, depth + 1);
 		if (!child) {
 			return std::unexpected(std::move(child).error());
 		}
@@ -212,7 +302,11 @@ struct PatchOperation {
 }
 
 [[nodiscard]] std::expected<PatchValue, JsonError> patch_value_from_node(
-	NodeRef node) {
+	NodeRef node,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(patch_error(JsonIssueCode::nesting_too_deep, "JSON Patch input depth limit exceeded"));
+	}
 	switch (node.kind()) {
 	case JsonKind::null   : return PatchValue{};
 	case JsonKind::boolean: return PatchValue{.value = *node.as_bool()};
@@ -224,7 +318,7 @@ struct PatchOperation {
 			if (!arr) {
 				return std::unexpected(std::move(arr).error());
 			}
-			auto value = patch_array_from_node(*arr);
+			auto value = patch_array_from_node(*arr, depth);
 			if (!value) {
 				return std::unexpected(std::move(value).error());
 			}
@@ -236,7 +330,7 @@ struct PatchOperation {
 			if (!obj) {
 				return std::unexpected(std::move(obj).error());
 			}
-			auto value = patch_object_from_node(*obj);
+			auto value = patch_object_from_node(*obj, depth);
 			if (!value) {
 				return std::unexpected(std::move(value).error());
 			}
@@ -255,6 +349,40 @@ struct PatchOperation {
 		}
 	}
 	return nullptr;
+}
+
+[[nodiscard]] bool patch_values_equal(
+	PatchValue const &left,
+	PatchValue const &right) {
+	if (left.value.index() != right.value.index()) {
+		return false;
+	}
+	if (std::holds_alternative<std::nullptr_t>(left.value)) {
+		return true;
+	}
+	if (auto const *value = std::get_if<bool>(&left.value)) {
+		return *value == std::get<bool>(right.value);
+	}
+	if (auto const *value = std::get_if<std::string>(&left.value)) {
+		return *value == std::get<std::string>(right.value);
+	}
+	if (auto const *value = std::get_if<JsonNumberView>(&left.value)) {
+		auto const other = std::get<JsonNumberView>(right.value).lexeme();
+		return value->lexeme() == other || normalize_patch_number(value->lexeme()) == normalize_patch_number(other);
+	}
+	if (auto const *array = std::get_if<PatchValue::Array>(&left.value)) {
+		return std::ranges::equal(*array, std::get<PatchValue::Array>(right.value), patch_values_equal);
+	}
+	auto const &object = std::get<PatchValue::Object>(left.value);
+	auto const &other = std::get<PatchValue::Object>(right.value);
+	if (object.size() != other.size()) {
+		return false;
+	}
+	using Entry = PatchValue::Object::value_type;
+	return std::ranges::all_of(object, [&](Entry const &entry) {
+		auto const found = std::ranges::find(other, entry.first, &Entry::first);
+		return found != other.end() && patch_values_equal(entry.second, found->second);
+	});
 }
 
 [[nodiscard]] std::expected<PatchValue *, JsonError> find_patch_target(
@@ -353,7 +481,9 @@ struct PatchOperation {
 	}
 	auto parent = find_patch_target(root, path.subspan(0, path.size() - 1), op_index, op, path_text);
 	if (!parent) {
-		if (allow_missing) {
+		if (allow_missing
+			&& (parent.error().code == JsonIssueCode::patch_target_missing
+				|| parent.error().code == JsonIssueCode::patch_array_index_out_of_range)) {
 			return std::optional<PatchValue>{};
 		}
 		return std::unexpected(std::move(parent).error());
@@ -383,7 +513,7 @@ struct PatchOperation {
 	if (auto *arr = std::get_if<PatchValue::Array>(std::addressof((*parent)->value))) {
 		auto index = parse_array_index(last, arr->size(), false, op_index, op, path_text);
 		if (!index) {
-			if (allow_missing) {
+			if (allow_missing && index.error().code == JsonIssueCode::patch_array_index_out_of_range) {
 				return std::optional<PatchValue>{};
 			}
 			return std::unexpected(std::move(index).error());
@@ -696,7 +826,7 @@ std::expected<Document, JsonError> apply_patch(
 	if (!candidate) {
 		return std::unexpected(std::move(candidate).error());
 	}
-	if (auto ok = detail::check_result_node_limit(*candidate, opts); !ok) {
+	if (auto ok = detail::check_patch_result_limits(*candidate, opts); !ok) {
 		return std::unexpected(std::move(ok).error());
 	}
 	for (std::size_t i = 0; i < operations->size(); ++i) {
@@ -753,6 +883,9 @@ std::expected<Document, JsonError> apply_patch(
 				if (!source) {
 					return std::unexpected(std::move(source).error());
 				}
+				if (op.from_text == op.path_text) {
+					break;
+				}
 				auto value = **source;
 				if (auto removed = detail::patch_remove(*candidate, op.from, false, false, i, op.op_text, op.from_text);
 					!removed) {
@@ -781,23 +914,7 @@ std::expected<Document, JsonError> apply_patch(
 				if (!found) {
 					return std::unexpected(std::move(found).error());
 				}
-				auto left_builder = value_builder();
-				auto right_builder = value_builder();
-				if (auto ok = detail::write_patch_value(left_builder, **found); !ok) {
-					return std::unexpected(std::move(ok).error());
-				}
-				if (auto ok = detail::write_patch_value(right_builder, *op.value); !ok) {
-					return std::unexpected(std::move(ok).error());
-				}
-				auto left_doc = std::move(left_builder).finish();
-				auto right_doc = std::move(right_builder).finish();
-				if (!left_doc) {
-					return std::unexpected(std::move(left_doc).error());
-				}
-				if (!right_doc) {
-					return std::unexpected(std::move(right_doc).error());
-				}
-				if (!is_value_equal(left_doc->root(), right_doc->root())) {
+				if (!detail::patch_values_equal(**found, *op.value)) {
 					return std::unexpected(
 						detail::patch_error(
 							JsonIssueCode::patch_test_failed,
@@ -809,7 +926,7 @@ std::expected<Document, JsonError> apply_patch(
 			}
 			break;
 		}
-		if (auto ok = detail::check_result_node_limit(*candidate, opts, i, op.op_text, op.path_text, op.from_text);
+		if (auto ok = detail::check_patch_result_limits(*candidate, opts, i, op.op_text, op.path_text, op.from_text);
 			!ok) {
 			return std::unexpected(std::move(ok).error());
 		}

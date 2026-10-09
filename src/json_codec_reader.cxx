@@ -1040,7 +1040,7 @@ std::expected<void, JsonError> decode_next_object_value_into(
 			}
 			return {};
 		} else {
-			auto ev = r.next_object_value_event_impl<Mode>();
+			auto ev = r.next_object_value_event();
 			if (!ev) {
 				out.reset();
 				return std::unexpected(std::move(ev).error());
@@ -1073,7 +1073,7 @@ std::expected<void, JsonError> decode_next_object_value_into(
 			out = T{std::move(value)};
 			return {};
 		} else {
-			auto ev = r.next_object_value_event_impl<Mode>();
+			auto ev = r.next_object_value_event();
 			if (!ev) {
 				out = T{};
 				return std::unexpected(std::move(ev).error());
@@ -1125,7 +1125,7 @@ std::expected<void, JsonError> decode_next_object_value_into(
 		}
 		return decode_members_from_event_into<Mode, T>(out, r, JsonReader::Event::begin_object, opts, scratch);
 	} else {
-		auto ev = r.next_object_value_event_impl<Mode>();
+		auto ev = r.next_object_value_event();
 		if (!ev) {
 			return std::unexpected(std::move(ev).error());
 		}
@@ -1369,7 +1369,7 @@ template<ParseMode Mode, class Map>
 					out.emplace(std::move(key), std::move(val));
 				}
 			} else {
-				auto ve = r.next_object_value_event_impl<Mode>();
+				auto ve = r.next_object_value_event();
 				if (!ve) {
 					return std::unexpected(std::move(ve).error());
 				}
@@ -1392,7 +1392,7 @@ template<ParseMode Mode, class Map>
 				return std::unexpected(std::move(decoded).error());
 			}
 		} else {
-			auto ve = r.next_object_value_event_impl<Mode>();
+			auto ve = r.next_object_value_event();
 			if (!ve) {
 				return std::unexpected(std::move(ve).error());
 			}

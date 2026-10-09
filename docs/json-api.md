@@ -469,10 +469,18 @@ owning `Document`. `add`, `remove`, `replace`, `move`, `copy`, and `test` are
 supported. Root replacement is allowed through `add`/`replace`; root removal is
 rejected with `patch_remove_document_root`. `max_result_nodes` bounds the
 expanded candidate tree after each operation so small patches cannot amplify
-`copy` operations into unbounded memory growth. Failed operations do not
+`copy` operations into unbounded memory growth. Patch inputs and each candidate
+result also retain the recursion ceiling of 256, returning `nesting_too_deep`
+when exceeded. Failed operations do not
 mutate the input document. Patch diagnostics use `JsonStage::json_patch` and stable
 `JsonIssueCode::patch_*` values, with operation index and pointer text attached
 when available.
+
+`test` compares numbers by their exact decimal value, including exponents beyond
+floating-point range. Object member order is ignored and nested values use the
+same comparison. Moving a value to its existing path succeeds, including the
+root path. `allow_missing_remove` tolerates absent locations; malformed array
+indices and traversal through scalar values still fail.
 
 ---
 
@@ -584,7 +592,9 @@ auto doc = conflux::json::object([](auto& obj) {
 The helpers return `expected<Document, JsonError>`. Ignored insert/append errors
 are captured by the writer and returned by the outer helper. Nested
 `object(...)` and `array(...)` writer callbacks auto-commit when the callback
-returns without a writer error.
+returns without a writer error. Null C-string values return `invalid_value`;
+variadic `make_object` also rejects null C-string member names. Empty strings are
+valid.
 
 ```cpp
 class ObjectWriter {
@@ -766,9 +776,16 @@ multi-value inputs.
 `decode_direct(...)` exposes the reader/scratch path used by typed providers.
 `decode_borrowed(...)` names the view-backed input lifetime explicitly;
 `decode_owned(...)` rejects targets that contain borrowed-view fields such as
-`std::string_view` at compile time. Provider boundaries that copy input reject
-the same borrowed-view target shapes at runtime because the temporary owning DOM
-would otherwise be destroyed before the returned value.
+`std::string_view` at compile time. Detection follows optional/nullable values,
+arrays, vectors, maps, pairs, tuples, and nested `JsonMembers`, including recursive
+member types. Custom codecs with borrowed fields must specialize
+`JsonBorrowedViewFields<T>`. The native provider rejects these targets at runtime
+for either `copy_input` setting because its decode paths do not return retained
+backing storage.
+
+`parse_sax(input, handler, opts)` requires one complete document root. Empty input
+returns `unexpected_eof`; a second root returns `trailing_garbage` before its
+handler callback. Use `JsonReader` directly for event streams with multiple roots.
 
 For direct output, `write_json_direct(out, value, opts)` appends compact JSON to
 an existing string and `dump_direct(value, opts)` returns a new string. The

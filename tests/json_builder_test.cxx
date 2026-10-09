@@ -8,6 +8,24 @@ import conflux.json.native_provider;
 
 using namespace conflux::json;
 
+TEST_CASE(
+	"json: convenience builders reject null C strings before reading them",
+	"[json][builder]") {
+	char const *value = nullptr;
+	auto array = make_array(value);
+	REQUIRE_FALSE(array.has_value());
+	CHECK(array.error().code == JsonIssueCode::invalid_value);
+	auto object = make_object(std::pair{"key", value});
+	REQUIRE_FALSE(object.has_value());
+	CHECK(object.error().code == JsonIssueCode::invalid_value);
+	auto null_key = make_object(std::pair{value, 1});
+	REQUIRE_FALSE(null_key.has_value());
+	CHECK(null_key.error().code == JsonIssueCode::invalid_value);
+	auto empty = make_array(std::string_view{});
+	REQUIRE(empty);
+	CHECK(empty->root().as_array()->element(0)->as_string()->empty());
+}
+
 struct Point {
 	std::int64_t x{};
 	std::int64_t y{};

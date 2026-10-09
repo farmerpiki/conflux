@@ -922,7 +922,7 @@ template<class T, class M>
 	return get<1>(t);
 }
 
-template<class T>
+template<class T, class... Seen>
 struct json_contains_borrowed_view_impl;
 
 template<class Entry>
@@ -940,44 +940,65 @@ struct json_member_entry_value_type<std::tuple<conflux::json::JsonMember<T, M>, 
 template<class Entry>
 using json_member_entry_value_type_t = typename json_member_entry_value_type<std::remove_cvref_t<Entry>>::type;
 
-template<class MembersTuple, std::size_t... Is>
+template<class MembersTuple, class... Seen, std::size_t... Is>
 consteval bool json_member_tuple_contains_borrowed_view(
 	std::index_sequence<Is...>) {
 	return (
 		...
 		|| json_contains_borrowed_view_impl<
-			std::remove_cvref_t<json_member_entry_value_type_t<std::tuple_element_t<Is, MembersTuple>>>>::value);
+			std::remove_cvref_t<json_member_entry_value_type_t<std::tuple_element_t<Is, MembersTuple>>>,
+			Seen...>::value);
 }
 
-template<class T>
+template<class T, class... Seen>
 consteval bool json_members_contain_borrowed_view() {
-	if constexpr (has_members_spec<T>::value) {
+	if constexpr ((std::same_as<T, Seen> || ...)) {
+		return false;
+	} else if constexpr (has_members_spec<T>::value) {
 		using MembersTuple = std::remove_cvref_t<decltype(conflux::json::JsonMembers<T>::members())>;
-		return json_member_tuple_contains_borrowed_view<MembersTuple>(
+		return json_member_tuple_contains_borrowed_view<MembersTuple, T, Seen...>(
 			std::make_index_sequence<std::tuple_size_v<MembersTuple>>{});
 	} else {
 		return false;
 	}
 }
 
-template<class T>
+template<class T, class... Seen>
 struct json_contains_borrowed_view_impl
 	: std::bool_constant<
 		  conflux::json::JsonBorrowedViewFields<std::remove_cvref_t<T>>::value
-		  || json_members_contain_borrowed_view<std::remove_cvref_t<T>>()> {};
-template<>
-struct json_contains_borrowed_view_impl<std::string_view> : std::true_type {};
-template<class T, std::size_t Extent>
-struct json_contains_borrowed_view_impl<std::span<T, Extent>> : std::true_type {};
-template<class T>
-struct json_contains_borrowed_view_impl<std::optional<T>> : json_contains_borrowed_view_impl<std::remove_cvref_t<T>> {};
-template<class T>
-struct json_contains_borrowed_view_impl<Nullable<T>> : json_contains_borrowed_view_impl<std::remove_cvref_t<T>> {};
-template<class T, class Alloc>
-struct json_contains_borrowed_view_impl<std::vector<T, Alloc>>
-	: json_contains_borrowed_view_impl<std::remove_cvref_t<T>> {};
-template<class T, std::size_t N>
-struct json_contains_borrowed_view_impl<std::array<T, N>> : json_contains_borrowed_view_impl<std::remove_cvref_t<T>> {};
+		  || json_members_contain_borrowed_view<std::remove_cvref_t<T>, Seen...>()> {};
+template<class... Seen>
+struct json_contains_borrowed_view_impl<std::string_view, Seen...> : std::true_type {};
+template<class T, std::size_t Extent, class... Seen>
+struct json_contains_borrowed_view_impl<std::span<T, Extent>, Seen...> : std::true_type {};
+template<class T, class... Seen>
+struct json_contains_borrowed_view_impl<std::optional<T>, Seen...>
+	: json_contains_borrowed_view_impl<std::remove_cvref_t<T>, Seen...> {};
+template<class T, class... Seen>
+struct json_contains_borrowed_view_impl<Nullable<T>, Seen...>
+	: json_contains_borrowed_view_impl<std::remove_cvref_t<T>, Seen...> {};
+template<class T, class Alloc, class... Seen>
+struct json_contains_borrowed_view_impl<std::vector<T, Alloc>, Seen...>
+	: json_contains_borrowed_view_impl<std::remove_cvref_t<T>, Seen...> {};
+template<class T, std::size_t N, class... Seen>
+struct json_contains_borrowed_view_impl<std::array<T, N>, Seen...>
+	: json_contains_borrowed_view_impl<std::remove_cvref_t<T>, Seen...> {};
+
+template<class A, class B, class... Seen>
+struct json_contains_borrowed_view_impl<std::pair<A, B>, Seen...>
+	: std::bool_constant<
+		  json_contains_borrowed_view_impl<std::remove_cvref_t<A>, Seen...>::value
+		  || json_contains_borrowed_view_impl<std::remove_cvref_t<B>, Seen...>::value> {};
+template<class... Ts, class... Seen>
+struct json_contains_borrowed_view_impl<std::tuple<Ts...>, Seen...>
+	: std::bool_constant<(json_contains_borrowed_view_impl<std::remove_cvref_t<Ts>, Seen...>::value || ...)> {};
+template<class T, class Compare, class Alloc, class... Seen>
+struct json_contains_borrowed_view_impl<std::map<std::string, T, Compare, Alloc>, Seen...>
+	: json_contains_borrowed_view_impl<std::remove_cvref_t<T>, Seen...> {};
+template<class T, class Hash, class Equal, class Alloc, class... Seen>
+struct json_contains_borrowed_view_impl<std::unordered_map<std::string, T, Hash, Equal, Alloc>, Seen...>
+	: json_contains_borrowed_view_impl<std::remove_cvref_t<T>, Seen...> {};
 
 } // namespace detail
 

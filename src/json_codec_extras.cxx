@@ -180,9 +180,8 @@ std::expected<void, JsonError> write_writable(
 	} else if constexpr (std::same_as<U, std::string>) {
 		return obj.insert_string(name, std::string_view{value});
 	} else if constexpr (std::convertible_to<U, std::string_view>) {
-		std::string_view sv = static_cast<std::string_view>(value);
-		if constexpr (std::same_as<U, char const *> || std::is_pointer_v<U>) {
-			if (sv.data() == nullptr) {
+		if constexpr (std::is_pointer_v<U>) {
+			if (value == nullptr) {
 				return std::unexpected(
 					JsonError{
 						.stage = JsonStage::build,
@@ -191,6 +190,7 @@ std::expected<void, JsonError> write_writable(
 						.message = std::format("null pointer for member '{}'", name)});
 			}
 		}
+		std::string_view sv = static_cast<std::string_view>(value);
 		return obj.insert_string(name, sv);
 	} else if constexpr (std::is_signed_v<U>) {
 		if constexpr (sizeof(U) < sizeof(std::int64_t)) {
@@ -225,9 +225,8 @@ std::expected<void, JsonError> write_writable_arr(
 	} else if constexpr (std::same_as<U, std::string>) {
 		return arr.append_string(std::string_view{value});
 	} else if constexpr (std::convertible_to<U, std::string_view>) {
-		std::string_view sv = static_cast<std::string_view>(value);
-		if constexpr (std::same_as<U, char const *> || std::is_pointer_v<U>) {
-			if (sv.data() == nullptr) {
+		if constexpr (std::is_pointer_v<U>) {
+			if (value == nullptr) {
 				return std::unexpected(
 					JsonError{
 						.stage = JsonStage::build,
@@ -235,6 +234,7 @@ std::expected<void, JsonError> write_writable_arr(
 						.message = "null pointer in array element"});
 			}
 		}
+		std::string_view sv = static_cast<std::string_view>(value);
 		return arr.append_string(sv);
 	} else if constexpr (std::is_signed_v<U>) {
 		if constexpr (sizeof(U) < sizeof(std::int64_t)) {
@@ -274,6 +274,16 @@ export template<class... Pairs>
 	(([&](auto &&p) {
 		 if (!ok) {
 			 return;
+		 }
+		 if constexpr (std::is_pointer_v<std::remove_cvref_t<decltype(std::get<0>(p))>>) {
+			 if (std::get<0>(p) == nullptr) {
+				 ok = false;
+				 first_err = JsonError{
+					 .stage = JsonStage::build,
+					 .code = JsonIssueCode::invalid_value,
+					 .message = "null pointer for object member name"};
+				 return;
+			 }
 		 }
 		 std::string_view const key = static_cast<std::string_view>(std::get<0>(p));
 		 auto res = detail::write_writable(obj, key, std::get<1>(p));
@@ -501,6 +511,8 @@ template<ParseMode Mode, JsonHandler H>
 	using Ev = JsonReader::Event;
 	JsonReader reader{input, opts};
 	JsonDecodeScratch scratch;
+	bool seen_root = false;
+	bool finished_root = false;
 
 	for (;;) {
 		auto ev_or = reader.next_impl<Mode>();
@@ -508,7 +520,22 @@ template<ParseMode Mode, JsonHandler H>
 			return std::unexpected(std::move(ev_or).error());
 		}
 		if (!*ev_or) {
+			if (!seen_root) {
+				return std::unexpected(
+					JsonError{
+						.stage = JsonStage::parse,
+						.code = JsonIssueCode::unexpected_eof,
+						.message = "expected JSON document root"});
+			}
 			break; // EOF
+		}
+		if (finished_root) {
+			return std::unexpected(
+				JsonError{
+					.stage = JsonStage::parse,
+					.code = JsonIssueCode::trailing_garbage,
+					.source = JsonSourceLocation{.offset = reader.value_start_pos()},
+					.message = "trailing JSON value after document root"});
 		}
 
 		Ev ev = **ev_or;
@@ -537,6 +564,8 @@ template<ParseMode Mode, JsonHandler H>
 		if (!res) {
 			return std::unexpected(std::move(res).error());
 		}
+		seen_root = true;
+		finished_root = reader.depth() == 0;
 	}
 	return {};
 }

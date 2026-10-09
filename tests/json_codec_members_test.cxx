@@ -294,6 +294,25 @@ TEST_CASE(
 	CHECK(r.error().member_name == "width");
 }
 
+TEST_CASE(
+	"json: builder encoding supports constrained member metadata",
+	"[json][codec][members]") {
+	ValueBuilder builder;
+	Rect const value{.width = 10, .height = 5};
+	REQUIRE(builder.set(value));
+	auto document = std::move(builder).finish();
+	REQUIRE(document);
+	auto decoded = decode<Rect>(*document);
+	REQUIRE(decoded);
+	CHECK(decoded->width == value.width);
+	CHECK(decoded->height == value.height);
+	auto dumped = document->dump();
+	auto direct = dump_direct(value);
+	REQUIRE(dumped);
+	REQUIRE(direct);
+	CHECK(*dumped == *direct);
+}
+
 struct Inner {
 	std::int64_t val{};
 };
