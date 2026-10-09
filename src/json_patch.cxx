@@ -773,7 +773,10 @@ struct PatchNumber {
 			}
 			auto from = parse_patch_pointer(*from_text, opts, index, *op_text, JsonIssueCode::patch_from_invalid);
 			if (!from) {
-				return std::unexpected(std::move(from).error());
+				auto err = std::move(from).error();
+				err.pointer = std::string{*path_text};
+				err.from_pointer = std::string{*from_text};
+				return std::unexpected(std::move(err));
 			}
 			op.from_text = std::string{*from_text};
 			op.from = std::move(*from);
@@ -881,7 +884,10 @@ std::expected<Document, JsonError> apply_patch(
 			{
 				auto source = detail::find_patch_target(*candidate, op.from, i, op.op_text, op.path_text);
 				if (!source) {
-					return std::unexpected(std::move(source).error());
+					auto err = std::move(source).error();
+					err.pointer = op.path_text;
+					err.from_pointer = op.from_text;
+					return std::unexpected(std::move(err));
 				}
 				if (op.from_text == op.path_text) {
 					break;
@@ -889,11 +895,17 @@ std::expected<Document, JsonError> apply_patch(
 				auto value = **source;
 				if (auto removed = detail::patch_remove(*candidate, op.from, false, false, i, op.op_text, op.from_text);
 					!removed) {
-					return std::unexpected(std::move(removed).error());
+					auto err = std::move(removed).error();
+					err.pointer = op.path_text;
+					err.from_pointer = op.from_text;
+					return std::unexpected(std::move(err));
 				}
 				if (auto ok = detail::patch_add(*candidate, op.path, std::move(value), i, op.op_text, op.path_text);
 					!ok) {
-					return std::unexpected(std::move(ok).error());
+					auto err = std::move(ok).error();
+					err.pointer = op.path_text;
+					err.from_pointer = op.from_text;
+					return std::unexpected(std::move(err));
 				}
 			}
 			break;
@@ -901,10 +913,16 @@ std::expected<Document, JsonError> apply_patch(
 			{
 				auto source = detail::find_patch_target(*candidate, op.from, i, op.op_text, op.path_text);
 				if (!source) {
-					return std::unexpected(std::move(source).error());
+					auto err = std::move(source).error();
+					err.pointer = op.path_text;
+					err.from_pointer = op.from_text;
+					return std::unexpected(std::move(err));
 				}
 				if (auto ok = detail::patch_add(*candidate, op.path, **source, i, op.op_text, op.path_text); !ok) {
-					return std::unexpected(std::move(ok).error());
+					auto err = std::move(ok).error();
+					err.pointer = op.path_text;
+					err.from_pointer = op.from_text;
+					return std::unexpected(std::move(err));
 				}
 			}
 			break;

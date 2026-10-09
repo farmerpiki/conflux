@@ -7,6 +7,33 @@ import conflux.json;
 using namespace conflux::json;
 
 TEST_CASE(
+	"json: patch source errors retain both operation pointers",
+	"[json][patch]") {
+	auto target = parse(R"({"items":[1]})");
+	REQUIRE(target);
+	for (std::string_view operation: {"move", "copy"}) {
+		for (auto const &[from, path]: std::array{
+				 std::pair{     "invalid",   "/destination"},
+				 std::pair{"/bad~2escape",   "/destination"},
+				 std::pair{    "/missing",   "/destination"},
+				 std::pair{    "/items/2",               ""},
+				 std::pair{    "/items/0", "/missing/child"}
+        }) {
+			CAPTURE(operation, from, path);
+			auto patch = parse_copy(std::format(R"([{{"op":"{}","from":"{}","path":"{}"}}])", operation, from, path));
+			REQUIRE(patch);
+			auto result = conflux::json::apply_patch(*target, *patch);
+			REQUIRE_FALSE(result);
+			CHECK(result.error().stage == JsonStage::json_patch);
+			CHECK(result.error().operation_index == 0UZ);
+			CHECK(result.error().operation == operation);
+			CHECK(result.error().pointer == path);
+			CHECK(result.error().from_pointer == from);
+		}
+	}
+}
+
+TEST_CASE(
 	"json: patch rejects builder inputs beyond the recursive depth ceiling",
 	"[json][patch][limits]") {
 	constexpr std::size_t kDepthCeiling = 256;
