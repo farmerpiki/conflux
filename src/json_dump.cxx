@@ -245,7 +245,7 @@ void dump_string(
 // NOLINTEND(readability-magic-numbers)
 
 // NOLINTNEXTLINE(misc-no-recursion)
-void dump_node(
+std::expected<void, JsonError> dump_node(
 	DocumentStorage const &store,
 	std::size_t node_idx,
 	JsonDumpOptions const &opts,
@@ -253,7 +253,14 @@ void dump_node(
 	std::string &out) {
 	if (opts.truncate_depth.has_value() && static_cast<std::size_t>(depth) > *opts.truncate_depth) {
 		out += "null";
-		return;
+		return {};
+	}
+	if (depth > detail::kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::dump,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON dump depth limit exceeded"});
 	}
 	// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-A-index)
 	auto const &n = store.nodes[node_idx];
@@ -289,7 +296,9 @@ void dump_node(
 					}
 					indent(depth + 1);
 					// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-A-index)
-					dump_node(store, store.array_children[n.off + i], opts, depth + 1, out);
+					if (auto ok = dump_node(store, store.array_children[n.off + i], opts, depth + 1, out); !ok) {
+						return ok;
+					}
 				}
 				indent(depth);
 			}
@@ -307,7 +316,7 @@ void dump_node(
 						dump_str(name, out, opts.ascii_only);
 					}
 					out += opts.pretty ? ": " : ":";
-					dump_node(store, m.val_node, opts, depth + 1, out);
+					return dump_node(store, m.val_node, opts, depth + 1, out);
 				};
 				// R3 — only allocate the order V when sorting; the
 				// unsorted path iterates members in source order directly.
@@ -327,7 +336,9 @@ void dump_node(
 						indent(depth + 1);
 						// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-A-index)
 						auto const &m = store.object_members[n.off + order[i].second];
-						dump_member(m, order[i].first);
+						if (auto ok = dump_member(m, order[i].first); !ok) {
+							return ok;
+						}
 					}
 				} else {
 					for (std::size_t i = 0; i < n.len; ++i) {
@@ -337,7 +348,9 @@ void dump_node(
 						indent(depth + 1);
 						// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-A-index)
 						auto const &m = store.object_members[n.off + i];
-						dump_member(m, store.member_name(m));
+						if (auto ok = dump_member(m, store.member_name(m)); !ok) {
+							return ok;
+						}
 					}
 				}
 				indent(depth);
@@ -346,6 +359,7 @@ void dump_node(
 			break;
 		}
 	}
+	return {};
 }
 
 std::expected<std::string, JsonError> Document::dump(
@@ -355,14 +369,18 @@ std::expected<std::string, JsonError> Document::dump(
 	// is roughly 1.05–1.2x the input size for compact corpora and within
 	// 3x for pretty-printed; reserve from string_arena + nodes count.
 	out.reserve(storage_->input_view.size() + storage_->string_arena.size() + 32);
-	dump_node(*storage_, storage_->root_node, opts, 0, out);
+	if (auto ok = dump_node(*storage_, storage_->root_node, opts, 0, out); !ok) {
+		return std::unexpected(std::move(ok).error());
+	}
 	return out;
 }
 std::expected<std::string, JsonError> NodeRef::dump(
 	JsonDumpOptions const &opts) const {
 	std::string out;
 	out.reserve(storage_->input_view.size() + storage_->string_arena.size() + 32);
-	dump_node(*storage_, idx_, opts, 0, out);
+	if (auto ok = dump_node(*storage_, idx_, opts, 0, out); !ok) {
+		return std::unexpected(std::move(ok).error());
+	}
 	return out;
 }
 std::expected<std::string, JsonError> ArenaDocument::dump(
@@ -370,7 +388,9 @@ std::expected<std::string, JsonError> ArenaDocument::dump(
 	check_live();
 	std::string out;
 	out.reserve(storage_->input_view.size() + storage_->string_arena.size() + 32);
-	dump_node(*storage_, storage_->root_node, opts, 0, out);
+	if (auto ok = dump_node(*storage_, storage_->root_node, opts, 0, out); !ok) {
+		return std::unexpected(std::move(ok).error());
+	}
 	return out;
 }
 

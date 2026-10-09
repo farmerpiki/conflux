@@ -9,6 +9,41 @@ import conflux.json.native_provider;
 using namespace conflux::json;
 
 TEST_CASE(
+	"json: abandoned builders roll back committed descendant storage",
+	"[json][builder]") {
+	for (bool object_root: {false, true}) {
+		ValueBuilder builder;
+		auto populate = [](ObjectBuilder &object) {
+			for (std::size_t i = 0; i < 32; ++i) {
+				REQUIRE(object.insert_i64(std::format("discarded-long-member-name-{}", i), 1));
+			}
+		};
+		if (object_root) {
+			auto parent = builder.begin_object();
+			REQUIRE(parent);
+			auto child = parent->insert_object("discarded");
+			REQUIRE(child);
+			populate(*child);
+			std::move(*child).commit();
+		} else {
+			auto parent = builder.begin_array();
+			REQUIRE(parent);
+			auto child = parent->append_object();
+			REQUIRE(child);
+			populate(*child);
+			std::move(*child).commit();
+		}
+		REQUIRE(builder.set_null());
+		auto document = std::move(builder).finish();
+		REQUIRE(document);
+		REQUIRE(document->parse_storage_stats().nodes_size == 1);
+		CHECK(document->parse_storage_stats().object_members_size == 0);
+		REQUIRE(document->warm_member_indices());
+		CHECK(document->root().is_null());
+	}
+}
+
+TEST_CASE(
 	"json: convenience builders reject null C strings before reading them",
 	"[json][builder]") {
 	char const *value = nullptr;

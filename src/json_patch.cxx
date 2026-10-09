@@ -950,13 +950,15 @@ std::expected<Document, JsonError> apply_patch(
 // appending new patch members in patch order.
 namespace detail {
 
-std::expected<void, JsonError> copy_node_into(ValueBuilder &out, NodeRef node);
-std::expected<void, JsonError> copy_node_into(ObjectBuilder &out, std::string_view name, NodeRef node);
-std::expected<void, JsonError> copy_node_into(ArrayBuilder &out, NodeRef node);
-std::expected<void, JsonError> merge_patch_into(ValueBuilder &out, NodeRef target, NodeRef patch);
+std::expected<void, JsonError> copy_node_into(ValueBuilder &out, NodeRef node, std::size_t depth);
 std::expected<void, JsonError>
-merge_patch_into(ObjectBuilder &out, std::string_view name, NodeRef target, NodeRef patch);
-std::expected<void, JsonError> merge_new_patch_member_into(ObjectBuilder &out, std::string_view name, NodeRef patch);
+copy_node_into(ObjectBuilder &out, std::string_view name, NodeRef node, std::size_t depth);
+std::expected<void, JsonError> copy_node_into(ArrayBuilder &out, NodeRef node, std::size_t depth);
+std::expected<void, JsonError> merge_patch_into(ValueBuilder &out, NodeRef target, NodeRef patch, std::size_t depth);
+std::expected<void, JsonError>
+merge_patch_into(ObjectBuilder &out, std::string_view name, NodeRef target, NodeRef patch, std::size_t depth);
+std::expected<void, JsonError>
+merge_new_patch_member_into(ObjectBuilder &out, std::string_view name, NodeRef patch, std::size_t depth);
 
 [[nodiscard]] JsonError merge_patch_wrong_kind(
 	JsonKind actual) {
@@ -970,9 +972,10 @@ std::expected<void, JsonError> merge_new_patch_member_into(ObjectBuilder &out, s
 
 std::expected<void, JsonError> copy_members_into(
 	ObjectBuilder &out,
-	ObjectView obj) {
+	ObjectView obj,
+	std::size_t depth) {
 	for (auto const &[name, value]: obj.members()) {
-		if (auto ok = copy_node_into(out, name, value); !ok) {
+		if (auto ok = copy_node_into(out, name, value, depth + 1); !ok) {
 			return ok;
 		}
 	}
@@ -981,9 +984,10 @@ std::expected<void, JsonError> copy_members_into(
 
 std::expected<void, JsonError> copy_elements_into(
 	ArrayBuilder &out,
-	ArrayView arr) {
+	ArrayView arr,
+	std::size_t depth) {
 	for (auto value: arr.elements()) {
-		if (auto ok = copy_node_into(out, value); !ok) {
+		if (auto ok = copy_node_into(out, value, depth + 1); !ok) {
 			return ok;
 		}
 	}
@@ -992,7 +996,15 @@ std::expected<void, JsonError> copy_elements_into(
 
 std::expected<void, JsonError> copy_node_into(
 	ValueBuilder &out,
-	NodeRef node) {
+	NodeRef node,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::build,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON merge patch depth limit exceeded"});
+	}
 	switch (node.kind()) {
 	case JsonKind::null   : return out.set_null();
 	case JsonKind::boolean: return out.set_bool(*node.as_bool());
@@ -1008,7 +1020,7 @@ std::expected<void, JsonError> copy_node_into(
 			if (!child) {
 				return std::unexpected(std::move(child).error());
 			}
-			if (auto ok = copy_elements_into(*child, *arr); !ok) {
+			if (auto ok = copy_elements_into(*child, *arr, depth); !ok) {
 				return ok;
 			}
 			std::move(*child).commit();
@@ -1024,7 +1036,7 @@ std::expected<void, JsonError> copy_node_into(
 			if (!child) {
 				return std::unexpected(std::move(child).error());
 			}
-			if (auto ok = copy_members_into(*child, *obj); !ok) {
+			if (auto ok = copy_members_into(*child, *obj, depth); !ok) {
 				return ok;
 			}
 			std::move(*child).commit();
@@ -1037,7 +1049,15 @@ std::expected<void, JsonError> copy_node_into(
 std::expected<void, JsonError> copy_node_into(
 	ObjectBuilder &out,
 	std::string_view name,
-	NodeRef node) {
+	NodeRef node,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::build,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON merge patch depth limit exceeded"});
+	}
 	switch (node.kind()) {
 	case JsonKind::null   : return out.insert_null(name);
 	case JsonKind::boolean: return out.insert_bool(name, *node.as_bool());
@@ -1053,7 +1073,7 @@ std::expected<void, JsonError> copy_node_into(
 			if (!child) {
 				return std::unexpected(std::move(child).error());
 			}
-			if (auto ok = copy_elements_into(*child, *arr); !ok) {
+			if (auto ok = copy_elements_into(*child, *arr, depth); !ok) {
 				return ok;
 			}
 			std::move(*child).commit();
@@ -1069,7 +1089,7 @@ std::expected<void, JsonError> copy_node_into(
 			if (!child) {
 				return std::unexpected(std::move(child).error());
 			}
-			if (auto ok = copy_members_into(*child, *obj); !ok) {
+			if (auto ok = copy_members_into(*child, *obj, depth); !ok) {
 				return ok;
 			}
 			std::move(*child).commit();
@@ -1081,7 +1101,15 @@ std::expected<void, JsonError> copy_node_into(
 
 std::expected<void, JsonError> copy_node_into(
 	ArrayBuilder &out,
-	NodeRef node) {
+	NodeRef node,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::build,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON merge patch depth limit exceeded"});
+	}
 	switch (node.kind()) {
 	case JsonKind::null   : return out.append_null();
 	case JsonKind::boolean: return out.append_bool(*node.as_bool());
@@ -1097,7 +1125,7 @@ std::expected<void, JsonError> copy_node_into(
 			if (!child) {
 				return std::unexpected(std::move(child).error());
 			}
-			if (auto ok = copy_elements_into(*child, *arr); !ok) {
+			if (auto ok = copy_elements_into(*child, *arr, depth); !ok) {
 				return ok;
 			}
 			std::move(*child).commit();
@@ -1113,7 +1141,7 @@ std::expected<void, JsonError> copy_node_into(
 			if (!child) {
 				return std::unexpected(std::move(child).error());
 			}
-			if (auto ok = copy_members_into(*child, *obj); !ok) {
+			if (auto ok = copy_members_into(*child, *obj, depth); !ok) {
 				return ok;
 			}
 			std::move(*child).commit();
@@ -1126,12 +1154,13 @@ std::expected<void, JsonError> copy_node_into(
 std::expected<void, JsonError> merge_object_members_into(
 	ObjectBuilder &out,
 	std::optional<ObjectView> target,
-	ObjectView patch) {
+	ObjectView patch,
+	std::size_t depth) {
 	if (target) {
 		for (auto const &[name, target_value]: target->members()) {
 			auto patch_value = patch.find_member(name);
 			if (!patch_value) {
-				if (auto ok = copy_node_into(out, name, target_value); !ok) {
+				if (auto ok = copy_node_into(out, name, target_value, depth + 1); !ok) {
 					return ok;
 				}
 				continue;
@@ -1139,7 +1168,7 @@ std::expected<void, JsonError> merge_object_members_into(
 			if (patch_value->is_null()) {
 				continue;
 			}
-			if (auto ok = merge_patch_into(out, name, target_value, *patch_value); !ok) {
+			if (auto ok = merge_patch_into(out, name, target_value, *patch_value, depth + 1); !ok) {
 				return ok;
 			}
 		}
@@ -1148,7 +1177,7 @@ std::expected<void, JsonError> merge_object_members_into(
 		if (patch_value.is_null() || (target && target->find_member(name))) {
 			continue;
 		}
-		if (auto ok = merge_new_patch_member_into(out, name, patch_value); !ok) {
+		if (auto ok = merge_new_patch_member_into(out, name, patch_value, depth + 1); !ok) {
 			return ok;
 		}
 	}
@@ -1158,9 +1187,17 @@ std::expected<void, JsonError> merge_object_members_into(
 std::expected<void, JsonError> merge_new_patch_member_into(
 	ObjectBuilder &out,
 	std::string_view name,
-	NodeRef patch) {
+	NodeRef patch,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::build,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON merge patch depth limit exceeded"});
+	}
 	if (patch.kind() != JsonKind::object) {
-		return copy_node_into(out, name, patch);
+		return copy_node_into(out, name, patch, depth);
 	}
 	auto patch_obj = patch.as_object();
 	if (!patch_obj) {
@@ -1170,7 +1207,7 @@ std::expected<void, JsonError> merge_new_patch_member_into(
 	if (!child) {
 		return std::unexpected(std::move(child).error());
 	}
-	if (auto ok = merge_object_members_into(*child, std::nullopt, *patch_obj); !ok) {
+	if (auto ok = merge_object_members_into(*child, std::nullopt, *patch_obj, depth); !ok) {
 		return ok;
 	}
 	std::move(*child).commit();
@@ -1180,9 +1217,17 @@ std::expected<void, JsonError> merge_new_patch_member_into(
 std::expected<void, JsonError> merge_patch_into(
 	ValueBuilder &out,
 	NodeRef target,
-	NodeRef patch) {
+	NodeRef patch,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::build,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON merge patch depth limit exceeded"});
+	}
 	if (patch.kind() != JsonKind::object) {
-		return copy_node_into(out, patch);
+		return copy_node_into(out, patch, depth);
 	}
 	auto patch_obj = patch.as_object();
 	if (!patch_obj) {
@@ -1200,7 +1245,7 @@ std::expected<void, JsonError> merge_patch_into(
 	if (!child) {
 		return std::unexpected(std::move(child).error());
 	}
-	if (auto ok = merge_object_members_into(*child, target_obj, *patch_obj); !ok) {
+	if (auto ok = merge_object_members_into(*child, target_obj, *patch_obj, depth); !ok) {
 		return ok;
 	}
 	std::move(*child).commit();
@@ -1211,9 +1256,17 @@ std::expected<void, JsonError> merge_patch_into(
 	ObjectBuilder &out,
 	std::string_view name,
 	NodeRef target,
-	NodeRef patch) {
+	NodeRef patch,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::build,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON merge patch depth limit exceeded"});
+	}
 	if (patch.kind() != JsonKind::object) {
-		return copy_node_into(out, name, patch);
+		return copy_node_into(out, name, patch, depth);
 	}
 	auto patch_obj = patch.as_object();
 	if (!patch_obj) {
@@ -1231,7 +1284,7 @@ std::expected<void, JsonError> merge_patch_into(
 	if (!child) {
 		return std::unexpected(std::move(child).error());
 	}
-	if (auto ok = merge_object_members_into(*child, target_obj, *patch_obj); !ok) {
+	if (auto ok = merge_object_members_into(*child, target_obj, *patch_obj, depth); !ok) {
 		return ok;
 	}
 	std::move(*child).commit();
@@ -1244,7 +1297,7 @@ std::expected<Document, JsonError> merge_patch(
 	NodeRef target,
 	NodeRef patch) {
 	auto out = value_builder();
-	if (auto ok = detail::merge_patch_into(out, target, patch); !ok) {
+	if (auto ok = detail::merge_patch_into(out, target, patch, 0); !ok) {
 		return std::unexpected(std::move(ok).error());
 	}
 	return std::move(out).finish();

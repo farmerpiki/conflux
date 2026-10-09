@@ -142,3 +142,37 @@ TEST_CASE(
 	REQUIRE(d.has_value());
 	CHECK(d->find("    \"k\"") != std::string::npos);
 }
+
+TEST_CASE(
+	"json: dump bounds recursion in builder documents",
+	"[json][dump][limits]") {
+	ValueBuilder builder;
+	auto root = builder.begin_array();
+	REQUIRE(root);
+	std::vector<ArrayBuilder> arrays;
+	arrays.reserve(258);
+	arrays.push_back(std::move(*root));
+	for (std::size_t i = 0; i < 257; ++i) {
+		auto child = arrays.back().append_array();
+		REQUIRE(child);
+		arrays.push_back(std::move(*child));
+	}
+	while (!arrays.empty()) {
+		std::move(arrays.back()).commit();
+		arrays.pop_back();
+	}
+	auto doc = std::move(builder).finish();
+	REQUIRE(doc);
+	for (bool pretty: {false, true}) {
+		auto dumped = doc->dump({.pretty = pretty});
+		REQUIRE_FALSE(dumped);
+		CHECK(dumped.error().stage == JsonStage::dump);
+		CHECK(dumped.error().code == JsonIssueCode::nesting_too_deep);
+		auto subtree = doc->root().dump({.pretty = pretty});
+		REQUIRE_FALSE(subtree);
+		CHECK(subtree.error().code == JsonIssueCode::nesting_too_deep);
+		auto truncated = doc->dump({.pretty = pretty, .truncate_depth = 2});
+		REQUIRE(truncated);
+		CHECK(parse(*truncated).has_value());
+	}
+}

@@ -8,6 +8,25 @@ import conflux.json.native_provider;
 
 using namespace conflux::json;
 
+struct CustomCharTraits : std::char_traits<char> {};
+
+TEST_CASE(
+	"json: string codecs support custom character traits",
+	"[json][codec]") {
+	using String = std::basic_string<char, CustomCharTraits>;
+	auto document = parse(R"("value")");
+	REQUIRE(document);
+	auto decoded = decode<String>(*document);
+	REQUIRE(decoded);
+	CHECK(std::string_view{decoded->data(), decoded->size()} == "value");
+	auto streamed = decode_full<String>(R"("val\u0075e")");
+	REQUIRE(streamed);
+	CHECK(std::string_view{streamed->data(), streamed->size()} == "value");
+	auto direct = dump_direct(*decoded);
+	REQUIRE(direct);
+	CHECK(*direct == R"("value")");
+}
+
 TEST_CASE(
 	"json: decode<bool>",
 	"[json][codec]") {

@@ -205,9 +205,19 @@ namespace detail {
 // Schema validation
 // ---------------------------------------------------------------------------
 
-[[nodiscard]] std::expected<void, JsonError> validate(
+namespace detail {
+
+[[nodiscard]] std::expected<void, JsonError> validate_with_depth(
 	NodeRef root,
-	NodeRef schema) {
+	NodeRef schema,
+	std::size_t depth) {
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::decode,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON schema validation depth limit exceeded"});
+	}
 	auto schema_obj = schema.as_object();
 	if (!schema_obj) {
 		return {};
@@ -240,6 +250,9 @@ namespace detail {
 		}
 		if (expected_type == "boolean") {
 			return root.kind() == JsonKind::boolean;
+		}
+		if (expected_type == "null") {
+			return root.is_null();
 		}
 		if (expected_type == "any") {
 			return true;
@@ -296,9 +309,11 @@ namespace detail {
 				for (auto const &[name, val]: obj.members()) {
 					auto field_schema = props_obj->find_member(name);
 					if (field_schema) {
-						auto r = validate(val, *field_schema);
+						auto r = validate_with_depth(val, *field_schema, depth + 1);
 						if (!r) {
-							auto e = std::move(r).error();
+							JsonPath prefix;
+							prefix.push_member(name);
+							auto e = std::move(r).error().with_prefix(prefix);
 							if (!e.member_name.has_value()) {
 								e.member_name = std::string{name};
 							}
@@ -311,6 +326,13 @@ namespace detail {
 	}
 
 	return {};
+}
+
+}
+[[nodiscard]] std::expected<void, JsonError> validate(
+	NodeRef root,
+	NodeRef schema) {
+	return detail::validate_with_depth(root, schema, 0);
 }
 
 } // namespace conflux::json

@@ -951,7 +951,7 @@ template<ParseMode Mode, class T>
 		}
 		std::string_view const slice = r.input().substr(start, r.pos() - start);
 		return conflux::json::parse(slice, r.parse_options());
-	} else if constexpr (has_members_spec<T>::value) {
+	} else if constexpr (has_members_spec<T>::value && !has_codec_spec<T>::value) {
 		T result{};
 		if (auto ok = decode_members_from_event_into<Mode, T>(result, r, ev, opts, scratch); !ok) {
 			return std::unexpected(std::move(ok).error());
@@ -986,7 +986,7 @@ template<ParseMode Mode, class T>
 	JsonReader::Event ev,
 	JsonDecodeOptions const &opts,
 	JsonDecodeScratch *scratch) {
-	if constexpr (has_members_spec<T>::value) {
+	if constexpr (has_members_spec<T>::value && !has_codec_spec<T>::value) {
 		return decode_members_from_event_into<Mode, T>(out, r, ev, opts, scratch);
 	} else {
 		auto decoded = decode_from_event<Mode, T>(r, ev, opts, scratch);
@@ -1118,7 +1118,7 @@ std::expected<void, JsonError> decode_next_object_value_into(
 			return std::unexpected(std::move(opened).error());
 		}
 		return decode_map_from_reader_into<Mode>(out, r, opts, scratch);
-	} else if constexpr (has_members_spec<T>::value) {
+	} else if constexpr (has_members_spec<T>::value && !has_codec_spec<T>::value) {
 		auto opened = r.next_object_object_value_impl<Mode>();
 		if (!opened) {
 			return std::unexpected(std::move(opened).error());
@@ -1476,6 +1476,9 @@ std::expected<void, JsonError> decode_members_from_event_into(
 	JsonReader::Event ev,
 	JsonDecodeOptions const &opts,
 	JsonDecodeScratch *scratch) {
+	if (auto duplicate = json_members_duplicate_name<T>(); duplicate) {
+		return std::unexpected(duplicate_member_error(JsonStage::decode, *duplicate));
+	}
 	using Ev = JsonReader::Event;
 	if (ev != Ev::begin_object) {
 		return std::unexpected(

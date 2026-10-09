@@ -57,6 +57,137 @@ struct conflux::json::JsonCodec<Color> {
 	static constexpr std::string_view type_name() { return "Color"; }
 };
 
+struct CodecArray {
+	std::vector<std::int64_t> values;
+};
+
+template<>
+struct conflux::json::JsonMembers<CodecArray> {
+	static constexpr auto members() { return std::tuple{json_member("values", &CodecArray::values)}; }
+};
+
+template<>
+struct conflux::json::JsonCodec<CodecArray> {
+	static std::expected<CodecArray, JsonError> decode(
+		NodeRef node) {
+		return JsonCodec<std::vector<std::int64_t>>::decode(node).transform(
+			[](auto values) { return CodecArray{.values = std::move(values)}; });
+	}
+	static std::expected<void, JsonError> encode(
+		ValueBuilder &builder,
+		CodecArray const &value) {
+		return builder.set(value.values);
+	}
+};
+
+TEST_CASE(
+	"json: direct output honors custom codecs over member metadata",
+	"[json][codec][dump]") {
+	CodecArray const value{
+		.values = {1, 2}
+    };
+	auto direct = dump_direct(value);
+	REQUIRE(direct);
+	CHECK(*direct == "[1,2]");
+	auto native = conflux::json::boundary::NativeJsonProvider::dump_json(value);
+	REQUIRE(native);
+	CHECK(*native == "[1,2]");
+	for (bool copy: {false, true}) {
+		auto decoded =
+			conflux::json::boundary::NativeJsonProvider::decode_json<CodecArray>("[1,2]", {.copy_input = copy});
+		REQUIRE(decoded);
+		CHECK(decoded->values == value.values);
+	}
+	auto nested = decode_full<std::map<std::string, CodecArray>>(R"({"array":[1,2]})");
+	REQUIRE(nested);
+	CHECK(nested->at("array").values == value.values);
+}
+
+TEST_CASE(
+	"json: direct output preserves truncation and nested codec indentation",
+	"[json][codec][dump]") {
+	std::vector<CodecArray> const value{{.values = {1, 2}}, {.values = {3}}};
+	ValueBuilder builder;
+	REQUIRE(builder.set(value));
+	auto document = std::move(builder).finish();
+	REQUIRE(document);
+	for (bool pretty: {false, true}) {
+		for (char indent_char: {' ', '\t', '\n'}) {
+			for (auto depth:
+				 {std::optional<std::size_t>{},
+				  std::optional<std::size_t>{0},
+				  std::optional<std::size_t>{1},
+				  std::optional<std::size_t>{2}}) {
+				JsonDumpOptions const options{.pretty = pretty, .indent_char = indent_char, .truncate_depth = depth};
+				auto expected = document->dump(options);
+				auto direct = dump_direct(value, options);
+				REQUIRE(expected);
+				REQUIRE(direct);
+				CHECK(*direct == *expected);
+				std::string streamed;
+				REQUIRE(write_json_direct_to(value, options, [&](std::string_view part) { streamed += part; }));
+				CHECK(streamed == *expected);
+			}
+		}
+	}
+	std::vector<std::vector<std::int64_t>> const builtin{
+		{1, 2}
+    };
+	auto truncated = dump_direct(builtin, {.truncate_depth = 0});
+	REQUIRE(truncated);
+	CHECK(*truncated == "[null]");
+}
+
+struct DuplicateMemberNames {
+	std::optional<std::int64_t> first{1};
+	std::optional<std::int64_t> second{2};
+};
+
+template<>
+struct conflux::json::JsonMembers<DuplicateMemberNames> {
+	static constexpr auto members() {
+		return std::tuple{
+			json_member("same", &DuplicateMemberNames::first),
+			json_member("same", &DuplicateMemberNames::second)};
+	}
+};
+
+TEST_CASE(
+	"json: direct output rejects duplicate member metadata",
+	"[json][codec][dump]") {
+	auto result = dump_direct(DuplicateMemberNames{});
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error().code == JsonIssueCode::duplicate_member);
+}
+
+TEST_CASE(
+	"json: decoders reject duplicate member metadata consistently",
+	"[json][codec]") {
+	for (bool copy: {false, true}) {
+		auto result = conflux::json::boundary::NativeJsonProvider::decode_json<DuplicateMemberNames>(
+			R"({"same":1})",
+			{.copy_input = copy});
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().code == conflux::json::boundary::ErrorCode::duplicate_member);
+	}
+}
+
+TEST_CASE(
+	"json: sorted native streaming emits one complete document",
+	"[json][codec][dump]") {
+	std::vector<std::map<std::string, std::int64_t>> const value{
+		{{"b", 1}, {"a", 2}}
+    };
+	std::string output;
+	auto result = conflux::json::boundary::NativeJsonProvider::write_json(
+		value,
+		{.sort_object_keys = true},
+		[&](std::string_view part) { output += part; });
+	REQUIRE(result);
+	CHECK(output == R"([{"a":2,"b":1}])");
+	CHECK(parse(output).has_value());
+}
+
 TEST_CASE(
 	"json: ValueBuilder::set<T> encodes via codec",
 	"[json][builder][codec]") {
@@ -184,4 +315,75 @@ TEST_CASE(
 	REQUIRE(r->size() == 2UZ);
 	CHECK((*r)[0] == 10LL);
 	CHECK((*r)[1] == 20LL);
+}
+
+struct RecursiveTree {
+	std::vector<RecursiveTree> children;
+};
+template<>
+struct conflux::json::JsonMembers<RecursiveTree> {
+	static constexpr auto members() { return std::tuple{json_member("children", &RecursiveTree::children)}; }
+};
+TEST_CASE(
+	"json: typed output bounds recursive member encoding",
+	"[json][codec][limits]") {
+	RecursiveTree tree;
+	auto *leaf = &tree;
+	for (std::size_t i = 0; i < 130; ++i) {
+		leaf->children.emplace_back();
+		leaf = &leaf->children.back();
+	}
+	auto dumped = dump_direct(tree);
+	REQUIRE_FALSE(dumped);
+	CHECK(dumped.error().code == JsonIssueCode::nesting_too_deep);
+	auto truncated = dump_direct(tree, {.truncate_depth = 2});
+	REQUIRE(truncated);
+	CHECK(parse(*truncated).has_value());
+	ValueBuilder builder;
+	auto encoded = builder.set(tree);
+	REQUIRE_FALSE(encoded);
+	CHECK(encoded.error().code == JsonIssueCode::nesting_too_deep);
+	REQUIRE(builder.set_null());
+	auto recovered = std::move(builder).finish();
+	REQUIRE(recovered);
+	CHECK(recovered->root().is_null());
+}
+
+TEST_CASE(
+	"json: DOM member decoding bounds recursion in builder documents",
+	"[json][codec][limits]") {
+	ValueBuilder builder;
+	auto root = builder.begin_object();
+	REQUIRE(root);
+	std::vector<ObjectBuilder> objects;
+	std::vector<ArrayBuilder> arrays;
+	objects.reserve(132);
+	arrays.reserve(132);
+	objects.push_back(std::move(*root));
+	for (std::size_t i = 0; i < 131; ++i) {
+		auto children = objects.back().insert_array("children");
+		REQUIRE(children);
+		arrays.push_back(std::move(*children));
+		auto child = arrays.back().append_object();
+		REQUIRE(child);
+		objects.push_back(std::move(*child));
+	}
+	auto empty = objects.back().insert_array("children");
+	REQUIRE(empty);
+	std::move(*empty).commit();
+	while (!arrays.empty()) {
+		std::move(objects.back()).commit();
+		objects.pop_back();
+		std::move(arrays.back()).commit();
+		arrays.pop_back();
+	}
+	std::move(objects.back()).commit();
+	auto doc = std::move(builder).finish();
+	REQUIRE(doc);
+	auto decoded = decode<RecursiveTree>(*doc);
+	REQUIRE_FALSE(decoded);
+	CHECK(decoded.error().code == JsonIssueCode::nesting_too_deep);
+	auto shallow = parse(R"({"children":[]})");
+	REQUIRE(shallow);
+	CHECK(decode<std::optional<RecursiveTree>>(*shallow).has_value());
 }

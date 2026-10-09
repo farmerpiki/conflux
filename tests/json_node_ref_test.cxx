@@ -101,3 +101,37 @@ TEST_CASE(
 	REQUIRE(db.has_value());
 	CHECK(is_value_equal_exact(da->root(), db->root()));
 }
+
+TEST_CASE(
+	"json: equality traverses deep builder documents without stack recursion",
+	"[json][dom][limits]") {
+	auto make_deep = [](bool leaf) {
+		ValueBuilder builder;
+		auto root = builder.begin_array();
+		REQUIRE(root);
+		std::vector<ArrayBuilder> arrays;
+		arrays.reserve(6001);
+		arrays.push_back(std::move(*root));
+		for (std::size_t i = 0; i < 6000; ++i) {
+			auto child = arrays.back().append_array();
+			REQUIRE(child);
+			arrays.push_back(std::move(*child));
+		}
+		REQUIRE(arrays.back().append_bool(leaf));
+		while (!arrays.empty()) {
+			std::move(arrays.back()).commit();
+			arrays.pop_back();
+		}
+		return std::move(builder).finish();
+	};
+	auto a = make_deep(true);
+	auto b = make_deep(true);
+	auto c = make_deep(false);
+	REQUIRE(a);
+	REQUIRE(b);
+	REQUIRE(c);
+	CHECK(is_value_equal(a->root(), b->root()));
+	CHECK(is_value_equal_exact(a->root(), b->root()));
+	CHECK_FALSE(is_value_equal(a->root(), c->root()));
+	CHECK_FALSE(is_value_equal_exact(a->root(), c->root()));
+}

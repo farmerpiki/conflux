@@ -322,6 +322,62 @@ struct conflux::json::JsonMembers<Inner> {
 	static constexpr auto members() { return std::tuple{conflux::json::json_member("val", &Inner::val)}; }
 };
 
+template<class T>
+struct MemberContainer {
+	T value{};
+};
+
+template<class T>
+struct conflux::json::JsonMembers<MemberContainer<T>> {
+	static constexpr auto members() { return std::tuple{json_member("value", &MemberContainer<T>::value)}; }
+};
+
+TEST_CASE(
+	"json: DOM containers forward unknown member options",
+	"[json][codec][members]") {
+	auto check = []<class T>(std::string_view input) {
+		auto document = parse(input);
+		REQUIRE(document);
+		auto result = decode<MemberContainer<T>>(*document, {.unknown_members = UnknownMemberPolicy::ignore});
+		REQUIRE(result);
+		CHECK_FALSE(decode<MemberContainer<T>>(*document).has_value());
+		CHECK(decode_full<MemberContainer<T>>(input, {}, {.unknown_members = UnknownMemberPolicy::ignore}).has_value());
+	};
+	check.operator ()<std::optional<Inner>>(R"({"value":{"val":1,"extra":2}})");
+	check.operator ()<Nullable<Inner>>(R"({"value":{"val":1,"extra":2}})");
+	check.operator ()<std::vector<Inner>>(R"({"value":[{"val":1,"extra":2}]})");
+	check.operator ()<std::array<Inner, 1>>(R"({"value":[{"val":1,"extra":2}]})");
+	check.operator ()<std::pair<std::int64_t, Inner>>(R"({"value":[0,{"val":1,"extra":2}]})");
+	check.operator ()<std::tuple<std::int64_t, Inner>>(R"({"value":[0,{"val":1,"extra":2}]})");
+	check.operator ()<std::map<std::string, Inner>>(R"({"value":{"item":{"val":1,"extra":2}}})");
+	check.operator ()<std::unordered_map<std::string, Inner>>(R"({"value":{"item":{"val":1,"extra":2}}})");
+}
+
+TEST_CASE(
+	"json: DOM container errors retain their complete member path",
+	"[json][codec][members]") {
+	auto check = []<class T>(std::string_view input, std::string_view path) {
+		auto document = parse(input);
+		REQUIRE(document);
+		auto result = decode<MemberContainer<T>>(*document);
+		REQUIRE_FALSE(result.has_value());
+		CHECK(result.error().path.to_pointer() == path);
+	};
+	check.operator ()<std::optional<Inner>>(R"({"value":{"val":"bad"}})", "/value/val");
+	check.operator ()<std::vector<Inner>>(R"({"value":[{"val":"bad"}]})", "/value/0/val");
+	check.operator ()<std::map<std::string, Inner>>(R"({"value":{"a/b~c":{"val":"bad"}}})", "/value/a~1b~0c/val");
+}
+
+TEST_CASE(
+	"json: DOM member constraint errors identify the constrained field",
+	"[json][codec][members]") {
+	auto document = parse(R"({"width":0,"height":1})");
+	REQUIRE(document);
+	auto result = decode<Rect>(*document);
+	REQUIRE_FALSE(result.has_value());
+	CHECK(result.error().path.to_pointer() == "/width");
+}
+
 struct Outer {
 	Inner inner{};
 };
@@ -357,4 +413,14 @@ TEST_CASE(
 	CHECK(err.member_name == "val");
 	REQUIRE(err.path.size() == 1UZ);
 	CHECK(get<JsonPathMember>(err.path.segment(0)).name == "inner");
+}
+
+TEST_CASE(
+	"json: DOM error paths exclude successfully decoded siblings",
+	"[json][codec][members]") {
+	auto doc = parse(R"({"width":1,"height":false})");
+	REQUIRE(doc);
+	auto result = decode<Rect>(*doc);
+	REQUIRE_FALSE(result);
+	CHECK(result.error().path.to_pointer() == "/height");
 }

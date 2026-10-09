@@ -345,6 +345,9 @@ std::expected<void, JsonError> direct_write_members(
 	T const &value,
 	JsonDumpOptions const &opts,
 	unsigned depth) {
+	if (auto duplicate = json_members_duplicate_name<T>(); duplicate) {
+		return std::unexpected(duplicate_member_error(JsonStage::dump, *duplicate));
+	}
 	if (opts.sort_object_keys) {
 		return std::unexpected(
 			JsonError{
@@ -400,11 +403,22 @@ std::expected<void, JsonError> direct_write_value(
 	JsonDumpOptions const &opts,
 	unsigned depth) {
 	using Raw = std::remove_cvref_t<T>;
+	if (opts.truncate_depth && static_cast<std::size_t>(depth) > *opts.truncate_depth) {
+		out += "null";
+		return {};
+	}
+	if (depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::dump,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON direct encoding depth limit exceeded"});
+	}
 	if constexpr (std::same_as<Raw, bool>) {
 		out += value ? "true" : "false";
 		return {};
-	} else if constexpr (std::same_as<Raw, std::string>) {
-		direct_dump_string(out, value, opts.ascii_only);
+	} else if constexpr (is_basic_string_of_char_v<Raw>) {
+		direct_dump_string(out, std::string_view{value.data(), value.size()}, opts.ascii_only);
 		return {};
 	} else if constexpr (std::same_as<Raw, std::string_view>) {
 		direct_dump_string(out, value, opts.ascii_only);
@@ -450,7 +464,7 @@ std::expected<void, JsonError> direct_write_value(
 		return direct_write_tuple_like(out, value, opts, depth);
 	} else if constexpr (is_map_type_v<Raw> || is_unordered_map_type_v<Raw>) {
 		return direct_write_map_like(out, value, opts, depth);
-	} else if constexpr (has_members_spec<Raw>::value) {
+	} else if constexpr (has_members_spec<Raw>::value && !has_codec_spec<Raw>::value) {
 		return direct_write_members(out, value, opts, depth);
 	} else if constexpr (has_codec_spec<Raw>::value) {
 		auto builder = value_builder();
@@ -462,11 +476,29 @@ std::expected<void, JsonError> direct_write_value(
 		if (!doc) {
 			return std::unexpected(std::move(doc).error());
 		}
-		auto dumped = doc->dump(opts);
+		auto relative_opts = opts;
+		if (relative_opts.truncate_depth) {
+			*relative_opts.truncate_depth -= depth;
+		}
+		auto dumped = doc->dump(relative_opts);
 		if (!dumped) {
 			return std::unexpected(std::move(dumped).error());
 		}
-		out.append(*dumped);
+		std::size_t start = 0;
+		if (opts.pretty && depth != 0) {
+			for (std::size_t end = dumped->find('\n'); end != std::string::npos; end = dumped->find('\n', start)) {
+				++end;
+				if (opts.indent_char == '\n') {
+					while (end < dumped->size() && (*dumped)[end] == '\n') {
+						++end;
+					}
+				}
+				out.append(dumped->data() + start, end - start);
+				out.append(static_cast<std::size_t>(depth) * opts.indent, opts.indent_char);
+				start = end;
+			}
+		}
+		out.append(dumped->data() + start, dumped->size() - start);
 		return {};
 	} else {
 		static_assert(!std::same_as<Raw, Raw>, "No direct JSON writer support for type");

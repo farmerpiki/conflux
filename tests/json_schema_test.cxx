@@ -22,6 +22,41 @@ struct conflux::json::JsonMembers<Point> {
 	static constexpr std::string_view type_name() { return "Point"; }
 };
 
+struct ContainerMetadata {
+	std::pair<std::int64_t, std::string> pair;
+	std::tuple<std::int64_t, bool> tuple;
+	std::nullopt_t null = std::nullopt;
+};
+
+template<>
+struct conflux::json::JsonMembers<ContainerMetadata> {
+	static constexpr auto members() {
+		return std::tuple{
+			json_member("pair", &ContainerMetadata::pair),
+			json_member("tuple", &ContainerMetadata::tuple),
+			json_member("null", &ContainerMetadata::null)};
+	}
+};
+
+TEST_CASE(
+	"json: generated schemas recognize tuple pair and null fields",
+	"[json][schema]") {
+	auto schema = schema_for<ContainerMetadata>();
+	REQUIRE(schema);
+	auto document = parse(R"({"pair":[1,"x"],"tuple":[1,true],"null":null})");
+	REQUIRE(document);
+	CHECK(decode<ContainerMetadata>(*document).has_value());
+	CHECK(validate(document->root(), schema->root()).has_value());
+	for (std::string_view input:
+		 {R"({"pair":{},"tuple":[1,true],"null":null})",
+		  R"({"pair":[1,"x"],"tuple":{},"null":null})",
+		  R"({"pair":[1,"x"],"tuple":[1,true],"null":1})"}) {
+		auto invalid = parse(input);
+		REQUIRE(invalid);
+		CHECK_FALSE(validate(invalid->root(), schema->root()).has_value());
+	}
+}
+
 struct Config {
 	std::int64_t required_field{};
 	std::optional<std::int64_t> optional_field{};
@@ -235,4 +270,61 @@ TEST_CASE(
 	REQUIRE_FALSE(result.has_value());
 	CHECK(result.error().code == JsonIssueCode::wrong_kind);
 	CHECK(result.error().member_name == "x");
+}
+
+TEST_CASE(
+	"json: schema errors retain nested property paths",
+	"[json][schema]") {
+	auto schema = parse(
+		R"({"type":"object","properties":{"parent":{"type":"object","required":["child"],"properties":{"child":{"type":"string"}}}}})");
+	REQUIRE(schema);
+	for (auto const &[input, path]: std::array{
+			 std::pair{R"({"parent":{"child":false}})", "/parent/child"},
+			 std::pair{             R"({"parent":{}})",       "/parent"}
+    }) {
+		auto doc = parse(input);
+		REQUIRE(doc);
+		auto result = validate(doc->root(), schema->root());
+		REQUIRE_FALSE(result);
+		CHECK(result.error().path.to_pointer() == path);
+		CHECK(result.error().member_name == "child");
+	}
+}
+TEST_CASE(
+	"json: schema validation bounds recursion in builder documents",
+	"[json][schema][limits]") {
+	auto make_deep = [](bool schema) {
+		ValueBuilder builder;
+		auto root = builder.begin_object();
+		REQUIRE(root);
+		std::vector<ObjectBuilder> objects;
+		objects.reserve(520);
+		objects.push_back(std::move(*root));
+		for (std::size_t i = 0; i < 257; ++i) {
+			if (schema) {
+				REQUIRE(objects.back().insert_string("type", "object"));
+				auto props = objects.back().insert_object("properties");
+				REQUIRE(props);
+				objects.push_back(std::move(*props));
+			}
+			auto child = objects.back().insert_object("child");
+			REQUIRE(child);
+			objects.push_back(std::move(*child));
+		}
+		if (schema) {
+			REQUIRE(objects.back().insert_string("type", "object"));
+		}
+		while (!objects.empty()) {
+			std::move(objects.back()).commit();
+			objects.pop_back();
+		}
+		return std::move(builder).finish();
+	};
+	auto doc = make_deep(false);
+	auto schema = make_deep(true);
+	REQUIRE(doc);
+	REQUIRE(schema);
+	auto result = validate(doc->root(), schema->root());
+	REQUIRE_FALSE(result);
+	CHECK(result.error().code == JsonIssueCode::nesting_too_deep);
 }

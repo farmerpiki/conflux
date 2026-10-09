@@ -31,8 +31,10 @@ constexpr std::string_view json_type_name() noexcept {
 		return "number";
 	} else if constexpr (is_basic_string_of_char_v<Raw> || std::same_as<Raw, std::string_view>) {
 		return "string";
-	} else if constexpr (is_vector_of_v<Raw> || is_std_array_v<Raw>) {
+	} else if constexpr (is_vector_of_v<Raw> || is_std_array_v<Raw> || is_pair_v<Raw> || is_tuple_of_v<Raw>) {
 		return "array";
+	} else if constexpr (std::same_as<Raw, std::nullopt_t>) {
+		return "null";
 	} else if constexpr (is_map_type_v<Raw> || is_unordered_map_type_v<Raw>) {
 		return "object";
 	} else if constexpr (has_codec_spec<Raw>::value || has_members_spec<Raw>::value) {

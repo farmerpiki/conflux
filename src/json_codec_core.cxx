@@ -276,6 +276,7 @@ struct BuilderState {
 	bool root_set{false};
 	std::size_t root_node{};
 	bool child_active{false}; // true when any descendant of ValueBuilder is open
+	std::size_t encoding_base_depth{};
 	std::size_t active_depth{}; // depth of the innermost currently-active builder
 	// 1 = direct child of ValueBuilder, 2 = grandchild, etc.
 };
@@ -308,6 +309,10 @@ struct ChildFrame {
 	BuilderState *state{};
 	bool committed{};
 	ParentSlot parent; // parent.arena_start is the rollback point for string_arena
+	std::size_t nodes_start{};
+	std::size_t array_children_start{};
+	std::size_t object_members_start{};
+	std::size_t external_ptrs_start{};
 	std::vector<std::size_t> local_children; // staged A child node indices (A builders only)
 	std::vector<MemberEntry> local_members; // staged object members (object builders only)
 	std::vector<char const *>
@@ -360,6 +365,10 @@ export class ObjectBuilder {
 			  .kind = ChildFrame::Kind::object,
 			  .state = st,
 			  .parent = parent,
+			  .nodes_start = st->store.nodes.size(),
+			  .array_children_start = st->store.array_children.size(),
+			  .object_members_start = st->store.object_members.size(),
+			  .external_ptrs_start = st->store.external_ptrs_.size(),
 			  .local_children = {},
 			  .local_members = {},
 			  .local_external_ptrs_ = {},
@@ -409,6 +418,10 @@ export class ArrayBuilder {
 			  .kind = ChildFrame::Kind::A,
 			  .state = st,
 			  .parent = parent,
+			  .nodes_start = st->store.nodes.size(),
+			  .array_children_start = st->store.array_children.size(),
+			  .object_members_start = st->store.object_members.size(),
+			  .external_ptrs_start = st->store.external_ptrs_.size(),
 			  .local_children = {},
 			  .local_members = {},
 			  .local_external_ptrs_ = {},
@@ -742,16 +755,26 @@ template<class T>
 std::expected<std::size_t, JsonError> encode_into(
 	BuilderState *st,
 	T const &value) {
+	if (st->encoding_base_depth + st->active_depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::build,
+				.code = JsonIssueCode::nesting_too_deep,
+				.message = "JSON encoding depth limit exceeded"});
+	}
+	std::size_t const base_depth_saved = st->encoding_base_depth;
 	std::size_t const nodes_saved = st->store.nodes.size();
 	std::size_t const arena_saved = st->built_input.size();
 	std::size_t const arr_saved = st->store.array_children.size();
 	std::size_t const obj_saved = st->store.object_members.size();
+	std::size_t const external_saved = st->store.external_ptrs_.size();
 	bool const root_set_saved = st->root_set;
 	bool const child_active_saved = st->child_active;
 	std::size_t const active_depth_saved = st->active_depth;
 
 	st->root_set = false;
 	st->child_active = false;
+	st->encoding_base_depth += active_depth_saved;
 	st->active_depth = 0;
 	ValueBuilder vb{st};
 	auto ok = encode_dispatch<T>(vb, value);
@@ -760,15 +783,18 @@ std::expected<std::size_t, JsonError> encode_into(
 		st->built_input.resize(arena_saved);
 		st->store.array_children.resize(arr_saved);
 		st->store.object_members.resize(obj_saved);
+		st->store.external_ptrs_.resize(external_saved);
 		st->root_set = root_set_saved;
 		st->child_active = child_active_saved;
 		st->active_depth = active_depth_saved;
+		st->encoding_base_depth = base_depth_saved;
 		return std::unexpected(std::move(ok).error());
 	}
 	std::size_t const node_idx = st->root_node;
 	st->root_set = root_set_saved;
 	st->child_active = child_active_saved;
 	st->active_depth = active_depth_saved;
+	st->encoding_base_depth = base_depth_saved;
 	return node_idx;
 }
 
@@ -920,6 +946,23 @@ template<class T, class M>
 [[nodiscard]] constexpr conflux::json::JsonConstraintFn<M> jm_constraint(
 	std::tuple<conflux::json::JsonMember<T, M>, conflux::json::JsonConstraintFn<M>> const &t) noexcept {
 	return get<1>(t);
+}
+
+template<class T>
+[[nodiscard]] constexpr std::optional<std::string_view> json_members_duplicate_name() {
+	auto const members = conflux::json::JsonMembers<T>::members();
+	using MembersTuple = std::remove_cvref_t<decltype(members)>;
+	std::array<std::string_view, std::tuple_size_v<MembersTuple>> names{};
+	std::size_t next = 0;
+	apply([&](auto const &...entries) { ((names[next++] = jm_member(entries).name), ...); }, members);
+	for (std::size_t i = 1; i < names.size(); ++i) {
+		for (std::size_t j = 0; j < i; ++j) {
+			if (names[i] == names[j]) {
+				return names[i];
+			}
+		}
+	}
+	return std::nullopt;
 }
 
 template<class T, class... Seen>
@@ -1191,7 +1234,7 @@ struct JsonCodec<std::basic_string<char, Traits, Alloc>> {
 		if (!sv) {
 			return std::unexpected(std::move(sv).error());
 		}
-		return String{*sv};
+		return String{sv->data(), sv->size()};
 	}
 	static std::expected<void, JsonError> encode(
 		ValueBuilder &b,
@@ -1238,10 +1281,11 @@ struct JsonCodec<std::nullopt_t> {
 template<class T>
 struct JsonCodec<std::optional<T>> {
 	static std::expected<std::optional<T>, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		if (n.is_null()) {
 			if constexpr (detail::is_nullable_type<T>::value) {
-				auto v = conflux::json::decode<T>(n);
+				auto v = conflux::json::decode<T>(n, opts);
 				if (!v) {
 					return std::unexpected(std::move(v).error());
 				}
@@ -1249,7 +1293,7 @@ struct JsonCodec<std::optional<T>> {
 			}
 			return std::optional<T>{};
 		}
-		auto v = conflux::json::decode<T>(n);
+		auto v = conflux::json::decode<T>(n, opts);
 		if (!v) {
 			return std::unexpected(std::move(v).error());
 		}
@@ -1268,11 +1312,12 @@ struct JsonCodec<std::optional<T>> {
 template<class T>
 struct JsonCodec<Nullable<T>> {
 	static std::expected<Nullable<T>, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		if (n.is_null()) {
 			return Nullable<T>{};
 		}
-		auto v = conflux::json::decode<T>(n);
+		auto v = conflux::json::decode<T>(n, opts);
 		if (!v) {
 			return std::unexpected(std::move(v).error());
 		}
@@ -1292,7 +1337,8 @@ namespace detail {
 
 template<class Vec>
 std::expected<Vec, JsonError> decode_array_elements(
-	ArrayView const &arr) {
+	ArrayView const &arr,
+	JsonDecodeOptions const &opts) {
 	using T = typename Vec::value_type;
 	Vec result;
 	result.reserve(arr.size());
@@ -1301,7 +1347,7 @@ std::expected<Vec, JsonError> decode_array_elements(
 		if (!elem) {
 			return std::unexpected(std::move(elem).error());
 		}
-		auto v = conflux::json::decode<T>(*elem);
+		auto v = conflux::json::decode<T>(*elem, opts);
 		if (!v) {
 			JsonPath prefix;
 			prefix.push_index(i);
@@ -1318,12 +1364,13 @@ struct JsonCodec<std::vector<T, Alloc>> {
 	using Vec = std::vector<T, Alloc>;
 
 	static std::expected<Vec, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		auto arr = n.as_array();
 		if (!arr) {
 			return std::unexpected(std::move(arr).error());
 		}
-		return detail::decode_array_elements<Vec>(*arr);
+		return detail::decode_array_elements<Vec>(*arr, opts);
 	}
 	static std::expected<void, JsonError> encode(
 		ValueBuilder &b,
@@ -1346,7 +1393,8 @@ struct JsonCodec<std::vector<T, Alloc>> {
 template<class T, std::size_t N>
 struct JsonCodec<std::array<T, N>> {
 	static std::expected<std::array<T, N>, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		auto arr = n.as_array();
 		if (!arr) {
 			return std::unexpected(std::move(arr).error());
@@ -1366,7 +1414,7 @@ struct JsonCodec<std::array<T, N>> {
 			if (!elem) {
 				return std::unexpected(std::move(elem).error());
 			}
-			auto v = conflux::json::decode<T>(*elem);
+			auto v = conflux::json::decode<T>(*elem, opts);
 			if (!v) {
 				JsonPath prefix;
 				prefix.push_index(i);
@@ -1399,7 +1447,8 @@ struct JsonCodec<std::array<T, N>> {
 template<class A, class B>
 struct JsonCodec<std::pair<A, B>> {
 	static std::expected<std::pair<A, B>, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		auto arr = n.as_array();
 		if (!arr) {
 			return std::unexpected(std::move(arr).error());
@@ -1417,7 +1466,7 @@ struct JsonCodec<std::pair<A, B>> {
 		if (!e0) {
 			return std::unexpected(std::move(e0).error());
 		}
-		auto first = conflux::json::decode<A>(*e0);
+		auto first = conflux::json::decode<A>(*e0, opts);
 		if (!first) {
 			JsonPath prefix;
 			prefix.push_index(0);
@@ -1427,7 +1476,7 @@ struct JsonCodec<std::pair<A, B>> {
 		if (!e1) {
 			return std::unexpected(std::move(e1).error());
 		}
-		auto second = conflux::json::decode<B>(*e1);
+		auto second = conflux::json::decode<B>(*e1, opts);
 		if (!second) {
 			JsonPath prefix;
 			prefix.push_index(1);
@@ -1457,7 +1506,8 @@ struct JsonCodec<std::pair<A, B>> {
 template<class... Ts>
 struct JsonCodec<std::tuple<Ts...>> {
 	static std::expected<std::tuple<Ts...>, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		auto arr = n.as_array();
 		if (!arr) {
 			return std::unexpected(std::move(arr).error());
@@ -1486,7 +1536,7 @@ struct JsonCodec<std::tuple<Ts...>> {
 					 first_err = std::move(elem).error();
 					 return;
 				 }
-				 auto v = conflux::json::decode<std::tuple_element_t<I, std::tuple<Ts...>>>(*elem);
+				 auto v = conflux::json::decode<std::tuple_element_t<I, std::tuple<Ts...>>>(*elem, opts);
 				 if (!v) {
 					 ok = false;
 					 JsonPath prefix;
@@ -1538,14 +1588,15 @@ template<class T, class Compare, class Alloc>
 struct JsonCodec<std::map<std::string, T, Compare, Alloc>> {
 	using Map = std::map<std::string, T, Compare, Alloc>;
 	static std::expected<Map, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		auto obj = n.as_object();
 		if (!obj) {
 			return std::unexpected(std::move(obj).error());
 		}
 		Map result;
 		for (auto const &[name, val]: obj->members()) {
-			auto v = conflux::json::decode<T>(val);
+			auto v = conflux::json::decode<T>(val, opts);
 			if (!v) {
 				JsonPath prefix;
 				prefix.push_member(name);
@@ -1577,7 +1628,8 @@ template<class T, class Hash, class KeyEqual, class Alloc>
 struct JsonCodec<std::unordered_map<std::string, T, Hash, KeyEqual, Alloc>> {
 	using Map = std::unordered_map<std::string, T, Hash, KeyEqual, Alloc>;
 	static std::expected<Map, JsonError> decode(
-		NodeRef n) {
+		NodeRef n,
+		JsonDecodeOptions const &opts = {}) {
 		auto obj = n.as_object();
 		if (!obj) {
 			return std::unexpected(std::move(obj).error());
@@ -1585,7 +1637,7 @@ struct JsonCodec<std::unordered_map<std::string, T, Hash, KeyEqual, Alloc>> {
 		Map result;
 		result.reserve(obj->size());
 		for (auto const &[name, val]: obj->members()) {
-			auto v = conflux::json::decode<T>(val);
+			auto v = conflux::json::decode<T>(val, opts);
 			if (!v) {
 				JsonPath prefix;
 				prefix.push_member(name);

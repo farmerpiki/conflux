@@ -44,6 +44,10 @@ void ObjectBuilder::abort_if_open() noexcept {
 	if ((frame_.state != nullptr) && !frame_.committed) {
 		auto *st = frame_.state;
 		st->built_input.resize(frame_.parent.arena_start);
+		st->store.nodes.resize(frame_.nodes_start);
+		st->store.array_children.resize(frame_.array_children_start);
+		st->store.object_members.resize(frame_.object_members_start);
+		st->store.external_ptrs_.resize(frame_.external_ptrs_start);
 		frame_.local_members.clear();
 		frame_.local_external_ptrs_.clear();
 		frame_.dup_check.clear();
@@ -120,6 +124,10 @@ void ArrayBuilder::abort_if_open() noexcept {
 	if ((frame_.state != nullptr) && !frame_.committed) {
 		auto *st = frame_.state;
 		st->built_input.resize(frame_.parent.arena_start);
+		st->store.nodes.resize(frame_.nodes_start);
+		st->store.array_children.resize(frame_.array_children_start);
+		st->store.object_members.resize(frame_.object_members_start);
+		st->store.external_ptrs_.resize(frame_.external_ptrs_start);
 		frame_.local_children.clear();
 		st->active_depth = frame_.depth - 1;
 		if (frame_.parent.kind == ParentSlot::Kind::set_root) {

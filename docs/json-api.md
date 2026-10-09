@@ -439,6 +439,9 @@ recursively, and arrays are replaced as whole values. Target member order is
 preserved for unchanged/replaced members; new patch members are appended in patch
 order.
 
+Merge patch bounds recursive copying and merging at depth 256, returning
+`nesting_too_deep` for deeper builder-created inputs.
+
 ### JSON Patch
 
 ```cpp
@@ -514,6 +517,10 @@ void                               reset()    noexcept; // discard pending value
 void                               discard() && noexcept;
 expected<Document, JsonError>      finish()  &&;       // consumes builder
 ```
+
+Abandoning an uncommitted child rolls back its storage, including committed
+descendants. Typed encoding retains a recursion ceiling of 256 and reports
+`nesting_too_deep` for deeper recursive values.
 
 ### ObjectBuilder
 
@@ -675,7 +682,11 @@ Convenience factory used inside `conflux::json::JsonMembers<T>::members()` tuple
 ### Struct decode via `conflux::json::JsonMembers`
 
 Specialise `conflux::json::JsonMembers<T>` to decode structs. Unknown members and missing
-required members are errors. `optional<T>` fields are optional; all others
+required members are errors. Duplicate metadata names return `duplicate_member`
+in both DOM and reader decoding. `unknown_members` options propagate through
+built-in containers and optional/nullable wrappers. Nested conversion and
+constraint errors retain the complete member/index path. DOM decoding bounds
+recursive node traversal at depth 256. `optional<T>` fields are optional; all others
 are required. Reader-path struct decode writes supported field types directly
 into the destination field. Allocator-aware `std::basic_string<char, Traits, Alloc>`
 and `std::vector<T, Alloc>` fields are accepted; they keep the allocator of
@@ -707,6 +718,9 @@ auto pt  = decode<Point>(doc->root());  // expected<Point, JsonError>
 ```
 
 ### Custom codec via `conflux::json::JsonCodec`
+
+A custom `JsonCodec<T>` takes precedence over `JsonMembers<T>` in DOM and reader
+decoding and in direct output.
 
 Specialise `conflux::json::JsonCodec<T>` for types that need custom decode/encode logic (e.g.
 enums, types with invariants).
@@ -787,10 +801,13 @@ backing storage.
 returns `unexpected_eof`; a second root returns `trailing_garbage` before its
 handler callback. Use `JsonReader` directly for event streams with multiple roots.
 
-For direct output, `write_json_direct(out, value, opts)` appends compact JSON to
-an existing string and `dump_direct(value, opts)` returns a new string. The
-native provider uses this path for eligible compact `conflux::json::JsonMembers<T>` values and
-falls back to the DOM writer for sorted or unsupported output.
+For direct output, `write_json_direct(out, value, opts)` appends JSON to an
+existing string and `dump_direct(value, opts)` returns a new string. Pretty
+indentation and depth truncation also apply to nested custom codec output.
+Direct output and DOM dumping bound recursion at depth 256; truncation can
+avoid visiting deeper nodes. The native provider chooses the DOM writer before
+calling the sink when sorted output is requested, so it emits one document.
+Duplicate member metadata is rejected by the direct writer.
 
 `JsonReader::skip_next_value()` validates the skipped value by consuming normal
 reader events and returns the byte range it consumed.
@@ -1106,7 +1123,10 @@ auto result = validate(data_doc->root(), schema_doc->root());
 if (!result) { /* result.error() describes the violation */ }
 ```
 
-The schema reflects the same members and types that `decode<T>` would accept.
+The generated schema describes member names and their outer JSON types; it
+does not recursively generate schemas for container elements or nested fields.
+Pairs and tuples have array types; `std::nullopt_t` has a null type.
+Validation retains nested property paths and bounds recursion at depth 256.
 Optional fields become non-required, nullable schema properties. Integer
 properties require integer-form number lexemes, matching typed integer decoding.
 Duplicate member names in metadata return `duplicate_member` during schema

@@ -863,7 +863,8 @@ template<class T, class... Seen>
 consteval bool fp_members_all_supported() {
 	using MembersTuple = std::remove_cvref_t<decltype(conflux::json::JsonMembers<T>::members())>;
 	constexpr std::size_t member_count = std::tuple_size_v<MembersTuple>;
-	if constexpr ((std::same_as<T, Seen> || ...) || member_count > 64U) {
+	if constexpr (
+		(std::same_as<T, Seen> || ...) || member_count > 64U || json_members_duplicate_name<T>().has_value()) {
 		return false;
 	} else {
 		return []<std::size_t... Is>(std::index_sequence<Is...>) {
@@ -1836,14 +1837,49 @@ std::expected<T, JsonError> decode_owned(
 }
 namespace detail {
 
+struct DomDecodeDepth {
+	NodeRef node{};
+	std::size_t depth{};
+	bool active{};
+};
+inline thread_local DomDecodeDepth dom_decode_depth{};
+struct DomDecodeDepthScope {
+	DomDecodeDepth saved;
+	explicit DomDecodeDepthScope(
+		NodeRef node) noexcept
+		: saved{dom_decode_depth} {
+		dom_decode_depth = {
+			.node = node,
+			.depth = saved.active ? saved.depth + static_cast<std::size_t>(!is_same_node(saved.node, node)) : 0,
+			.active = true};
+	}
+	~DomDecodeDepthScope() { dom_decode_depth = saved; }
+};
+
 template<class T>
 std::expected<T, JsonError> decode_with_frames(
 	NodeRef root,
 	PathFrameStack &frames,
 	JsonDecodeOptions const &opts) {
+	DomDecodeDepthScope depth_scope{root};
+	if (dom_decode_depth.depth > kRecursiveDepthCeiling) {
+		return std::unexpected(
+			JsonError{
+				.stage = JsonStage::decode,
+				.code = JsonIssueCode::nesting_too_deep,
+				.path = materialize_path(frames),
+				.message = "JSON DOM decoding depth limit exceeded"});
+	}
 	if constexpr (has_codec_spec<T>::value) {
-		return decode_codec<T>(root, opts);
+		auto decoded = decode_codec<T>(root, opts);
+		if (!decoded) {
+			return std::unexpected(std::move(decoded).error().with_prefix(materialize_path(frames)));
+		}
+		return decoded;
 	} else if constexpr (has_members_spec<T>::value) {
+		if (auto duplicate = json_members_duplicate_name<T>(); duplicate) {
+			return std::unexpected(duplicate_member_error(JsonStage::decode, *duplicate));
+		}
 		auto obj = root.as_object();
 		if (!obj) {
 			return std::unexpected(std::move(obj).error());
@@ -1926,19 +1962,19 @@ std::expected<T, JsonError> decode_with_frames(
 						 frames.pop_back();
 						 return;
 					 }
-					 frames.pop_back();
 					 result.*m.pointer = std::move(*decoded);
 					 auto cfn = jm_constraint(entry);
 					 if (cfn != nullptr) {
 						 if (auto cr = cfn(result.*m.pointer); !cr) {
 							 ok = false;
-							 first_err = std::move(cr).error();
+							 first_err = std::move(cr).error().with_prefix(materialize_path(frames));
 							 first_err.member_name = std::string{m.name};
 							 if (first_err.path.empty()) {
 								 first_err.path = materialize_path(frames);
 							 }
 						 }
 					 }
+					 frames.pop_back();
 				 })(entries),
 				 ...);
 			},

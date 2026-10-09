@@ -435,3 +435,56 @@ TEST_CASE(
 		CHECK(result.error().code == JsonIssueCode::output_too_large);
 	}
 }
+
+TEST_CASE(
+	"json: merge patch bounds recursion in builder documents",
+	"[json][patch][limits]") {
+	auto scalar = parse("null");
+	auto empty = parse("{}");
+	REQUIRE(scalar);
+	REQUIRE(empty);
+	for (bool object: {false, true}) {
+		ValueBuilder builder;
+		if (object) {
+			auto root = builder.begin_object();
+			REQUIRE(root);
+			std::vector<ObjectBuilder> objects;
+			objects.reserve(258);
+			objects.push_back(std::move(*root));
+			for (std::size_t i = 0; i < 257; ++i) {
+				auto child = objects.back().insert_object("child");
+				REQUIRE(child);
+				objects.push_back(std::move(*child));
+			}
+			while (!objects.empty()) {
+				std::move(objects.back()).commit();
+				objects.pop_back();
+			}
+		} else {
+			auto root = builder.begin_array();
+			REQUIRE(root);
+			std::vector<ArrayBuilder> arrays;
+			arrays.reserve(258);
+			arrays.push_back(std::move(*root));
+			for (std::size_t i = 0; i < 257; ++i) {
+				auto child = arrays.back().append_array();
+				REQUIRE(child);
+				arrays.push_back(std::move(*child));
+			}
+			while (!arrays.empty()) {
+				std::move(arrays.back()).commit();
+				arrays.pop_back();
+			}
+		}
+		auto deep = std::move(builder).finish();
+		REQUIRE(deep);
+		auto patched = merge_patch(*scalar, *deep);
+		REQUIRE_FALSE(patched);
+		CHECK(patched.error().code == JsonIssueCode::nesting_too_deep);
+		if (object) {
+			auto copied = merge_patch(*deep, *empty);
+			REQUIRE_FALSE(copied);
+			CHECK(copied.error().code == JsonIssueCode::nesting_too_deep);
+		}
+	}
+}
