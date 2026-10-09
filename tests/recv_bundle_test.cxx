@@ -68,6 +68,21 @@ TEST_CASE(
 	}
 }
 TEST_CASE(
+	"recv_payload.classic: oversized results fail without consuming a buffer",
+	"[recv_payload]") {
+	Rig rig{4, 64};
+	auto const flags = head_flags(rig.ring);
+	auto oversized = try_recv_payload_from_cqe(rig.ring, 65, flags, false);
+	REQUIRE_FALSE(oversized);
+	CHECK(oversized.error() == RecvDecodeError::bad_bounds);
+	CHECK(rig.ring.debug_head_pos() == 0);
+	auto valid = try_recv_payload_from_cqe(rig.ring, 64, flags, false);
+	REQUIRE(valid);
+	CHECK(valid->total_size() == 64);
+	CHECK((*valid->begin()).bytes.size() == 64);
+}
+
+TEST_CASE(
 	"recv_payload.bundle: exposes multi-buffer ownership",
 	"[recv_payload]") {
 	Rig rig{4, 64, 0, BufferRingMode::recv_bundle};

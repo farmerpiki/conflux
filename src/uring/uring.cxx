@@ -436,7 +436,7 @@ public:
 		std::uint32_t len,
 		BufId bid,
 		int offset) noexcept {
-		io_uring_buf_ring_add(p_, addr, static_cast<unsigned short>(len), bid.v, static_cast<int>(mask_), offset);
+		io_uring_buf_ring_add(p_, addr, len, bid.v, static_cast<int>(mask_), offset);
 	}
 	void advance(
 		int count) noexcept {
@@ -458,10 +458,13 @@ public:
 	Linked(Linked const &) = delete;
 	Linked &operator =(Linked const &) = delete;
 	Sqe then() noexcept {
+		auto s = ring_.get_sqe();
+		if (!s) {
+			return s;
+		}
 		if (pending_ != nullptr) {
 			Sqe{pending_}.add_flags(sqe_flags::io_link);
 		}
-		auto s = ring_.get_sqe();
 		pending_ = s.raw();
 		return s;
 	}
@@ -469,10 +472,13 @@ public:
 	// It does not rescue cleanup if an earlier soft link cancelled the tail.
 	// This is not a true finally.
 	Sqe hard() noexcept {
+		auto s = ring_.get_sqe();
+		if (!s) {
+			return s;
+		}
 		if (pending_ != nullptr) {
 			Sqe{pending_}.add_flags(sqe_flags::io_hardlink);
 		}
-		auto s = ring_.get_sqe();
 		pending_ = s.raw();
 		return s;
 	}

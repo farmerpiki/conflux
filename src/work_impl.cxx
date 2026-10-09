@@ -459,9 +459,9 @@ struct RingLaneState {
 		RingLaneOptions opts)
 		: options{opts} {}
 	[[nodiscard]] bool is_owner_thread() const noexcept { return std::this_thread::get_id() == owner; }
-	[[nodiscard]] bool wake_ring() noexcept {
+	[[nodiscard]] int wake_ring() noexcept {
 		if (options.ring_fd < 0) {
-			return false;
+			return -EBADF;
 		}
 		io_uring_sqe sqe{};
 		conflux::uring::Sqe{&sqe}.prep_msg_ring(
@@ -469,7 +469,7 @@ struct RingLaneState {
 			0,
 			conflux::uring::UserData{options.wake_user_data},
 			conflux::uring::MsgRingFlags{});
-		return io_uring_register_sync_msg(&sqe) == 0;
+		return io_uring_register_sync_msg(&sqe);
 	}
 	static void run_inline(
 		work_detail::Fn job) {
@@ -550,7 +550,7 @@ bool RingLane::enqueue(
 		need_wake = state->queue.empty();
 		state->queue.push_back(std::move(job));
 		if (need_wake && !state->wake_pending.test_and_set(std::memory_order_acq_rel)) {
-			if (!state->wake_ring()) {
+			if (state->wake_ring() != 0) {
 				state->queue.pop_back();
 				state->wake_pending.clear(std::memory_order_release);
 				return false;
@@ -568,6 +568,10 @@ std::size_t RingLane::drain() {
 	auto *state = ring_lane_state(state_);
 	if (!state->is_owner_thread()) {
 		throw conflux::work::root::JoinError{conflux::work::root::JoinError::reason::thread_precondition};
+	}
+	{
+		std::scoped_lock const lk{state->mtx};
+		state->wake_pending.clear(std::memory_order_release);
 	}
 	std::size_t ran = 0;
 	std::size_t const budget =
@@ -592,7 +596,10 @@ std::size_t RingLane::drain() {
 	if (ran == budget) {
 		std::scoped_lock const lk{state->mtx};
 		if (!state->queue.empty() && !state->wake_pending.test_and_set(std::memory_order_acq_rel)) {
-			auto _ = state->wake_ring();
+			if (auto const rc = state->wake_ring(); rc != 0) {
+				state->wake_pending.clear(std::memory_order_release);
+				throw std::system_error{-rc, std::generic_category(), "conflux.work: ring lane wake failed"};
+			}
 		}
 	}
 	return ran;

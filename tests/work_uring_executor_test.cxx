@@ -48,6 +48,15 @@ namespace root = conflux::work::root;
 	co_return co_await std::move(task);
 }
 
+[[nodiscard]] root::Task<bool> context_after_nop(
+	work::UringExecutorContext &ctx) {
+	auto value = co_await nop_then_int(ctx, 42);
+	co_return value == 42
+		&& ctx.on_owner_thread()
+		&& ctx.ring().valid()
+		&& ctx.encode(3, 7) == ((std::uint64_t{7} << 32U) | 3U);
+}
+
 [[nodiscard]] std::unique_ptr<work::UringExecutor> make_executor_or_skip(
 	work::UringExecutorOptions options = {}) {
 	auto exec = work::try_make_uring_executor(options);
@@ -156,4 +165,41 @@ TEST_CASE(
 	auto task = exec->async_submit([](work::UringExecutorContext &) -> root::Task<int> { return ready_int(1); });
 	CHECK_THROWS_AS(work::sync_wait(std::move(task)), work::Cancelled);
 	exec->join();
+}
+
+TEST_CASE(
+	"work uring executor: context survives a task suspension",
+	"[work][uring_executor]") {
+	auto exec = make_executor_or_skip();
+	auto task = exec->async_submit([](work::UringExecutorContext &ctx) { return context_after_nop(ctx); });
+	CHECK(work::sync_wait(std::move(task)));
+}
+
+TEST_CASE(
+	"work uring executor: pump budget interrupts a completion backlog",
+	"[work][uring_executor]") {
+	auto ring = conflux::uring::Ring::init(64, {});
+	if (!ring) {
+		SKIP(std::format("io_uring unavailable: {}", ring.error()));
+	}
+	conflux::uring::CompletionTable completions;
+	unsigned completed = 0;
+	for (unsigned i = 0; i < 64; ++i) {
+		auto [slot, gen] = completions.reserve([&completed](conflux::uring::IoResult) {
+			if (completed++ == 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds{50});
+			}
+		});
+		auto sqe = ring->get_sqe();
+		REQUIRE(sqe);
+		sqe.prep_nop().user_data(conflux::uring::UserData{(std::uint64_t{gen} << 32U) | slot});
+	}
+	REQUIRE(ring->submit_and_wait(64) >= 0);
+	auto done = [&completed] { return completed == 64; };
+	auto const result = work::sync_pump_uring_until(*ring->raw(), completions, done, std::chrono::milliseconds{25});
+	CHECK(result.stop == work::UringPumpStop::budget_exhausted);
+	CHECK(completed < 64);
+	auto const cleanup = work::sync_pump_uring_until(*ring->raw(), completions, done, std::chrono::seconds{1});
+	CHECK(cleanup.stop == work::UringPumpStop::completed);
+	CHECK(completed == 64);
 }

@@ -64,6 +64,9 @@ public:
 	[[nodiscard]] static IoHandle from_fd(
 		int fd) noexcept {
 		IoHandle h;
+		if (fd < 0) {
+			return h;
+		}
 		h.value_ = static_cast<std::uint32_t>(fd);
 		h.kind_ = Kind::os;
 		return h;
@@ -71,6 +74,9 @@ public:
 	[[nodiscard]] static IoHandle from_direct_slot(
 		int slot) noexcept {
 		IoHandle h;
+		if (slot < 0) {
+			return h;
+		}
 		h.value_ = static_cast<std::uint32_t>(slot);
 		h.kind_ = Kind::direct;
 		return h;

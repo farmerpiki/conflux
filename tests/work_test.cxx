@@ -5,6 +5,7 @@
 import std;
 import conflux.types;
 import conflux.work;
+import conflux.uring;
 import conflux.net.io_buffer;
 
 namespace root = conflux::work::root;
@@ -540,4 +541,39 @@ TEST_CASE(
 	conflux::net::IoBuffer const buf = conflux::net::IoBuffer::from_string("hello");
 	CHECK(buf.bytes.size() == 5);
 	CHECK(buf.bytes[0] == std::byte{'h'});
+}
+
+TEST_CASE(
+	"work: budgeted ring lane drain rearms queued work",
+	"[work][uring]") {
+	auto ring = conflux::uring::Ring::init(8, {});
+	REQUIRE(ring);
+	RingLane lane{
+		{.ring_fd = ring->raw()->ring_fd,
+		 .wake_user_data = 0x57524B4CU,
+		 .drain_budget = 1,
+		 .allow_inline_on_owner = false}
+    };
+	int observed = 0;
+	std::array<bool, 3> accepted{};
+	std::jthread producer{[&] {
+		for (std::size_t i = 0; i < accepted.size(); ++i) {
+			accepted[i] = lane.enqueue([&] { ++observed; });
+		}
+	}};
+	producer.join();
+	for (bool result: accepted) {
+		REQUIRE(result);
+	}
+	for (int expected = 1; expected <= 3; ++expected) {
+		io_uring_cqe *cqe = nullptr;
+		__kernel_timespec timeout{.tv_sec = 0, .tv_nsec = 100'000'000};
+		REQUIRE(io_uring_wait_cqe_timeout(ring->raw(), &cqe, &timeout) == 0);
+		REQUIRE(cqe != nullptr);
+		CHECK(cqe->user_data == 0x57524B4CU);
+		ring->cqe_seen(cqe);
+		CHECK(lane.drain() == 1);
+		CHECK(observed == expected);
+	}
+	CHECK(lane.drain() == 0);
 }

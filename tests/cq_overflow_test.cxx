@@ -1,5 +1,6 @@
 // Plain TU — not a module unit.
 #include <catch2/catch_test_macros.hpp>
+#include <fcntl.h>
 #include <liburing.h>
 #include <unistd.h>
 
@@ -7,6 +8,7 @@ import std;
 import conflux.types;
 import conflux.uring;
 import conflux.uring.completion;
+import conflux.uring.handle;
 
 using namespace conflux::uring;
 namespace {
@@ -50,6 +52,57 @@ unsigned drain_cq(
 
 } // namespace
 // ── API unit tests ────────────────────────────────────────────────────────────
+
+TEST_CASE(
+	"uring.BufRing: selected reads preserve buffer lengths above 64 KiB",
+	"[uring][cq_overflow]") {
+	auto ring = make_ring();
+	auto file = IoHandle::from_fd(::open("/dev/zero", O_RDONLY | O_CLOEXEC));
+	REQUIRE(file.valid());
+	std::vector<std::byte> storage(65536 + 17);
+	auto provided = BufRing::setup(ring, 2, BufGroupId{42});
+	REQUIRE(provided);
+	provided->add(storage.data(), static_cast<std::uint32_t>(storage.size()), BufId{0}, 0);
+	provided->advance(1);
+	auto sqe = ring.get_sqe();
+	REQUIRE(sqe);
+	sqe.prep_read(file.get(), nullptr, storage.size(), 0).add_flags(sqe_flags::buffer_select).buf_group(BufGroupId{42});
+	REQUIRE(ring.submit() == 1);
+	io_uring_cqe *cqe = nullptr;
+	__kernel_timespec timeout{.tv_sec = 1, .tv_nsec = 0};
+	REQUIRE(io_uring_wait_cqe_timeout(ring.raw(), &cqe, &timeout) == 0);
+	REQUIRE(cqe != nullptr);
+	CHECK(cqe->res == static_cast<int>(storage.size()));
+	CHECK((cqe->flags & IORING_CQE_F_BUFFER) != 0);
+	ring.cqe_seen(cqe);
+}
+
+TEST_CASE(
+	"uring.Linked: failed acquisition preserves the chain tail",
+	"[uring][cq_overflow]") {
+	auto ring = make_ring(2);
+	auto chain = ring.linked();
+	auto first = chain.then();
+	REQUIRE(first);
+	first.prep_nop();
+	auto last = chain.then();
+	REQUIRE(last);
+	last.prep_nop();
+	CHECK(first.raw()->flags == IOSQE_IO_LINK);
+	CHECK_FALSE(chain.then());
+	CHECK(last.raw()->flags == 0);
+	CHECK_FALSE(chain.hard());
+	CHECK(last.raw()->flags == 0);
+	REQUIRE(ring.submit() == 2);
+	for (int i = 0; i < 2; ++i) {
+		io_uring_cqe *cqe = nullptr;
+		__kernel_timespec timeout{.tv_sec = 1, .tv_nsec = 0};
+		REQUIRE(io_uring_wait_cqe_timeout(ring.raw(), &cqe, &timeout) == 0);
+		REQUIRE(cqe != nullptr);
+		CHECK(cqe->res == 0);
+		ring.cqe_seen(cqe);
+	}
+}
 
 TEST_CASE(
 	"uring.cq_overflow_count: zero on fresh ring",

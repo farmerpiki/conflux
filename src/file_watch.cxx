@@ -137,7 +137,7 @@ export class FileWatcher {
 			return std::nullopt;
 		}
 		void drain_ready() {
-			std::array<char, 16 * 1024> buf{};
+			alignas(inotify_event) std::array<char, 16 * 1024> buf{};
 			for (;;) {
 				ssize_t n = 0;
 				{
@@ -148,6 +148,9 @@ export class FileWatcher {
 					n = ::read(fd, buf.data(), buf.size());
 				}
 				if (n < 0) {
+					if (errno == EINTR) {
+						continue;
+					}
 					if (errno == EAGAIN) {
 						break;
 					}

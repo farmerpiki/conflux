@@ -119,6 +119,9 @@ template<class Done, class Decode>
 			if (std::invoke(done)) {
 				break;
 			}
+			if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+				return {.stop = UringPumpStop::budget_exhausted};
+			}
 		}
 	}
 	return {};
@@ -388,8 +391,12 @@ struct UringExecutorSharedState : std::enable_shared_from_this<UringExecutorShar
 			return;
 		}
 		stop();
-		if (thread.joinable() && std::this_thread::get_id() != owner_thread) {
-			thread.join();
+		if (thread.joinable()) {
+			if (std::this_thread::get_id() == owner_thread) {
+				thread.detach();
+			} else {
+				thread.join();
+			}
 		}
 	}
 
@@ -402,9 +409,10 @@ struct UringExecutorSharedState : std::enable_shared_from_this<UringExecutorShar
 		if (live_records.load(std::memory_order_relaxed) >= options.max_submission_queue) {
 			return AdmitResult::full;
 		}
+		std::erase_if(records, [](auto const &record) { return record.expired(); });
+		records.push_back(submission);
 		live_records.fetch_add(1, std::memory_order_acq_rel);
 		submission->admitted.store(true, std::memory_order_release);
-		records.push_back(submission);
 		return AdmitResult::admitted;
 	}
 
@@ -651,6 +659,7 @@ struct Submission final
 	using source_t = root::TaskSource<T>;
 
 	std::weak_ptr<UringExecutorSharedState> executor{};
+	UringExecutorContext context;
 	Fn fn;
 	source_t source;
 	root::TaskControl outer_control;
@@ -663,7 +672,8 @@ struct Submission final
 		Fn f,
 		source_t src,
 		root::TaskControl control)
-		: executor{std::move(state)}
+		: executor{state}
+		, context{*state}
 		, fn{std::move(f)}
 		, source{std::move(src)}
 		, outer_control{std::move(control)} {}
@@ -732,15 +742,14 @@ struct Submission final
 	}
 
 	void start(
-		UringExecutorSharedState &state) noexcept override {
+		UringExecutorSharedState &) noexcept override {
 		SubmissionState expected = SubmissionState::queued;
 		if (!record_state.compare_exchange_strong(expected, SubmissionState::starting, std::memory_order_acq_rel)) {
 			return;
 		}
 
 		try {
-			UringExecutorContext ctx{state};
-			auto child = std::invoke(fn, ctx);
+			auto child = std::invoke(fn, context);
 			auto child_handle = std::shared_ptr<root::TaskJoinHandle<T>>{
 				new root::TaskJoinHandle<T>(root::into_join_handle(std::move(child)))};
 			auto const generation = outer_control.bind_child_for_cancellation(child_handle->control());
@@ -750,10 +759,10 @@ struct Submission final
 				std::scoped_lock lock{mutex};
 				child_control = child_handle->control();
 				child_generation = generation;
+				record_state.store(SubmissionState::child_bound, std::memory_order_release);
 				request_cancel = cancel_requested.load(std::memory_order_acquire);
 				reason = cancel_reason.load(std::memory_order_acquire);
 			}
-			record_state.store(SubmissionState::child_bound, std::memory_order_release);
 			if (request_cancel) {
 				auto _ = child_handle->control().request_cancel(reason);
 			}

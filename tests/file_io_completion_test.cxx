@@ -88,6 +88,32 @@ TEST_CASE(
 	CHECK(table.pending() == 0);
 }
 TEST_CASE(
+	"file_io: CompletionTable retains failed zero-copy sends until notification",
+	"[file_io][unit]") {
+	CompletionTable table;
+	bool fired = false;
+	int got_res = 0;
+	auto keeper = std::make_shared<int>(42);
+	std::weak_ptr<int> lifetime = keeper;
+	auto [slot, gen] = table.reserve_zc([&, keeper = std::move(keeper)](IoResult r) noexcept {
+		fired = true;
+		got_res = r.res;
+		CHECK(*keeper == 42);
+	});
+	table.dispatch(slot, gen, -ENOMEM, conflux::uring::cqe_flags::more);
+	CHECK_FALSE(fired);
+	CHECK_FALSE(lifetime.expired());
+	CHECK(table.has_pending_zc_notifications());
+	CHECK_FALSE(table.cancel_all());
+	CHECK(table.pending() == 1);
+	table.dispatch(slot, gen, 0, conflux::uring::cqe_flags::notif);
+	CHECK(fired);
+	CHECK(got_res == -ENOMEM);
+	CHECK(lifetime.expired());
+	CHECK(table.pending() == 0);
+}
+
+TEST_CASE(
 	"file_io: CompletionTable zc_send first CQE error fires immediately",
 	"[file_io][unit]") {
 	CompletionTable table;

@@ -923,6 +923,9 @@ std::expected<RecvSlices, RecvDecodeError> try_buffer_slices_from_cqe(
 		return std::unexpected(RecvDecodeError::bad_cqe);
 	}
 	std::size_t const total = static_cast<std::size_t>(res);
+	if (!bundle && total > ring.buf_size()) {
+		return std::unexpected(RecvDecodeError::bad_bounds);
+	}
 	std::uint32_t const cnt = bundle ? static_cast<std::uint32_t>((total + ring.buf_size() - 1) / ring.buf_size()) : 1u;
 	if (cnt == 0 || cnt > ring.count()) {
 		return std::unexpected(RecvDecodeError::bad_bounds);

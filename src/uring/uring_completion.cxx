@@ -138,7 +138,7 @@ public:
 		}
 		if (s.mode == SlotMode::zc_send) {
 			if (!flags.any(conflux::uring::cqe_flags::notif)) {
-				if (res >= 0 && flags.any(conflux::uring::cqe_flags::more)) {
+				if (flags.any(conflux::uring::cqe_flags::more)) {
 					s.zc_bytes = res;
 					s.zc_seen_send = true;
 					return;

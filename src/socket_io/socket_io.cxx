@@ -152,9 +152,9 @@ export class BufferRing {
 	struct SlabDeleter {
 		void operator ()(std::byte *p) const noexcept;
 	};
+	std::unique_ptr<std::byte[], SlabDeleter> slab_;
 	conflux::uring::BufRing ring_{};
 	conflux::uring::RingRef uring_{static_cast<io_uring *>(nullptr)};
-	std::unique_ptr<std::byte[], SlabDeleter> slab_;
 	std::size_t buf_size_{};
 	std::uint32_t count_{};
 	std::uint16_t group_id_{};
