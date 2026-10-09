@@ -5,6 +5,7 @@ import conflux.utils;
 import conflux.net.http.types;
 import conflux.net.router;
 import conflux.net.http.response;
+import conflux.net.redirect;
 export namespace conflux::http {
 
 enum class TrailingSlashMode {
@@ -42,8 +43,6 @@ inline std::string build_query(
 } // namespace trailing_slash_detail
 // Middleware factory: redirect requests with a trailing slash mismatch.
 // The root path "/" is never redirected regardless of mode.
-// Query std::string is re-serialized from parsed fields (percent-encoded per RFC 3986
-// unreserved set) and appended to the Location header.
 Router::Middleware trailing_slash_middleware(
 	TrailingSlashOptions opts = {}) {
 	return [opts](
@@ -59,7 +58,13 @@ Router::Middleware trailing_slash_middleware(
 		bool const has_slash = path.back() == '/';
 
 		auto make_redirect = [&](std::string new_path) {
-			if (!req.query.empty()) {
+			if (!is_safe_redirect_suffix(new_path)) {
+				return conflux::http::Response::not_found(req.path);
+			}
+			if (req.has_query()) {
+				new_path.push_back('?');
+				new_path += req.query_string;
+			} else if (!req.query.empty()) {
 				new_path.push_back('?');
 				new_path += trailing_slash_detail::build_query(req.query);
 			}

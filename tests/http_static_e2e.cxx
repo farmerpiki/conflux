@@ -1,11 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 import std;
 import conflux.net.config;
+import conflux.net.compress;
 import conflux.net.router;
 import conflux.net.http.static_core;
 import conflux.tests.support;
@@ -14,6 +17,17 @@ import conflux.work;
 using namespace conflux::tests;
 
 namespace {
+
+struct StaticDirectoryCleanup {
+	std::string path;
+	~StaticDirectoryCleanup() noexcept {
+		std::error_code error;
+		auto const _ = std::filesystem::remove_all(path, error);
+		if (error) {
+			std::cerr << "static fixture cleanup failed for " << path << ": " << error.message() << '\n';
+		}
+	}
+};
 
 std::string_view response_body(
 	std::string_view response) {
@@ -78,9 +92,11 @@ std::string get_with_extra_header(
 
 std::string head_static_on(
 	std::uint16_t port,
-	std::string_view path) {
+	std::string_view path,
+	std::string_view extra_headers = {}) {
 	LocalTcpClient const client{port};
-	auto request = std::format("HEAD {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+	auto request =
+		std::format("HEAD {} HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n", path, extra_headers);
 	auto const sent = client.send(request);
 	REQUIRE(sent >= 0);
 	REQUIRE(static_cast<std::size_t>(sent) == request.size());
@@ -725,4 +741,626 @@ TEST_CASE(
 		CHECK(response.starts_with("HTTP/1.1 206"));
 		CHECK(response_body(response) == "hel");
 	}
+}
+
+TEST_CASE(
+	"static file serving: negotiated identity and sidecar responses retain Vary") {
+	char tmpdir[] = "/tmp/conflux_static_vary_XXXXXX";
+	REQUIRE(::mkdtemp(tmpdir) != nullptr);
+	struct Cleanup {
+		std::string path;
+		~Cleanup() { std::filesystem::remove_all(path); }
+	} cleanup{tmpdir};
+	write_file(tmpdir, "asset.txt", "identity");
+	write_file(tmpdir, "asset.txt.gz", "sidecar");
+	write_file(tmpdir, "asset.txt.br", "brotli");
+	conflux::http::Router router;
+	router.serve_static("/s", tmpdir);
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (std::string_view const encoding: {"identity", "gzip", "br;q=0.1, gzip;q=1", "*;q=1, br;q=0"}) {
+		auto const response =
+			http_get_on(server.port(), "/s/asset.txt", std::format("Accept-Encoding: {}\r\n", encoding));
+		CHECK(response.starts_with("HTTP/1.1 200"));
+		CHECK(extract_header(response, "Vary").find("Accept-Encoding") != std::string::npos);
+		CHECK(response_body(response) == (encoding == "identity" ? "identity" : "sidecar"));
+	}
+}
+
+TEST_CASE(
+	"static file serving: same-second equal-size updates invalidate cached body and validators") {
+	char tmpdir[] = "/tmp/conflux_static_fresh_XXXXXX";
+	REQUIRE(::mkdtemp(tmpdir) != nullptr);
+	struct Cleanup {
+		std::string path;
+		~Cleanup() { std::filesystem::remove_all(path); }
+	} cleanup{tmpdir};
+	auto const path = std::string{tmpdir} + "/file.txt";
+	write_file(tmpdir, "file.txt", "old body");
+	std::array<timespec, 2> times{
+		{{1700000000, 100}, {1700000000, 100}}
+    };
+	REQUIRE(::utimensat(AT_FDCWD, path.c_str(), times.data(), 0) == 0);
+	auto cfg = mw_config();
+	cfg.static_file_cache.enabled = true;
+	conflux::http::Router router;
+	router.set_static_file_cache(cfg.static_file_cache);
+	router.serve_static("/s", tmpdir);
+	ScopedTestServer server{cfg, std::move(router)};
+	auto const original = http_get_on(server.port(), "/s/file.txt");
+	auto const etag = extract_header(original, "ETag");
+	REQUIRE(response_body(original) == "old body");
+	write_file(tmpdir, "file.txt", "new body");
+	times[1].tv_nsec = 200;
+	REQUIRE(::utimensat(AT_FDCWD, path.c_str(), times.data(), 0) == 0);
+	auto const updated = http_get_on(server.port(), "/s/file.txt", std::format("If-None-Match: {}\r\n", etag));
+	CHECK(updated.starts_with("HTTP/1.1 200"));
+	CHECK(response_body(updated) == "new body");
+	CHECK(extract_header(updated, "ETag") != etag);
+	auto const ranged =
+		http_get_on(server.port(), "/s/file.txt", std::format("Range: bytes=0-2\r\nIf-Range: {}\r\n", etag));
+	CHECK(ranged.starts_with("HTTP/1.1 200"));
+	CHECK(response_body(ranged) == "new body");
+}
+
+TEST_CASE(
+	"static file serving: mutation preconditions and sidecar freshness") {
+	char dir[] = "/tmp/conflux_static_conditions_XXXXXX";
+	REQUIRE(::mkdtemp(dir) != nullptr);
+	write_file(dir, "file.txt", "old");
+	write_file(dir, "file.txt.gz", "old-gzip");
+	conflux::http::StaticOptions options{};
+	options.allow_put = true;
+	options.allow_delete = true;
+	conflux::http::Router router;
+	router.serve_static("/s", std::string{dir}, options);
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto initial = http_get_on(server.port(), "/s/file.txt");
+	auto etag = extract_header(initial, "ETag");
+	REQUIRE(!etag.empty());
+	for (std::string_view condition:
+		 {"If-Match: \"stale\"\r\n",
+		  "If-Match: W/",
+		  "If-None-Match: *\r\n",
+		  "If-Unmodified-Since: Tue, 14 Nov 2023 22:13:20 GMT\r\n"}) {
+		auto header = condition == "If-Match: W/" ? std::format("If-Match: W/{}\r\n", etag) : std::string{condition};
+		auto response = raw_request_on(server.port(), "PUT", "/s/file.txt", "rejected", header);
+		CHECK(response.starts_with("HTTP/1.1 412"));
+	}
+	auto changed = raw_request_on(
+		server.port(),
+		"PUT",
+		"/s/file.txt",
+		"new",
+		std::format("If-Match: {}\r\nIf-Unmodified-Since: Tue, 14 Nov 2023 22:13:20 GMT\r\n", etag));
+	CHECK(changed.starts_with("HTTP/1.1 204"));
+	auto gzip = http_get_on(server.port(), "/s/file.txt", "Accept-Encoding: gzip\r\n");
+	CHECK(extract_header(gzip, "Content-Encoding").empty());
+	CHECK(response_body(gzip) == "new");
+	auto rejected_delete =
+		raw_request_on(server.port(), "DELETE", "/s/file.txt", "", std::format("If-Match: {}\r\n", etag));
+	CHECK(rejected_delete.starts_with("HTTP/1.1 412"));
+	auto deleted = raw_request_on(server.port(), "DELETE", "/s/file.txt", "", "If-Match: *\r\n");
+	CHECK(deleted.starts_with("HTTP/1.1 204"));
+	auto absent = raw_request_on(server.port(), "PUT", "/s/file.txt", "absent", "If-Match: *\r\n");
+	CHECK(absent.starts_with("HTTP/1.1 412"));
+	auto created = raw_request_on(server.port(), "PUT", "/s/file.txt", "created", "If-None-Match: *\r\n");
+	CHECK(created.starts_with("HTTP/1.1 201"));
+	server.stop();
+	CHECK(::unlink((std::string{dir} + "/file.txt").c_str()) == 0);
+	CHECK(::unlink((std::string{dir} + "/file.txt.gz").c_str()) == 0);
+	CHECK(::rmdir(dir) == 0);
+}
+
+TEST_CASE(
+	"static file serving: read preconditions and repeated conditional fields") {
+	char dir[] = "/tmp/conflux_static_read_conditions_XXXXXX";
+	REQUIRE(::mkdtemp(dir) != nullptr);
+	write_file(dir, "file.txt", "body");
+	conflux::http::Router router;
+	router.serve_static("/s", std::string{dir});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto initial = http_get_on(server.port(), "/s/file.txt");
+	auto etag = extract_header(initial, "ETag");
+	REQUIRE(!etag.empty());
+	for (std::string_view method: {"GET", "HEAD"}) {
+		for (std::string_view header:
+			 {"If-Match: \"stale\"\r\n", "If-Unmodified-Since: Tue, 14 Nov 2023 22:13:20 GMT\r\n"}) {
+			auto response = raw_request_on(server.port(), method, "/s/file.txt", "", header);
+			CHECK(response.starts_with("HTTP/1.1 412"));
+		}
+	}
+	auto matched = http_get_on(
+		server.port(),
+		"/s/file.txt",
+		std::format(
+			"If-Match: \"other\"\r\nIf-Match: {}\r\nIf-Unmodified-Since: Tue, 14 Nov 2023 22:13:20 GMT\r\n",
+			etag));
+	CHECK(matched.starts_with("HTTP/1.1 200"));
+	auto unchanged = http_get_on(
+		server.port(),
+		"/s/file.txt",
+		std::format("If-None-Match: \"other\"\r\nIf-None-Match: {}\r\n", etag));
+	CHECK(unchanged.starts_with("HTTP/1.1 304"));
+	server.stop();
+	CHECK(::unlink((std::string{dir} + "/file.txt").c_str()) == 0);
+	CHECK(::rmdir(dir) == 0);
+}
+
+TEST_CASE(
+	"static file serving: identity exclusions and repeated encodings") {
+	char dir[] = "/tmp/conflux_static_encodings_XXXXXX";
+	REQUIRE(::mkdtemp(dir) != nullptr);
+	write_file(dir, "file.txt", "body");
+	write_file(dir, "file.txt.gz", "gzip-body");
+	conflux::http::Router router;
+	router.serve_static("/s", std::string{dir});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto rejected = http_get_on(server.port(), "/s/file.txt", "Accept-Encoding: *;q=0\r\n");
+	CHECK(rejected.starts_with("HTTP/1.1 406"));
+	auto coded =
+		http_get_on(server.port(), "/s/file.txt", "Accept-Encoding: identity;q=0\r\nAccept-Encoding: gzip\r\n");
+	CHECK(coded.starts_with("HTTP/1.1 200"));
+	CHECK(extract_header(coded, "Content-Encoding") == "gzip");
+	auto identity = http_get_on(server.port(), "/s/file.txt", "Accept-Encoding: identity;q=1, gzip;q=0.1\r\n");
+	CHECK(extract_header(identity, "Content-Encoding").empty());
+	server.stop();
+	CHECK(::unlink((std::string{dir} + "/file.txt").c_str()) == 0);
+	CHECK(::unlink((std::string{dir} + "/file.txt.gz").c_str()) == 0);
+	CHECK(::rmdir(dir) == 0);
+}
+
+TEST_CASE(
+	"static file serving: validators and payload retain the same file across atomic replacements") {
+	for (bool const cached: {false, true}) {
+		char dir[] = "/tmp/conflux_static_pinned_XXXXXX";
+		REQUIRE(::mkdtemp(dir) != nullptr);
+		std::string const first = std::string{dir} + "/file.txt";
+		std::string const second = std::string{dir} + "/other.txt";
+		write_file(dir, "file.txt", "first-body");
+		write_file(dir, "other.txt", "other-body");
+		struct ::stat first_stat{};
+		struct ::stat second_stat{};
+		REQUIRE(::stat(first.c_str(), &first_stat) == 0);
+		REQUIRE(::stat(second.c_str(), &second_stat) == 0);
+		conflux::http::StaticOptions options{};
+		options.file_cache.enabled = cached;
+		conflux::http::Router router;
+		router.serve_static("/s", std::string{dir}, options);
+		ScopedTestServer server{mw_config(), std::move(router)};
+		std::atomic_bool failed{};
+		std::jthread writer{[&](std::stop_token stop) {
+			while (!stop.stop_requested()) {
+				if (::syscall(SYS_renameat2, AT_FDCWD, first.c_str(), AT_FDCWD, second.c_str(), RENAME_EXCHANGE) != 0) {
+					failed.store(true);
+					break;
+				}
+			}
+		}};
+		for (int i = 0; i < 80; ++i) {
+			auto response = http_get_on(server.port(), "/s/file.txt");
+			REQUIRE(response.starts_with("HTTP/1.1 200"));
+			auto body = response_body(response);
+			bool const known = body == "first-body" || body == "other-body";
+			REQUIRE(known);
+			auto const inode = body == "first-body" ? first_stat.st_ino : second_stat.st_ino;
+			CHECK(
+				extract_header(response, "ETag").ends_with(std::format("-{:x}\"", static_cast<std::uint64_t>(inode))));
+		}
+		writer.request_stop();
+		writer.join();
+		CHECK_FALSE(failed.load());
+		server.stop();
+		CHECK(::unlink(first.c_str()) == 0);
+		CHECK(::unlink(second.c_str()) == 0);
+		CHECK(::rmdir(dir) == 0);
+	}
+}
+
+TEST_CASE(
+	"static file cache: empty entries stay within the memory budget") {
+	conflux::http::detail::StaticCacheStore cache;
+	cache.put("disabled", {}, {}, 0);
+	CHECK(cache.entries.empty());
+	for (int i = 0; i < 64; ++i) {
+		cache.put(std::format("empty-{}", i), {}, {}, 1024);
+		CHECK(cache.total_bytes <= 1024);
+	}
+	CHECK_FALSE(cache.entries.empty());
+	CHECK(cache.entries.size() < 64);
+}
+
+TEST_CASE(
+	"static file serving: directories redirect before serving index or listing") {
+	for (bool const offload: {false, true}) {
+		char dir[] = "/tmp/conflux_static_slash_XXXXXX";
+		REQUIRE(::mkdtemp(dir) != nullptr);
+		REQUIRE(::mkdir((std::string{dir} + "/nested").c_str(), 0700) == 0);
+		write_file(std::string{dir} + "/nested", "index.html", "index body");
+		conflux::http::StaticOptions options{};
+		options.directory_listing = true;
+		if (offload) {
+			options.offload_pool = std::make_shared<conflux::work::WorkPool>();
+		}
+		conflux::http::Router router;
+		router.serve_static("/s", std::string{dir}, options);
+		ScopedTestServer server{mw_config(), std::move(router)};
+		auto response = http_get_on(server.port(), "/s/nested?value=a%20b");
+		CHECK(response.starts_with("HTTP/1.1 308"));
+		CHECK(extract_header(response, "Location") == "/s/nested/?value=a%20b");
+		for (std::string_view const query: {"", "?", "?flag&x=%2f&x=1+2&&"}) {
+			response = http_get_on(server.port(), std::string{"/s/nested"} + std::string{query});
+			CHECK(response.starts_with("HTTP/1.1 308"));
+			CHECK(extract_header(response, "Location") == std::string{"/s/nested/"} + std::string{query});
+		}
+		CHECK(response_body(http_get_on(server.port(), "/s/nested/")) == "index body");
+		REQUIRE(::unlink((std::string{dir} + "/nested/index.html").c_str()) == 0);
+		response = http_get_on(server.port(), "/s/nested");
+		CHECK(response.starts_with("HTTP/1.1 308"));
+		CHECK(http_get_on(server.port(), "/s/nested/").starts_with("HTTP/1.1 200"));
+		server.stop();
+		CHECK(::rmdir((std::string{dir} + "/nested").c_str()) == 0);
+		CHECK(::rmdir(dir) == 0);
+	}
+}
+
+TEST_CASE(
+	"static file serving: filesystem root remains a valid mount") {
+	char dir[] = "/tmp/conflux_static_root_XXXXXX";
+	REQUIRE(::mkdtemp(dir) != nullptr);
+	write_file(dir, "file.txt", "root mount");
+	conflux::http::Router router;
+	router.serve_static("/s", "/");
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto response = http_get_on(server.port(), std::string{"/s"} + dir + "/file.txt");
+	CHECK(response.starts_with("HTTP/1.1 200"));
+	CHECK(response_body(response) == "root mount");
+	server.stop();
+	CHECK(::unlink((std::string{dir} + "/file.txt").c_str()) == 0);
+	CHECK(::rmdir(dir) == 0);
+}
+
+TEST_CASE(
+	"static HEAD ignores Range and avoids reading the representation") {
+	char directory[] = "/tmp/conflux_static_head_range_XXXXXX";
+	REQUIRE(::mkdtemp(directory) != nullptr);
+	write_file(directory, "data.txt", "representation");
+	auto config = mw_config();
+	config.static_file_cache.enabled = true;
+	conflux::http::Router router{config};
+	router.serve_static("/files", std::string{directory});
+	ScopedTestServer server{config, std::move(router)};
+	for (std::string_view const range: {"bytes=0-0", "bytes=100-200"}) {
+		LocalTcpClient client{server.port()};
+		REQUIRE(
+			client.send(
+				std::format(
+					"HEAD /files/data.txt HTTP/1.1\r\nHost: localhost\r\nRange: {}\r\nConnection: close\r\n\r\n",
+					range))
+			> 0);
+		auto const response = client.read_until_close();
+		CHECK(response.starts_with("HTTP/1.1 200"));
+		CHECK(response.find("Content-Length: 14\r\n") != std::string::npos);
+		CHECK(response.find("Content-Range:") == std::string::npos);
+		CHECK(response.ends_with("\r\n\r\n"));
+	}
+	CHECK(server.metrics().static_files.mapped_responses == 0);
+	CHECK(server.metrics().static_files.streamed_responses == 0);
+	server.stop();
+	REQUIRE(::unlink((std::string{directory} + "/data.txt").c_str()) == 0);
+	REQUIRE(::rmdir(directory) == 0);
+}
+
+TEST_CASE(
+	"static file writes share admission across root and parent directory aliases") {
+	char dir[] = "/tmp/conflux_static_alias_XXXXXX";
+	REQUIRE(::mkdtemp(dir) != nullptr);
+	auto const nested = std::string{dir} + "/nested";
+	REQUIRE(::mkdir(nested.c_str(), 0700) == 0);
+	REQUIRE(::symlink("nested", (std::string{dir} + "/alias").c_str()) == 0);
+	for (std::string_view root_alias: {"/./nested", "/alias"}) {
+		auto pool = std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1});
+		conflux::http::StaticOptions options{};
+		options.allow_put = true;
+		options.offload_pool = pool;
+		conflux::http::Router router;
+		router.serve_static("/first", std::string{dir}, options);
+		router.serve_static("/second", std::string{dir} + std::string{root_alias}, options);
+		std::promise<void> entered;
+		auto started = entered.get_future();
+		std::promise<void> release;
+		auto gate = release.get_future().share();
+		REQUIRE(pool->enqueue([&entered, gate] {
+			entered.set_value();
+			gate.wait();
+		}));
+		auto const blocking = started.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+		CHECK(blocking);
+		conflux::http::OwnedRequest request;
+		request.method = "PUT";
+		request.path = "/first/nested/item.txt";
+		request.body = "first";
+		request.headers.set("If-None-Match", "*");
+		auto first = router.dispatch(request);
+		request.path = "/second/item.txt";
+		request.body = "second";
+		auto const second = router.dispatch(request);
+		release.set_value();
+		REQUIRE(first.is_deferred());
+		CHECK(second.status == 503);
+		CHECK(second.headers["Retry-After"] == "1");
+		auto pending = first.deferred_response_ptr();
+		REQUIRE(wait_until([&] { return pending->is_ready(); }, std::chrono::seconds{2}, std::chrono::milliseconds{1}));
+		auto result = pending->take_ready();
+		REQUIRE(result);
+		CHECK(result->status == 201);
+		request.path = "/second/item.txt";
+		auto const stale = router.dispatch(request);
+		CHECK(stale.status == 412);
+		CHECK(::unlink((nested + "/item.txt").c_str()) == 0);
+	}
+	CHECK(::unlink((std::string{dir} + "/alias").c_str()) == 0);
+	CHECK(::rmdir(nested.c_str()) == 0);
+	CHECK(::rmdir(dir) == 0);
+}
+
+TEST_CASE(
+	"static file cache evicts the least recently used entries when one admission needs many victims") {
+	conflux::http::detail::StaticCacheStore cache;
+	constexpr std::size_t budget = 32768;
+	for (int i = 0; i < 24; ++i) {
+		conflux::http::detail::StaticCacheEntry entry{.body = std::string(256, 'x')};
+		cache.put(std::format("file-{}", i), {}, std::move(entry), budget);
+	}
+	REQUIRE(cache.entries.size() == 24);
+	struct ::stat metadata{};
+	REQUIRE(cache.get("file-0", {}, metadata));
+	conflux::http::detail::StaticCacheEntry large{.body = std::string(24000, 'y')};
+	cache.put("large", {}, std::move(large), budget);
+	CHECK(cache.total_bytes <= budget);
+	REQUIRE(cache.get("large", {}, metadata));
+	CHECK(cache.get("file-0", {}, metadata));
+	CHECK_FALSE(cache.get("file-1", {}, metadata));
+	cache.evict("large", {});
+	CHECK(cache.total_bytes <= budget);
+}
+
+TEST_CASE(
+	"static jobs retain mount state after router destruction") {
+	char directory[] = "/tmp/conflux_static_lifetime_XXXXXX";
+	REQUIRE(::mkdtemp(directory) != nullptr);
+	write_file(directory, "item.txt", "original");
+	for (std::string_view method: {"GET", "PUT", "DELETE"}) {
+		auto pool = std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1});
+		std::promise<void> entered;
+		auto started = entered.get_future();
+		std::promise<void> release;
+		auto gate = release.get_future().share();
+		REQUIRE(pool->enqueue([&entered, gate] {
+			entered.set_value();
+			gate.wait();
+		}));
+		auto const blocked = started.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+		CHECK(blocked);
+		std::optional<conflux::http::Response> response;
+		{
+			conflux::http::StaticOptions options{};
+			options.offload_pool = pool;
+			options.allow_put = true;
+			options.allow_delete = true;
+			conflux::http::Router router;
+			router.serve_static("/files", directory, options);
+			conflux::http::OwnedRequest request;
+			request.method = method;
+			request.path = "/files/item.txt";
+			request.body = "updated";
+			response.emplace(router.dispatch(request));
+		}
+		release.set_value();
+		REQUIRE(response->is_deferred());
+		auto pending = response->deferred_response_ptr();
+		REQUIRE(wait_until([&] { return pending->is_ready(); }, std::chrono::seconds{2}, std::chrono::milliseconds{1}));
+		auto ready = pending->take_ready();
+		REQUIRE(ready);
+		CHECK(ready->status == (method == "GET" ? 200 : 204));
+		pool->drain_and_stop();
+	}
+	REQUIRE(::rmdir(directory) == 0);
+}
+
+TEST_CASE(
+	"static HEAD with compression preserves identity metadata at zero compression threshold") {
+	auto directory = (std::filesystem::temp_directory_path() / "conflux_static_head_compress_XXXXXX").string();
+	REQUIRE(::mkdtemp(directory.data()) != nullptr);
+	struct DirectoryCleanup {
+		std::string path;
+		~DirectoryCleanup() noexcept {
+			std::error_code error;
+			auto const _ = std::filesystem::remove_all(path, error);
+		}
+	};
+	DirectoryCleanup const cleanup{directory};
+	write_file(directory, "data.txt", std::string(1024, 'A'));
+	conflux::http::Router router;
+	router.use(conflux::http::compress_middleware({.min_body_size = 0}));
+	router.serve_static("/files", directory, {.precompressed = false});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const identity = head_static_on(server.port(), "/files/data.txt", "Accept-Encoding: gzip\r\n");
+	REQUIRE(identity.starts_with("HTTP/1.1 200"));
+	CHECK(extract_header(identity, "Content-Length") == "1024");
+	CHECK(extract_header(identity, "Content-Encoding").empty());
+	CHECK(extract_header(identity, "ETag").starts_with('"'));
+	CHECK(extract_header(identity, "Vary") == "Accept-Encoding");
+	CHECK(response_body(identity).empty());
+	auto const forced = head_static_on(server.port(), "/files/data.txt", "Accept-Encoding: gzip, identity;q=0\r\n");
+	REQUIRE(forced.starts_with("HTTP/1.1 406"));
+	CHECK(extract_header(forced, "Content-Encoding").empty());
+	CHECK(extract_header(forced, "Content-Length") == "0");
+	CHECK(response_body(forced).empty());
+}
+
+TEST_CASE(
+	"static ranges ignore malformed syntax for empty and nonempty representations",
+	"[http][static]") {
+	auto directory = (std::filesystem::temp_directory_path() / "conflux_static_range_syntax_XXXXXX").string();
+	REQUIRE(::mkdtemp(directory.data()) != nullptr);
+	StaticDirectoryCleanup const cleanup{directory};
+	write_file(directory, "empty.txt", "");
+	write_file(directory, "data.txt", "0123456789");
+	for (bool const offload: {false, true}) {
+		conflux::http::StaticOptions options;
+		if (offload) {
+			options.offload_pool = std::make_shared<conflux::work::WorkPool>();
+		}
+		conflux::http::Router router;
+		router.serve_static("/files", directory, options);
+		ScopedTestServer server{mw_config(), std::move(router)};
+		for (std::string_view const file: {"empty.txt", "data.txt"}) {
+			for (std::string_view const range:
+				 {"bytes=abc-def", "bytes=0-no", "bytes=-bad", "bytes=-", "bytes=3-2", "bytes=0-1,3-4"}) {
+				CAPTURE(offload, file, range);
+				auto const response = get_with_extra_header(
+					server.port(),
+					std::string{"/files/"} + std::string{file},
+					std::format("Range: {}\r\n", range));
+				CHECK(response.starts_with("HTTP/1.1 200"));
+				CHECK(extract_header(response, "Content-Range").empty());
+				CHECK(response_body(response) == (file == "empty.txt" ? "" : "0123456789"));
+			}
+		}
+		for (std::string_view const range: {"bytes=0-0", "bytes=0-", "bytes=-1", "bytes=-0"}) {
+			auto const response =
+				get_with_extra_header(server.port(), "/files/empty.txt", std::format("Range: {}\r\n", range));
+			CHECK(response.starts_with("HTTP/1.1 416"));
+			CHECK(extract_header(response, "Content-Range") == "bytes */0");
+			CHECK(response_body(response).empty());
+		}
+		auto const partial = get_with_extra_header(server.port(), "/files/data.txt", "Range: bytes=3-4\r\n");
+		CHECK(partial.starts_with("HTTP/1.1 206"));
+		CHECK(response_body(partial) == "34");
+	}
+}
+
+TEST_CASE(
+	"static directory listings negotiate identity and expose their Vary dimension",
+	"[http][static]") {
+	auto directory = (std::filesystem::temp_directory_path() / "conflux_static_listing_encoding_XXXXXX").string();
+	REQUIRE(::mkdtemp(directory.data()) != nullptr);
+	StaticDirectoryCleanup const cleanup{directory};
+	write_file(directory, "entry.txt", "listing entry");
+	for (bool const offload: {false, true}) {
+		conflux::http::StaticOptions options;
+		options.directory_listing = true;
+		if (offload) {
+			options.offload_pool = std::make_shared<conflux::work::WorkPool>();
+		}
+		conflux::http::Router router;
+		router.serve_static("/files", directory, options);
+		ScopedTestServer server{mw_config(), std::move(router)};
+		for (std::string_view const method: {"GET", "HEAD"}) {
+			for (std::string_view const encoding: {"identity;q=0, *;q=0", "identity;q=0, gzip", "*;q=0"}) {
+				CAPTURE(offload, method, encoding);
+				auto const response = raw_request_on(
+					server.port(),
+					method,
+					"/files/",
+					{},
+					std::format("Accept-Encoding: {}\r\n", encoding));
+				CHECK(response.starts_with("HTTP/1.1 406"));
+				CHECK(extract_header(response, "Vary") == "Accept-Encoding");
+				CHECK(extract_header(response, "Content-Length") == "0");
+				CHECK(response_body(response).empty());
+			}
+			for (std::string_view const headers:
+				 {"", "Accept-Encoding: gzip\r\n", "Accept-Encoding: identity;q=0.1, *;q=0\r\n"}) {
+				auto const response = raw_request_on(server.port(), method, "/files/", {}, headers);
+				CHECK(response.starts_with("HTTP/1.1 200"));
+				CHECK(extract_header(response, "Vary") == "Accept-Encoding");
+				CHECK(extract_header(response, "Content-Encoding").empty());
+				if (method == "HEAD") {
+					CHECK(response_body(response).empty());
+				} else {
+					CHECK(response_body(response).contains("entry.txt"));
+				}
+			}
+		}
+		auto const redirect = raw_request_on(server.port(), "GET", "/files", {}, "Accept-Encoding: identity;q=0\r\n");
+		CHECK(redirect.starts_with("HTTP/1.1 308"));
+	}
+}
+
+TEST_CASE(
+	"static HTTP/1.0 responses preserve the version across streamed and offloaded mapped files",
+	"[http.static][review-regression]") {
+	char directory[] = "/tmp/conflux_http10_static_XXXXXX";
+	REQUIRE(::mkdtemp(directory) != nullptr);
+	StaticDirectoryCleanup const cleanup{directory};
+	write_file(directory, "file.txt", "file-body");
+	for (bool const offload: {false, true}) {
+		CAPTURE(offload);
+		conflux::http::StaticOptions options;
+		if (offload) {
+			options.offload_pool = std::make_shared<conflux::work::WorkPool>();
+		}
+		conflux::http::Router router;
+		router.serve_static("/s", directory, options);
+		ScopedTestServer server{mw_config(), std::move(router)};
+		LocalTcpClient client{server.port()};
+		client.set_recv_timeout(std::chrono::seconds{2});
+		constexpr std::string_view request{
+			"GET /s/file.txt HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+			"GET /s/file.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"};
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		auto const received = read_until_close_with_state(client.fd());
+		REQUIRE(received.closed());
+		CHECK(received.bytes.starts_with("HTTP/1.0 200"));
+		CHECK(received.bytes.find("file-bodyHTTP/1.1 200") != std::string::npos);
+		CHECK(received.bytes.ends_with("file-body"));
+	}
+}
+
+TEST_CASE(
+	"static asynchronous DELETE retains containment when the parent changes before submission",
+	"[http.static][review-regression]") {
+	char mounted[] = "/tmp/conflux_delete_root_XXXXXX";
+	char outside[] = "/tmp/conflux_delete_outside_XXXXXX";
+	REQUIRE(::mkdtemp(mounted) != nullptr);
+	StaticDirectoryCleanup const mounted_cleanup{mounted};
+	REQUIRE(::mkdtemp(outside) != nullptr);
+	StaticDirectoryCleanup const outside_cleanup{outside};
+	auto const nested = std::string{mounted} + "/nested";
+	auto const moved = std::string{mounted} + "/moved";
+	REQUIRE(std::filesystem::create_directory(nested));
+	write_file(nested, "file.txt", "mounted-body");
+	write_file(outside, "file.txt", "outside-body");
+	std::atomic_bool deferred{};
+	std::atomic_int mutation_error{};
+	conflux::http::Router router;
+	router.use([&](conflux::http::RequestView const &request, conflux::http::Router::Handler const &next) {
+		auto response = next(request);
+		if (request.method == "DELETE" && response.is_deferred()) {
+			deferred.store(true);
+			std::error_code error;
+			std::filesystem::rename(nested, moved, error);
+			if (!error) {
+				std::filesystem::create_directory_symlink(outside, nested, error);
+			}
+			if (error) {
+				std::cerr << "static delete parent mutation failed: " << error.message() << '\n';
+				mutation_error.store(error.value());
+			}
+		}
+		return response;
+	});
+	router.serve_static("/files", mounted, {.allow_delete = true});
+	auto config = mw_config();
+	config.rings = 1;
+	config.sqpoll = false;
+	ScopedTestServer server{config, std::move(router)};
+	auto const response = raw_request_on(server.port(), "DELETE", "/files/nested/file.txt");
+	CHECK(deferred.load());
+	CHECK(mutation_error.load() == 0);
+	CHECK(response.starts_with("HTTP/1.1 500"));
+	CHECK(std::filesystem::exists(moved + "/file.txt"));
+	std::ifstream preserved{std::string{outside} + "/file.txt"};
+	CHECK(std::string{std::istreambuf_iterator<char>{preserved}, std::istreambuf_iterator<char>{}} == "outside-body");
 }

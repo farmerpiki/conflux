@@ -5,6 +5,7 @@ import conflux.net.auth;
 import conflux.net.config;
 import conflux.net.metrics;
 import conflux.net.router;
+import conflux.work;
 import conflux.tests.support;
 
 using conflux::http::Config;
@@ -208,4 +209,22 @@ TEST_CASE(
 	reg.record("GET", 999, std::chrono::milliseconds{1});
 	auto out = reg.format_prometheus();
 	REQUIRE(out.find("http_requests_total{method=\"GET\",status=\"other\"}") != std::string::npos);
+}
+
+TEST_CASE(
+	"metrics: deferred responses record final status exactly once") {
+	conflux::http::MetricsRegistry registry;
+	conflux::http::Router router;
+	router.use(conflux::http::metrics_middleware(registry));
+	router.get("/async", [](conflux::http::OwnedRequest const &) -> conflux::work::root::Task<conflux::http::Response> {
+		auto [task, source] = conflux::work::root::make_task_source<conflux::http::Response>();
+		auto const _ = source.try_set_value(
+			conflux::work::root::Success<conflux::http::Response>{conflux::http::Response::text("failed", 500)});
+		return std::move(task);
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(http_get_on(server.port(), "/async").starts_with("HTTP/1.1 500"));
+	auto const metrics = registry.format_prometheus();
+	CHECK(metrics.find("http_requests_total{method=\"GET\",status=\"5xx\"} 1") != std::string::npos);
+	CHECK(metrics.find("http_requests_total{method=\"GET\",status=\"2xx\"} 1") == std::string::npos);
 }

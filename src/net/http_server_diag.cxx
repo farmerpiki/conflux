@@ -218,6 +218,7 @@ void Ring::dispatch_cqe_fatal(
 		case Op::Send:
 		case Op::SendZc:
 		case Op::Timer:
+		case Op::TimerUpdate:
 		case Op::FileIo:
 		case Op::SsePoll:
 		case Op::DeferredPoll:

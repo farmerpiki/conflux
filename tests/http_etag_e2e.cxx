@@ -5,6 +5,7 @@ import conflux.net.config;
 import conflux.net.etag;
 import conflux.net.router;
 import conflux.tests.support;
+import conflux.work;
 
 using namespace conflux::tests;
 
@@ -205,4 +206,163 @@ TEST_CASE(
 	REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
 	CHECK(client.read_until_close().starts_with("HTTP/1.1 412"));
 	CHECK(writes->load() == 0);
+}
+
+TEST_CASE(
+	"etag: repeated conditions include later matching fields") {
+	ensure_etag_server();
+	auto initial = http_get_on(g_etag_port, "/content");
+	auto etag = extract_header(initial, "ETag");
+	REQUIRE(!etag.empty());
+	auto response =
+		http_get_on(g_etag_port, "/content", std::format("If-None-Match: \"other\"\r\nIf-None-Match: {}\r\n", etag));
+	CHECK(response.starts_with("HTTP/1.1 304"));
+	conflux::http::Router router;
+	router.use(conflux::http::etag_middleware({.current_etag = [](conflux::http::RequestView const &) {
+		return std::optional<std::string>{"\"current\""};
+	}}));
+	router.post("/write", [](conflux::http::RequestView const &) { return conflux::http::Response::text("written"); });
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto blocked = http_post_on(
+		server.port(),
+		"/write",
+		"text/plain",
+		"body",
+		"If-None-Match: \"other\"\r\nIf-None-Match: \"current\"\r\n");
+	CHECK(blocked.starts_with("HTTP/1.1 412"));
+}
+
+TEST_CASE(
+	"etag: supplied validator still handles conditional retrieval") {
+	conflux::http::Router router;
+	router.use(conflux::http::etag_middleware());
+	router.get("/custom", [](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text("body");
+		response.headers["ETag"] = "\"custom\"";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto response = http_get_on(server.port(), "/custom", "If-None-Match: \"custom\"\r\n");
+	CHECK(response.starts_with("HTTP/1.1 304"));
+	CHECK(extract_header(response, "ETag") == "\"custom\"");
+}
+
+TEST_CASE(
+	"etag: conditional response preserves repeated cache metadata") {
+	conflux::http::Router router;
+	router.use(conflux::http::etag_middleware());
+	router.get("/vary", [](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text("body");
+		response.headers["ETag"] = "\"full\"";
+		response.headers.append("Vary", "Accept-Encoding");
+		response.headers.append("Vary", "Accept-Language");
+		response.headers.append("Cache-Control", "public");
+		response.headers.append("Cache-Control", "max-age=60");
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/vary", "If-None-Match: \"full\"\r\n");
+	CHECK(response.starts_with("HTTP/1.1 304"));
+	CHECK(response.find("Vary: Accept-Encoding\r\n") != std::string::npos);
+	CHECK(response.find("Vary: Accept-Language\r\n") != std::string::npos);
+	CHECK(response.find("Cache-Control: public\r\n") != std::string::npos);
+	CHECK(response.find("Cache-Control: max-age=60\r\n") != std::string::npos);
+}
+
+TEST_CASE(
+	"etag: partial content requires a full representation validator") {
+	conflux::http::Router router;
+	router.use(conflux::http::etag_middleware());
+	router.get("/range", [](conflux::http::RequestView const &request) {
+		auto response = conflux::http::Response::text("abc", 206);
+		response.headers["Content-Range"] = "bytes 0-2/12";
+		if (request.header("x-validator") == "yes") {
+			response.headers["ETag"] = "\"whole-representation\"";
+		}
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const partial = http_get_on(server.port(), "/range");
+	CHECK(partial.starts_with("HTTP/1.1 206"));
+	CHECK(extract_header(partial, "ETag").empty());
+	CHECK(extract_body(partial) == "abc");
+	auto const conditional =
+		http_get_on(server.port(), "/range", "X-Validator: yes\r\nIf-None-Match: \"whole-representation\"\r\n");
+	CHECK(conditional.starts_with("HTTP/1.1 304"));
+	CHECK(extract_header(conditional, "ETag") == "\"whole-representation\"");
+}
+
+TEST_CASE(
+	"etag: deferred responses generate and evaluate validators") {
+	auto pool = std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1});
+	conflux::http::Router router;
+	router.use(conflux::http::etag_middleware());
+	router.get("/later", [pool](conflux::http::RequestView const &) {
+		auto pending = std::make_shared<conflux::http::DeferredResponse>();
+		if (!pool->enqueue([pending] {
+				std::this_thread::sleep_for(std::chrono::milliseconds{20});
+				pending->complete(conflux::http::Response::text("deferred representation"));
+			})) {
+			return conflux::http::Response::internal_error();
+		}
+		return conflux::http::Response::deferred(pending);
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/later");
+	REQUIRE(response.starts_with("HTTP/1.1 200"));
+	auto const validator = extract_header(response, "ETag");
+	REQUIRE(!validator.empty());
+	CHECK(extract_body(response) == "deferred representation");
+	auto const conditional = http_get_on(server.port(), "/later", std::format("If-None-Match: {}\r\n", validator));
+	CHECK(conditional.starts_with("HTTP/1.1 304"));
+	CHECK(extract_body(conditional).empty());
+}
+
+TEST_CASE(
+	"etag: wildcard conditions match existing empty representations") {
+	ensure_etag_server();
+	auto const response = http_get_on(g_etag_port, "/empty", "If-None-Match: *\r\n");
+	CHECK(response.starts_with("HTTP/1.1 304"));
+	CHECK(extract_body(response).empty());
+	CHECK(extract_header(response, "ETag").empty());
+}
+
+TEST_CASE(
+	"etag: conditional responses preserve cookies and applicable response policy") {
+	for (bool deferred: {false, true}) {
+		conflux::http::Router router;
+		router.use(conflux::http::etag_middleware());
+		router.get("/metadata", [deferred](conflux::http::RequestView const &) {
+			auto response = conflux::http::Response::text("representation");
+			response.headers.append("ETag", "\"metadata\"");
+			response.set_cookie("first", "one", "Path=/");
+			response.headers.append("Set-Cookie", "second=two; Path=/");
+			response.headers.append("Access-Control-Allow-Origin", "https://example.test");
+			response.headers.append("Content-Security-Policy", "default-src 'self'");
+			response.headers.append("X-Metadata", "first");
+			response.headers.append("X-Metadata", "second");
+			response.headers.append("Repr-Digest", "sha-256=:selected-representation:");
+			response.headers.append("Content-Digest", "sha-256=:message-content:");
+			response.headers.append("Content-Length", "14");
+			if (!deferred) {
+				return response;
+			}
+			auto pending = std::make_shared<conflux::http::DeferredResponse>();
+			pending->complete(std::move(response));
+			return conflux::http::Response::deferred(pending);
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		auto const response = http_get_on(server.port(), "/metadata", "If-None-Match: \"metadata\"\r\n");
+		REQUIRE(response.starts_with("HTTP/1.1 304"));
+		CHECK(response.find("Set-Cookie: first=one; Path=/\r\n") != std::string::npos);
+		CHECK(response.find("Set-Cookie: second=two; Path=/\r\n") != std::string::npos);
+		CHECK(response.find("Access-Control-Allow-Origin: https://example.test\r\n") != std::string::npos);
+		CHECK(response.find("Content-Security-Policy: default-src 'self'\r\n") != std::string::npos);
+		CHECK(response.find("X-Metadata: first\r\n") != std::string::npos);
+		CHECK(response.find("X-Metadata: second\r\n") != std::string::npos);
+		CHECK(response.find("Repr-Digest: sha-256=:selected-representation:\r\n") != std::string::npos);
+		CHECK(response.find("Content-Digest:") == std::string::npos);
+		CHECK(response.find("Content-Length:") == std::string::npos);
+		CHECK(extract_body(response).empty());
+	}
 }

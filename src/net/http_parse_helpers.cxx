@@ -1,4 +1,5 @@
 module;
+#include <ctime>
 
 export module conflux.net.http.parse_helpers;
 
@@ -63,6 +64,75 @@ export [[nodiscard]] bool parse_chunk_size_line(
 		while (!size_digits.empty() && (size_digits.back() == ' ' || size_digits.back() == '\t')) {
 			size_digits.remove_suffix(1);
 		}
+		auto pos = semi;
+		auto skip_ows = [&] {
+			while (pos < size_line_raw.size() && (size_line_raw[pos] == ' ' || size_line_raw[pos] == '\t')) {
+				++pos;
+			}
+		};
+		while (pos < size_line_raw.size()) {
+			if (size_line_raw[pos++] != ';') {
+				return false;
+			}
+			skip_ows();
+			auto const name_start = pos;
+			while (pos < size_line_raw.size()
+				   && size_line_raw[pos] != ';'
+				   && size_line_raw[pos] != '='
+				   && size_line_raw[pos] != ' '
+				   && size_line_raw[pos] != '\t') {
+				++pos;
+			}
+			if (!is_valid_header_name(size_line_raw.substr(name_start, pos - name_start))) {
+				return false;
+			}
+			skip_ows();
+			if (pos < size_line_raw.size() && size_line_raw[pos] == '=') {
+				++pos;
+				skip_ows();
+				if (pos == size_line_raw.size()) {
+					return false;
+				}
+				if (size_line_raw[pos] == '"') {
+					++pos;
+					bool closed{};
+					while (pos < size_line_raw.size()) {
+						auto c = static_cast<unsigned char>(size_line_raw[pos++]);
+						if (c == '"') {
+							closed = true;
+							break;
+						}
+						if (c == '\\') {
+							if (pos == size_line_raw.size()) {
+								return false;
+							}
+							c = static_cast<unsigned char>(size_line_raw[pos++]);
+						}
+						if ((c < 0x20U && c != '\t') || c == 0x7FU) {
+							return false;
+						}
+					}
+					if (!closed) {
+						return false;
+					}
+				} else {
+					auto const value_start = pos;
+					while (pos < size_line_raw.size()
+						   && size_line_raw[pos] != ';'
+						   && size_line_raw[pos] != ' '
+						   && size_line_raw[pos] != '\t') {
+						++pos;
+					}
+					if (!is_valid_header_name(size_line_raw.substr(value_start, pos - value_start))) {
+						return false;
+					}
+				}
+				skip_ows();
+			}
+			if (pos < size_line_raw.size() && size_line_raw[pos] != ';') {
+				return false;
+			}
+		}
 	}
 	if (size_digits.empty() || size_digits.size() > kMaxChunkHexDigits) {
 		return false;
@@ -100,6 +170,23 @@ export [[nodiscard]] bool accept_chunk_trailer_line(
 	return true;
 }
 
+export [[nodiscard]] bool accept_chunk_trailer_line(
+	std::string_view line,
+	std::size_t &trailer_lines,
+	std::size_t &trailer_bytes) {
+	if (line.empty()) {
+		return true;
+	}
+	auto const colon = line.find(':');
+	if (colon == std::string_view::npos
+		|| !is_valid_header_name(line.substr(0, colon))
+		|| !is_valid_header_value(line.substr(colon + 1))
+		|| is_response_framing_header(line.substr(0, colon))) {
+		return false;
+	}
+	return accept_chunk_trailer_line(line.size() + 2, trailer_lines, trailer_bytes);
+}
+
 export [[nodiscard]] std::string_view content_type_media_type(
 	std::string_view content_type) noexcept {
 	auto const semi = content_type.find(';');
@@ -127,12 +214,14 @@ export [[nodiscard]] bool content_type_is_json_like(
 	std::string_view content_type) noexcept {
 	auto const media_type = content_type_media_type(content_type);
 	return conflux::http::ascii_iequals(media_type, "application/json")
-		|| (media_type.ends_with("+json") && media_type.find('/') != std::string_view::npos);
+		|| ((media_type.size() >= 5 && conflux::http::ascii_iequals(media_type.substr(media_type.size() - 5), "+json"))
+			&& media_type.find('/') != std::string_view::npos);
 }
 
-export void parse_urlencoded(
+export bool parse_urlencoded(
 	std::string_view data,
-	conflux::http::HttpFieldsView &out) {
+	conflux::http::HttpFieldsView &out,
+	std::size_t max_fields = std::numeric_limits<std::size_t>::max()) {
 	if (!data.empty()) {
 		std::size_t fields = 0;
 		std::size_t pos = 0;
@@ -140,7 +229,9 @@ export void parse_urlencoded(
 			auto const amp = data.find('&', pos);
 			auto const component_size = (amp == std::string_view::npos) ? data.size() - pos : amp - pos;
 			if (component_size != 0) {
-				++fields;
+				if (++fields > max_fields) {
+					return false;
+				}
 			}
 			if (amp == std::string_view::npos) {
 				break;
@@ -175,6 +266,7 @@ export void parse_urlencoded(
 		}
 		pos = amp + 1;
 	}
+	return true;
 }
 
 export enum class ChunkedDecodePhase : std::uint8_t {
@@ -231,7 +323,11 @@ export [[nodiscard]] std::int64_t decode_chunked_incremental(
 			{
 				auto const crlf = raw.find("\r\n", st.pos);
 				if (crlf == std::string_view::npos) {
-					if (raw.size() - st.pos > kMaxChunkSizeLineBytes) {
+					auto pending = raw.substr(st.pos);
+					if (pending.ends_with('\r')) {
+						pending.remove_suffix(1);
+					}
+					if (pending.size() > kMaxChunkSizeLineBytes) {
 						return -1;
 					}
 					return 0;
@@ -290,7 +386,13 @@ export [[nodiscard]] std::int64_t decode_chunked_incremental(
 			{
 				auto const next = raw.find("\r\n", st.pos);
 				if (next == std::string_view::npos) {
-					if (raw.size() - st.pos + 2 > kMaxChunkTrailerBytes) {
+					auto pending = raw.substr(st.pos);
+					if (pending.ends_with('\r')) {
+						pending.remove_suffix(1);
+					}
+					if (!pending.empty()
+						&& (pending.size() > kMaxChunkTrailerBytes - 2
+							|| st.trailer_bytes > kMaxChunkTrailerBytes - 2 - pending.size())) {
 						return -1;
 					}
 					return 0;
@@ -300,8 +402,7 @@ export [[nodiscard]] std::int64_t decode_chunked_incremental(
 					st.phase = ChunkedDecodePhase::Complete;
 					return static_cast<std::int64_t>(st.pos - body_start);
 				}
-				auto const line_bytes = next - st.pos + 2;
-				if (!accept_chunk_trailer_line(line_bytes, st.trailer_lines, st.trailer_bytes)) {
+				if (!accept_chunk_trailer_line(raw.substr(st.pos, next - st.pos), st.trailer_lines, st.trailer_bytes)) {
 					return -1;
 				}
 				st.pos = next + 2;

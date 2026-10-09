@@ -18,6 +18,7 @@ import conflux.json;
 import conflux.http.extended;
 import conflux.net.config;
 import conflux.net.http_server;
+import conflux.net.http.parse_helpers;
 import conflux.net.redirect;
 import conflux.net.router;
 import conflux.tests.support;
@@ -26,6 +27,41 @@ import conflux.work;
 using conflux::http::Config;
 using namespace conflux::json;
 using namespace conflux::tests;
+
+TEST_CASE(
+	"http1: streaming requests preserve query presence through public request ownership",
+	"[http1][uri]") {
+	conflux::http::Router router;
+	router.add_upload_context_with_timeout(
+		"POST",
+		"/stream/{id}",
+		nullptr,
+		[](conflux::http::RequestView req,
+		   conflux::http::RequestContext const &ctx) -> conflux::work::Task<conflux::http::Response> {
+			conflux::http::UploadBody upload{ctx.upload_body};
+			std::string payload;
+			while (true) {
+				auto chunk = co_await upload.read();
+				if (!chunk) {
+					co_return conflux::http::upload_error_response(chunk.error());
+				}
+				if (!*chunk) {
+					break;
+				}
+				payload += (*chunk)->text_view();
+			}
+			auto const owned = req.to_owned();
+			co_return conflux::http::Response::text(
+				std::format("{}:{}:{}:{}", req.query_present, owned.query_present, req.query_string, payload));
+		});
+	ScopedTestServer origin{mw_config(), std::move(router)};
+	for (std::string_view const suffix: {"", "?", "?x=1"}) {
+		auto const response = http_post_on(origin.port(), std::format("/stream/1{}", suffix), "text/plain", "abc");
+		REQUIRE(response.starts_with("HTTP/1.1 200"));
+		CHECK(response.ends_with(
+			std::format("{}:{}:{}:abc", !suffix.empty(), !suffix.empty(), suffix.empty() ? suffix : suffix.substr(1))));
+	}
+}
 
 namespace {
 
@@ -733,4 +769,1112 @@ TEST_CASE(
 	auto const response = client.read_until_close();
 	CHECK(response.starts_with("HTTP/1.1 200"));
 	CHECK(response.ends_with("\r\n\r\nhello"));
+}
+
+TEST_CASE(
+	"HTTP compliance: SSE retains middleware response metadata") {
+	conflux::http::Router router;
+	router.use([](conflux::http::RequestView const &req, conflux::http::Router::Handler const &next) {
+		auto response = next(req);
+		response.status = 201;
+		response.status_text = "Created";
+		response.headers["Access-Control-Allow-Origin"] = "https://example.test";
+		response.headers["X-Request-Id"] = "event-id";
+		response.set_cookie("session", "events");
+		return response;
+	});
+	router.get("/events", [](conflux::http::OwnedRequest const &) {
+		auto channel = std::make_shared<conflux::http::SseChannel>();
+		auto _ = channel->send("data: event\n\n");
+		channel->close();
+		return conflux::http::Response::sse(std::move(channel));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/events");
+	CHECK(response.starts_with("HTTP/1.1 201 Created\r\n"));
+	CHECK(response.find("Access-Control-Allow-Origin: https://example.test\r\n") != std::string::npos);
+	CHECK(response.find("X-Request-Id: event-id\r\n") != std::string::npos);
+	CHECK(response.find("Set-Cookie: session=events") != std::string::npos);
+	CHECK(response.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
+	CHECK(response.find("Content-Length:") == std::string::npos);
+}
+
+TEST_CASE(
+	"HTTP/1.0 validates supplied Host while allowing its omission") {
+	conflux::http::Router router;
+	router.get("/host", [](conflux::http::RequestView const &) { return conflux::http::Response::text("ok"); });
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (std::string_view const headers:
+		 {"", "Host: localhost\r\n", "Host: first.example\r\nHost: second.example\r\n", "Host: bad host\r\n"}) {
+		LocalTcpClient client{server.port()};
+		auto const _ = client.send(std::format("GET /host HTTP/1.0\r\n{}Connection: close\r\n\r\n", headers));
+		auto const response = client.read_one_response();
+		bool const valid = headers.empty() || headers == "Host: localhost\r\n";
+		CHECK(response.starts_with(valid ? "HTTP/1.0 200" : "HTTP/1.0 400"));
+	}
+}
+TEST_CASE(
+	"HTTP 205 suppresses content and preserves persistent response framing") {
+	conflux::http::Router router;
+	router.get("/reset", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::text("forbidden", 205);
+	});
+	router.get("/next", [](conflux::http::RequestView const &) { return conflux::http::Response::text("next"); });
+	ScopedTestServer server{mw_config(), std::move(router)};
+	LocalTcpClient client{server.port()};
+	auto const _ = client.send(
+		"GET /reset HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\nConnection: "
+		"close\r\n\r\n");
+	auto const wire = client.read_until_close();
+	auto const headers_end = wire.find("\r\n\r\n");
+	REQUIRE(headers_end != std::string::npos);
+	auto const reset = std::string_view{wire}.substr(0, headers_end + 4);
+	CHECK(reset.starts_with("HTTP/1.1 205"));
+	CHECK(reset.find("Content-Length: 0\r\n") != std::string::npos);
+	CHECK(reset.find("forbidden") == std::string::npos);
+	auto const next = std::string_view{wire}.substr(headers_end + 4);
+	CHECK(next.starts_with("HTTP/1.1 200"));
+	CHECK(next.ends_with("next"));
+}
+
+TEST_CASE(
+	"HTTP receive buffering remains bounded during an in-flight large response") {
+	auto cfg = mw_config();
+	cfg.max_body_size = 16;
+	cfg.parser_limits.max_chunks = 1;
+	cfg.parser_limits.max_header_block_size = 4096;
+	cfg.parser_limits.max_request_line_size = 2048;
+	conflux::http::Router router;
+	router.get("/large", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::text(std::string(8 * 1024 * 1024, 'x'));
+	});
+	ScopedTestServer server{cfg, std::move(router)};
+	LocalTcpClient client{server.port()};
+	int const small_window = 1024;
+	REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &small_window, sizeof(small_window)) == 0);
+	REQUIRE(client.send("GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n") > 0);
+	std::this_thread::sleep_for(std::chrono::milliseconds{100});
+	REQUIRE(client.send(std::string(65536, 'x')) > 0);
+	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+	while (server.metrics().rejections.body_too_large == 0 && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{10});
+	}
+	CHECK(server.metrics().rejections.body_too_large == 1);
+}
+
+TEST_CASE(
+	"HTTP stalled response sends close before drain") {
+	auto cfg = mw_config();
+	cfg.request_timeout_ms = 300;
+	conflux::http::Router router;
+	router.get("/large", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::text(std::string(8 * 1024 * 1024, 'x'));
+	});
+	ScopedTestServer server{cfg, std::move(router)};
+	LocalTcpClient client{server.port()};
+	int const small_window = 1024;
+	REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &small_window, sizeof(small_window)) == 0);
+	REQUIRE(client.send("GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n") > 0);
+	std::this_thread::sleep_for(std::chrono::milliseconds{100});
+	auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+	while (server.metrics().pressure.connections_closed_for_pressure == 0
+		   && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{10});
+	}
+	CHECK(server.metrics().pressure.connections_closed_for_pressure == 1);
+	CHECK(http_get_on(server.port(), "/large", "Connection: close\r\n").starts_with("HTTP/1.1 200"));
+}
+
+TEST_CASE(
+	"deferred responses retain middleware metadata and merge Vary dimensions") {
+	conflux::http::Router router;
+	router.use([](conflux::http::RequestView const &req, conflux::http::Router::Handler const &next) {
+		auto response = next(req);
+		response.headers["X-Middleware"] = "present";
+		response.headers["Vary"] = "Origin";
+		response.set_cookie("middleware", "yes");
+		return response;
+	});
+	router.get("/async", [](conflux::http::OwnedRequest const &) -> conflux::work::root::Task<conflux::http::Response> {
+		auto [task, source] = conflux::work::root::make_task_source<conflux::http::Response>();
+		auto response = conflux::http::Response::text("async");
+		response.headers["Vary"] = "Accept-Encoding";
+		response.set_cookie("handler", "yes");
+		auto const _ = source.try_set_value(conflux::work::root::Success<conflux::http::Response>{std::move(response)});
+		return std::move(task);
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/async");
+	CHECK(response.starts_with("HTTP/1.1 200"));
+	CHECK(response.ends_with("async"));
+	CHECK(response.find("X-Middleware: present\r\n") != std::string::npos);
+	CHECK(response.find("Vary: Accept-Encoding, Origin\r\n") != std::string::npos);
+	CHECK(response.find("Set-Cookie: middleware=yes") != std::string::npos);
+	CHECK(response.find("Set-Cookie: handler=yes") != std::string::npos);
+}
+
+TEST_CASE(
+	"HTTP parameter admission rejects excessive query and form fields") {
+	auto cfg = mw_config();
+	cfg.parser_limits.max_parameter_fields = 4;
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	auto handler = [&](conflux::http::RequestView const &req) {
+		++calls;
+		return conflux::http::Response::text(std::format("{}:{}", req.query.size(), req.form.size()));
+	};
+	router.get("/fields", handler);
+	router.post("/fields", handler);
+	ScopedTestServer server{cfg, std::move(router)};
+	CHECK(http_get_on(server.port(), "/fields?a=1&b=2&c=3&d=4").ends_with("4:0"));
+	CHECK(http_get_on(server.port(), "/fields?a&b&c&d&e").starts_with("HTTP/1.1 400"));
+	for (auto const &body: {std::string{"a&b&c&d"}, std::string{"a&b&c&d&e"}, std::string(200000, '&') + "a&b&c&d&e"}) {
+		LocalTcpClient client{server.port()};
+		REQUIRE(
+			client.send(
+				std::format(
+					"POST /fields HTTP/1.1\r\nHost: localhost\r\nContent-Type: "
+					"application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.size(),
+					body))
+			> 0);
+		auto const response = client.read_one_response();
+		CHECK(response.starts_with(body == "a&b&c&d" ? "HTTP/1.1 200" : "HTTP/1.1 400"));
+	}
+	CHECK(calls == 2);
+}
+
+TEST_CASE(
+	"deferred RequestView handlers retain middleware-owned request data") {
+	conflux::work::WorkPool pool{{.threads = 1}};
+	conflux::http::Router router;
+	router.use([](conflux::http::RequestView const &req, conflux::http::Router::Handler const &next) {
+		auto owned = req.to_owned();
+		owned.headers["X-Transient"] = std::string(200, 't');
+		return next(conflux::http::RequestView{owned});
+	});
+	router.get(
+		"/view",
+		[&](conflux::http::RequestView const &req) -> conflux::work::root::Task<conflux::http::Response> {
+			auto const _ = co_await conflux::work::async_run_on(pool, [] {
+				std::this_thread::sleep_for(std::chrono::milliseconds{25});
+				return true;
+			});
+			co_return conflux::http::Response::text(std::string{req.headers["X-Transient"]});
+		});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/view");
+	CHECK(response.ends_with(std::string(200, 't')));
+}
+
+TEST_CASE(
+	"HTTP buffered multipart admission rejects partial and oversized parts") {
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	router.post("/parts", [&](conflux::http::RequestView const &req) {
+		++calls;
+		return conflux::http::Response::text(std::string{req.form["first"]});
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const initial = std::string{"--b\r\nContent-Disposition: form-data; name=\"first\"\r\n\r\nvalid\r\n--b"};
+	for (auto const &suffix:
+		 {std::string{"--\r\n"},
+		  std::string{},
+		  std::string{"\r\nContent-Disposition: form-data; name=\"second\"\r\n"},
+		  std::string{"\r\nContent-Disposition: form-data; name=\"second\"\r\n\r\nmissing-end"},
+		  std::string{"\r\nX-Large: "} + std::string(17000, 'x') + "\r\n\r\nvalue\r\n--b--\r\n"}) {
+		auto const body = initial + suffix;
+		LocalTcpClient client{server.port()};
+		REQUIRE(
+			client.send(
+				std::format(
+					"POST /parts HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\n"
+					"Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.size(),
+					body))
+			> 0);
+		auto const response = client.read_one_response();
+		CHECK(response.starts_with(suffix == "--\r\n" ? "HTTP/1.1 200" : "HTTP/1.1 400"));
+	}
+	CHECK(calls == 1);
+}
+
+TEST_CASE(
+	"HTTP multipart: buffered and streaming metadata and padded delimiters agree") {
+	conflux::http::Router router;
+	router.post("/buffered", [](conflux::http::RequestView const &req) {
+		return conflux::http::Response::text(std::string{req.form["title"]});
+	});
+	router.add_upload_context_with_timeout(
+		"POST",
+		"/streaming",
+		nullptr,
+		[](conflux::http::RequestView req,
+		   conflux::http::RequestContext const &ctx) -> conflux::work::Task<conflux::http::Response> {
+			conflux::http::MultipartUpload upload{ctx.upload_body, req.header("content-type")};
+			std::string text;
+			while (true) {
+				auto next = co_await upload.read();
+				if (!next) {
+					co_return conflux::http::upload_error_response(next.error());
+				}
+				if (!*next) {
+					break;
+				}
+				if (auto const *data = std::get_if<conflux::http::MultipartPartData>(&**next)) {
+					text += data->text_view();
+				}
+			}
+			co_return conflux::http::Response::text(text);
+		});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (std::string_view const path: {"/buffered", "/streaming"}) {
+		auto const valid =
+			std::string{"--b \t\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nvalue\r\n--b-- \t\r\n"};
+		auto response = http_post_on(server.port(), path, "multipart/form-data; boundary=b", valid);
+		CHECK(response.starts_with("HTTP/1.1 200"));
+		CHECK(response.ends_with("value"));
+		for (std::string_view const headers:
+			 {"Content-Type: text/plain",
+			  "Content-Disposition: attachment; name=\"title\"",
+			  "Content-Disposition: form-data; filename=\"x.txt\"",
+			  "Content-Disposition: form-data; name=\"title\"\r\nContent-Disposition: form-data; name=\"other\"",
+			  "Content-Disposition: form-data; name=\"title\"\r\nX-Part: bad\x01",
+			  "Content-Disposition: form-data; name=\"title\"; name=\"other\"",
+			  "Content-Disposition: form-data; name=\"unterminated"}) {
+			auto const body = std::format("--b\r\n{}\r\n\r\nvalue\r\n--b--\r\n", headers);
+			response = http_post_on(server.port(), path, "multipart/form-data; boundary=b", body);
+			CHECK(response.starts_with("HTTP/1.1 400"));
+		}
+		auto const excessive = "--b"
+							 + std::string(1025, ' ')
+							 + "\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nvalue\r\n--b--\r\n";
+		CHECK(http_post_on(server.port(), path, "multipart/form-data; boundary=b", excessive)
+				  .starts_with("HTTP/1.1 400"));
+	}
+}
+
+TEST_CASE(
+	"HTTP multipart: buffered and streaming quoted-pairs and empty filenames agree") {
+	conflux::http::Router router;
+	router.post("/buffered", [](conflux::http::RequestView const &req) {
+		std::string result;
+		for (auto const &[name, value]: req.form) {
+			result += std::format("T|{}|{}\n", name, value);
+		}
+		for (auto const &file: req.files) {
+			auto copied_file = file;
+			auto moved_file = std::move(copied_file);
+			result += std::format(
+				"F|{}|{}|{}|{}\n",
+				moved_file.name,
+				moved_file.filename,
+				moved_file.content_type,
+				moved_file.data);
+		}
+		return conflux::http::Response::text(std::move(result));
+	});
+	router.add_upload_context_with_timeout(
+		"POST",
+		"/streaming",
+		nullptr,
+		[](conflux::http::RequestView req,
+		   conflux::http::RequestContext const &ctx) -> conflux::work::Task<conflux::http::Response> {
+			conflux::http::MultipartUpload upload{ctx.upload_body, req.header("content-type")};
+			std::string result;
+			while (true) {
+				auto next = co_await upload.read();
+				if (!next) {
+					co_return conflux::http::upload_error_response(next.error());
+				}
+				if (!*next) {
+					break;
+				}
+				if (auto const *begin = std::get_if<conflux::http::MultipartPartBegin>(&**next)) {
+					if (begin->is_file()) {
+						result += std::format("F|{}|{}|{}|", begin->name, begin->filename, begin->content_type);
+					} else {
+						result += std::format("T|{}|", begin->name);
+					}
+				} else if (auto const *data = std::get_if<conflux::http::MultipartPartData>(&**next)) {
+					result += data->text_view();
+				} else {
+					result += '\n';
+				}
+			}
+			co_return conflux::http::Response::text(std::move(result));
+		});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	std::string const body =
+		"--quoted-boundary\r\n"
+		"Content-Disposition: form-data; name=\"fi\\eld\"\r\n\r\nvalue\r\n"
+		"--quoted-boundary\r\n"
+		"Content-Disposition: form-data; name=\"up\\\"load\\\\slot\"; filename=\"a\\;\\\"\\\\b.txt\"\r\n"
+		"Content-Type: text/plain\r\n\r\npayload\r\n"
+		"--quoted-boundary\r\n"
+		"Content-Disposition: form-data; name=\"empty\"; filename=\"\"\r\n\r\nempty-file\r\n"
+		"--quoted-boundary--\r\n";
+	std::string_view const expected =
+		"T|field|value\nF|up\"load\\slot|a;\"\\b.txt|text/plain|payload\nF|empty||text/plain|empty-file\n";
+	for (std::string_view const path: {"/buffered", "/streaming"}) {
+		auto response = http_post_on(server.port(), path, R"(multipart/form-data; boundary="quoted\-boundary")", body);
+		REQUIRE(response.starts_with("HTTP/1.1 200"));
+		CHECK(response.ends_with(expected));
+	}
+}
+
+TEST_CASE(
+	"HTTP fragmented buffered bodies preserve framing and pipelined requests") {
+	conflux::http::Router router;
+	router.post("/echo", [](conflux::http::RequestView const &request) {
+		return conflux::http::Response::text(
+			std::format("{}|{}|{}", request.header("x-marker"), request.query["q"], request.body));
+	});
+	router.get("/next", [](conflux::http::RequestView const &) { return conflux::http::Response::text("next"); });
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (bool const chunked: {false, true}) {
+		LocalTcpClient client{server.port()};
+		std::string headers =
+			"POST /echo?q=one HTTP/1.1\r\nHost: localhost\r\nX-Marker: validated\r\nExpect: 100-continue\r\n";
+		for (unsigned i = 0; i < 40; ++i) {
+			headers += std::format("X-Extra-{}: {}\r\n", i, std::string(128, 'h'));
+		}
+		headers += chunked ? "Transfer-Encoding: chunked\r\n\r\n" : "Content-Length: 1024\r\n\r\n";
+		REQUIRE(client.send(headers) > 0);
+		REQUIRE(client.read_headers().starts_with("HTTP/1.1 100"));
+		for (unsigned i = 0; i < 128; ++i) {
+			REQUIRE(client.send(chunked ? "8\r\nxxxxxxxx\r\n" : "xxxxxxxx") > 0);
+			std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		}
+		if (chunked) {
+			REQUIRE(client.send("0\r\nX-Trailer: ignored\r\n\r\n") > 0);
+		}
+		REQUIRE(client.send("GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") > 0);
+		auto const first = client.read_one_response();
+		CHECK(first.ends_with("validated|one|" + std::string(1024, 'x')));
+		auto const second = client.read_one_response();
+		CHECK(second.ends_with("next"));
+	}
+}
+
+TEST_CASE(
+	"HTTP fragmented headers preserve syntax and reset before pipelined requests") {
+	conflux::http::Router router;
+	router.get("/headers", [](conflux::http::RequestView const &request) {
+		return conflux::http::Response::text(
+			std::format("{}|{}|{}", request.query["q"], request.header("x-marker"), request.headers.count("x-repeat")));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	LocalTcpClient client{server.port()};
+	std::string request =
+		"GET /headers?q=first HTTP/1.1\r\nHost: localhost\r\nX-Marker: retained\r\nX-Repeat: one\r\nX-Repeat: two\r\n";
+	for (unsigned index = 0; index < 16; ++index) {
+		request += std::format("X-Large-{}: {}\r\n", index, std::string(96, 'h'));
+	}
+	request += "\r\n";
+	for (std::size_t offset = 0; offset < request.size(); offset += 7) {
+		auto const fragment = std::string_view{request}.substr(offset, 7);
+		REQUIRE(client.send(fragment) == static_cast<ssize_t>(fragment.size()));
+		std::this_thread::sleep_for(std::chrono::microseconds{100});
+	}
+	REQUIRE(
+		client.send("GET /headers?q=second HTTP/1.1\r\nHost: localhost\r\nX-Marker: next\r\nConnection: close\r\n\r\n")
+		> 0);
+	CHECK(client.read_one_response().ends_with("first|retained|2"));
+	CHECK(client.read_one_response().ends_with("second|next|0"));
+}
+
+TEST_CASE(
+	"HTTP exact header limits allow delimiters split before LF") {
+	auto config = mw_config();
+	config.parser_limits.max_request_line_size = 14;
+	config.parser_limits.max_header_line_size = 7;
+	config.parser_limits.max_header_block_size = 7;
+	conflux::http::Router router;
+	router.get("/", [](conflux::http::RequestView const &) { return conflux::http::Response::text("ok"); });
+	ScopedTestServer server{config, std::move(router)};
+	LocalTcpClient client{server.port()};
+	for (std::string_view fragment: {"GET / HTTP/1.1\r", "\nHost: x\r", "\n\r", "\n"}) {
+		REQUIRE(client.send(fragment) == static_cast<ssize_t>(fragment.size()));
+		std::this_thread::sleep_for(std::chrono::milliseconds{5});
+	}
+	auto const response = client.read_one_response();
+	CHECK(response.starts_with("HTTP/1.1 200"));
+	CHECK(response.ends_with("ok"));
+}
+
+TEST_CASE(
+	"HTTP exact chunk extension and trailer limits survive split delimiters") {
+	conflux::http::Router router;
+	router.post("/buffered", [](conflux::http::RequestView const &request) {
+		return conflux::http::Response::text(std::string{request.body});
+	});
+	router.add_upload_context_with_timeout(
+		"POST",
+		"/streaming",
+		nullptr,
+		[](conflux::http::RequestView,
+		   conflux::http::RequestContext const &context) -> conflux::work::Task<conflux::http::Response> {
+			conflux::http::UploadBody upload{context.upload_body};
+			std::string payload;
+			while (true) {
+				auto chunk = co_await upload.read();
+				if (!chunk) {
+					co_return conflux::http::upload_error_response(chunk.error());
+				}
+				if (!*chunk) {
+					break;
+				}
+				payload += (*chunk)->text_view();
+			}
+			co_return conflux::http::Response::text(std::move(payload));
+		});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const size_line = "1;x=" + std::string(conflux::http::kMaxChunkSizeLineBytes - 4, 'a');
+	auto const trailer = "X-Trailer: " + std::string(conflux::http::kMaxChunkTrailerBytes - 2 - 11, 't');
+	for (std::string_view path: {"/buffered", "/streaming"}) {
+		LocalTcpClient client{server.port()};
+		REQUIRE(
+			client.send(
+				std::format(
+					"POST {} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+					path))
+			> 0);
+		REQUIRE(client.send(size_line + "\r") > 0);
+		std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		REQUIRE(client.send("\na\r\n0\r\n" + trailer + "\r") > 0);
+		std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		REQUIRE(client.send("\n\r\n") > 0);
+		auto const response = client.read_one_response();
+		CHECK(response.starts_with("HTTP/1.1 200"));
+		CHECK(response.ends_with("a"));
+	}
+}
+
+TEST_CASE(
+	"multipart boundary grammar and length agree for buffered and streaming uploads") {
+	auto app = conflux::http::App::default_server();
+	app.post("/buffered", [](conflux::http::RequestView const &) { return conflux::http::Response::text("accepted"); });
+	app.post("/streaming", [](conflux::http::MultipartUpload upload) -> conflux::work::Task<conflux::http::Response> {
+		for (;;) {
+			auto next = co_await upload.read();
+			if (!next) {
+				co_return conflux::http::upload_error_response(next.error());
+			}
+			if (!*next) {
+				break;
+			}
+		}
+		co_return conflux::http::Response::text("accepted");
+	});
+	ScopedTestServer server{mw_config(), std::move(conflux::http::router(app))};
+	for (auto const &boundary:
+		 {std::string(70, 'b'), std::string(71, 'b'), std::string{"bad[boundary"}, std::string{"trailing "}}) {
+		auto const body =
+			"--" + boundary + "\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nx\r\n--" + boundary + "--\r\n";
+		for (std::string_view path: {"/buffered", "/streaming"}) {
+			auto const response =
+				http_post_on(server.port(), path, "multipart/form-data; boundary=\"" + boundary + "\"", body);
+			CHECK(response.starts_with(boundary.size() == 70 ? "HTTP/1.1 200" : "HTTP/1.1 400"));
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP/1.0 chunked requests close after rejection for buffered and upload routes") {
+	auto app = conflux::http::App::default_server();
+	app.post("/buffered", [](conflux::http::RequestView const &) { return conflux::http::Response::text("accepted"); });
+	app.post("/upload", [](conflux::http::UploadBody body) -> conflux::work::Task<conflux::http::Response> {
+		auto const result = co_await body.discard();
+		co_return result ? conflux::http::Response::text("accepted") :
+						   conflux::http::upload_error_response(result.error());
+	});
+	ScopedTestServer server{mw_config(), std::move(conflux::http::router(app))};
+	for (std::string_view path: {"/buffered", "/upload"}) {
+		LocalTcpClient client{server.port()};
+		client.set_recv_timeout(std::chrono::seconds{1});
+		auto const request = std::format(
+			"POST {} HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\nTransfer-Encoding: "
+			"chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+			path);
+		REQUIRE(client.send(request) > 0);
+		auto const response = read_until_close_with_state(client.fd());
+		CHECK(response.closed());
+		CHECK(response.bytes.starts_with("HTTP/1.0 400"));
+		CHECK(extract_header(response.bytes, "Connection") == "close");
+	}
+}
+
+TEST_CASE(
+	"HTTPS redirect matches configured authorities and preserves HEAD and targets") {
+	struct AuthorityCase {
+		std::string_view allowed;
+		std::string_view requested;
+		std::string_view destination;
+	};
+	for (auto const &item: std::array{
+			 AuthorityCase{     "example.com", "EXAMPLE.COM:8080",      "example.com"},
+			 AuthorityCase{"example.com:8080", "EXAMPLE.COM:8080", "example.com:8080"},
+			 AuthorityCase{"example.com:8080", "example.com:8081",                 {}},
+			 AuthorityCase{"example.com:8080",      "example.com",                 {}},
+			 AuthorityCase{           "[::1]",       "[::1]:8080",            "[::1]"},
+			 AuthorityCase{      "[::1]:8080",       "[::1]:8080",       "[::1]:8080"},
+			 AuthorityCase{      "[::1]:8080",       "[::1]:8081",                 {}},
+			 AuthorityCase{      "[::1]:8080",            "[::1]",                 {}},
+			 AuthorityCase{             "::1",       "[::1]:8080",            "[::1]"},
+			 AuthorityCase{             "::1",       "[::2]:8080",                 {}}
+    }) {
+		INFO(item.allowed);
+		INFO(item.requested);
+		auto cfg = mw_config();
+		configure_test_tls(cfg);
+		cfg.http_redirect_to_https = true;
+		cfg.https_redirect_hosts = {std::string{item.allowed}};
+		conflux::http::Router router;
+		ScopedTestServer server{cfg, std::move(router)};
+		for (std::string_view const method: {"GET", "HEAD"}) {
+			for (bool const absolute: {false, true}) {
+				constexpr std::string_view suffix = "/prefix/path%2Fpart?q=a%2Fb&empty=";
+				auto const target = absolute ? std::format("http://{}{}", item.requested, suffix) : std::string{suffix};
+				LocalTcpClient client{server.port()};
+				auto const request = std::format(
+					"{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+					method,
+					target,
+					absolute ? "ignored.test" : item.requested);
+				REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+				auto const response = client.read_until_close();
+				if (item.destination.empty()) {
+					CHECK(response.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+					CHECK(response.find("\r\nLocation:") == std::string::npos);
+				} else {
+					CHECK(response.starts_with("HTTP/1.1 308 Permanent Redirect\r\n"));
+					CHECK(
+						response.find(std::format("\r\nLocation: https://{}{}\r\n", item.destination, suffix))
+						!= std::string::npos);
+				}
+				if (method == "HEAD") {
+					CHECK(response.ends_with("\r\n\r\n"));
+				}
+			}
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP/1 suppresses Proxy-Connection response fields") {
+	conflux::http::Router router;
+	router.get("/headers", [](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text("retained body");
+		response.headers.append("Proxy-Connection", "keep-alive");
+		response.headers.append("pRoXy-CoNnEcTiOn", "close");
+		response.headers["X-End"] = "retained";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/headers");
+	CHECK(response.starts_with("HTTP/1.1 200 OK\r\n"));
+	CHECK(response.ends_with("\r\n\r\nretained body"));
+	CHECK(response.find("\r\nX-End: retained\r\n") != std::string::npos);
+	CHECK(conflux::http::ascii_lower(response).find("\r\nproxy-connection:") == std::string::npos);
+}
+
+TEST_CASE(
+	"streaming HEAD timeout and upload failures retain bodyless response framing") {
+	struct FailureCase {
+		std::string_view framing;
+		std::string_view bytes;
+		int status;
+	};
+	for (auto const &failure: std::array{
+			 FailureCase{         "Content-Length: 4",                       "a", 408},
+			 FailureCase{"Transfer-Encoding: chunked",             "not-hex\r\n", 400},
+			 FailureCase{"Transfer-Encoding: chunked", "5\r\nabcde\r\n0\r\n\r\n", 413}
+    }) {
+		CAPTURE(failure.status);
+		auto config = mw_config();
+		config.max_body_size = 4;
+		config.request_timeout_ms = 100;
+		conflux::http::Router router;
+		auto handler =
+			[](conflux::http::RequestView,
+			   conflux::http::RequestContext const &context) -> conflux::work::Task<conflux::http::Response> {
+			conflux::http::UploadBody body{context.upload_body};
+			auto result = co_await body.discard();
+			co_return result ? conflux::http::Response::text("unexpected payload") :
+							   conflux::http::upload_error_response(result.error());
+		};
+		router.add_upload_context_with_timeout("HEAD", "/upload", nullptr, handler);
+		router.add_upload_context_with_timeout("GET", "/upload", nullptr, handler);
+		ScopedTestServer server{config, std::move(router)};
+		LocalTcpClient client{server.port()};
+		auto const request = std::format(
+			"HEAD /upload HTTP/1.1\r\nHost: localhost\r\n{}\r\nConnection: close\r\n\r\n{}",
+			failure.framing,
+			failure.bytes);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		auto const response = client.read_until_close();
+		CHECK(response.starts_with(std::format("HTTP/1.1 {} ", failure.status)));
+		CHECK(response.ends_with("\r\n\r\n"));
+		if (failure.status == 408) {
+			LocalTcpClient getter{server.port()};
+			REQUIRE(
+				getter.send(
+					"GET /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\na")
+				> 0);
+			auto const timeout = getter.read_until_close();
+			CHECK(timeout.starts_with("HTTP/1.1 408 "));
+			CHECK(timeout.find("body_timeout") != std::string::npos);
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP/1 receive EOF preserves deferred responses and buffered pipelines") {
+	for (bool const chunked: {false, true}) {
+		auto pending = std::make_shared<conflux::http::DeferredResponse>();
+		conflux::http::Router router;
+		router.post("/first", [pending](conflux::http::OwnedRequest const &request) {
+			if (request.body != "first") {
+				return conflux::http::Response::bad_request("incorrect request body");
+			}
+			return conflux::http::Response::deferred(pending);
+		});
+		router.get("/second", [](conflux::http::OwnedRequest const &) {
+			return conflux::http::Response::text("second");
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		LocalTcpClient client{server.port()};
+		timeval const timeout{.tv_sec = 3, .tv_usec = 0};
+		REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+		auto const request =
+			std::string{"POST /first HTTP/1.1\r\nHost: localhost\r\n"}
+			+ (chunked ? "Transfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n" : "Content-Length: 5\r\n\r\nfirst")
+			+ "GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		REQUIRE(::shutdown(client.fd(), SHUT_WR) == 0);
+		std::jthread complete{[pending] {
+			std::this_thread::sleep_for(std::chrono::milliseconds{100});
+			pending->complete(conflux::http::Response::text("first"));
+		}};
+		auto const response = read_until_close_with_state(client.fd());
+		CHECK(response.end == SocketReadEnd::eof);
+		REQUIRE(response.bytes.starts_with("HTTP/1.1 200 "));
+		CHECK(response.bytes.find("\r\n\r\nfirstHTTP/1.1 200 ") != std::string::npos);
+		CHECK(response.bytes.ends_with("\r\n\r\nsecond"));
+		auto const second = response.bytes.find("HTTP/1.1 200 ", 1);
+		REQUIRE(second != std::string::npos);
+		CHECK(response.bytes.find("HTTP/1.1 200 ", second + 1) == std::string::npos);
+	}
+}
+
+TEST_CASE(
+	"HTTP/1 receive EOF preserves deferred deadlines and HEAD framing") {
+	for (std::string_view const method: {"GET", "HEAD"}) {
+		auto pending = std::make_shared<conflux::http::DeferredResponse>();
+		conflux::http::Router router;
+		router.add(method, "/pending", [pending](conflux::http::OwnedRequest const &) {
+			pending->set_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
+			return conflux::http::Response::deferred(pending);
+		});
+		auto config = mw_config();
+		config.request_timeout_ms = 0;
+		ScopedTestServer server{config, std::move(router)};
+		LocalTcpClient client{server.port()};
+		timeval const timeout{.tv_sec = 3, .tv_usec = 0};
+		REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+		auto const request = std::format("{} /pending HTTP/1.1\r\nHost: localhost\r\n\r\n", method);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		REQUIRE(::shutdown(client.fd(), SHUT_WR) == 0);
+		auto const response = read_until_close_with_state(client.fd());
+		CHECK(response.end == SocketReadEnd::eof);
+		REQUIRE(response.bytes.starts_with("HTTP/1.1 504 "));
+		if (method == "HEAD") {
+			CHECK(response.bytes.ends_with("\r\n\r\n"));
+		} else {
+			CHECK_FALSE(response.bytes.ends_with("\r\n\r\n"));
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP/1 receive EOF does not complete partial headers or request bodies") {
+	for (bool const pipeline: {false, true}) {
+		for (bool const partial_header: {false, true}) {
+			auto calls = std::make_shared<std::atomic<unsigned>>(0);
+			conflux::http::Router router;
+			router.get("/first", [](conflux::http::OwnedRequest const &) {
+				return conflux::http::Response::text("first");
+			});
+			router.post("/partial", [calls](conflux::http::OwnedRequest const &) {
+				calls->fetch_add(1);
+				return conflux::http::Response::text("unexpected");
+			});
+			ScopedTestServer server{mw_config(), std::move(router)};
+			LocalTcpClient client{server.port()};
+			timeval const timeout{.tv_sec = 3, .tv_usec = 0};
+			REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+			auto const request =
+				std::string{pipeline ? "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n" : ""}
+				+ (partial_header ? "POST /partial HTTP/1.1\r\nHost:" :
+									"POST /partial HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nabc");
+			REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+			REQUIRE(::shutdown(client.fd(), SHUT_WR) == 0);
+			auto const response = read_until_close_with_state(client.fd());
+			CHECK(response.end == SocketReadEnd::eof);
+			CHECK(calls->load() == 0);
+			if (pipeline) {
+				CHECK(response.bytes.starts_with("HTTP/1.1 200 "));
+				CHECK(response.bytes.ends_with("\r\n\r\nfirst"));
+			} else {
+				CHECK(response.bytes.empty());
+			}
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP/1 receive EOF distinguishes complete and incomplete streaming uploads") {
+	for (bool const complete_body: {false, true}) {
+		auto pending = std::make_shared<conflux::http::DeferredResponse>();
+		conflux::http::Router router;
+		router.add_upload_context_with_timeout(
+			"POST",
+			"/upload",
+			nullptr,
+			[pending](conflux::http::RequestView, conflux::http::RequestContext const &context)
+				-> conflux::work::Task<conflux::http::Response> {
+				conflux::http::UploadBody upload{context.upload_body};
+				for (;;) {
+					auto chunk = co_await upload.read();
+					if (!chunk) {
+						co_return conflux::http::upload_error_response(chunk.error());
+					}
+					if (!*chunk) {
+						break;
+					}
+				}
+				co_return conflux::http::Response::deferred(pending);
+			});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		LocalTcpClient client{server.port()};
+		timeval const timeout{.tv_sec = 3, .tv_usec = 0};
+		REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+		auto const request = std::string{"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n"}
+						   + (complete_body ? "first" : "fir");
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		REQUIRE(::shutdown(client.fd(), SHUT_WR) == 0);
+		std::jthread complete{[pending] {
+			std::this_thread::sleep_for(std::chrono::milliseconds{100});
+			pending->complete(conflux::http::Response::text("uploaded"));
+		}};
+		auto const response = read_until_close_with_state(client.fd());
+		CHECK(response.closed());
+		if (complete_body) {
+			CHECK(response.bytes.starts_with("HTTP/1.1 200 "));
+			CHECK(response.bytes.ends_with("\r\n\r\nuploaded"));
+		} else {
+			CHECK(response.bytes.find("HTTP/1.1 200 ") == std::string::npos);
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP detached buffered requests preserve minimal and absolute-form targets") {
+	conflux::http::Router router;
+	router.get("/", [](conflux::http::RequestView const &request) {
+		return conflux::http::Response::text(
+			std::format(
+				"{}|{}|{}|{}|{}",
+				request.method,
+				request.path,
+				request.version,
+				request.header("host"),
+				request.query["q"]));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	{
+		LocalTcpClient client{server.port()};
+		client.set_recv_timeout(std::chrono::seconds{5});
+		REQUIRE(client.send("GET / HTTP/1.0\r\n\r\n") > 0);
+		CHECK(client.read_until_close().ends_with("GET|/|HTTP/1.0||"));
+	}
+	{
+		LocalTcpClient client{server.port()};
+		client.set_recv_timeout(std::chrono::seconds{5});
+		REQUIRE(
+			client.send("GET http://api.example?q=a%20b HTTP/1.1\r\nHost: ignored.example\r\nConnection: close\r\n\r\n")
+			> 0);
+		CHECK(client.read_until_close().ends_with("GET|/|HTTP/1.1|api.example|a b"));
+	}
+}
+
+TEST_CASE(
+	"HTTP deferred buffered responses retain borrowed body and multipart spans before pipeline advancement") {
+	struct Pending {
+		std::mutex mutex;
+		std::condition_variable changed;
+		std::optional<conflux::http::RequestView> request;
+		std::shared_ptr<conflux::http::DeferredResponse> response;
+	};
+	auto pending = std::make_shared<Pending>();
+	conflux::http::Router router;
+	router.post("/inspect", [pending](conflux::http::RequestView const &request) {
+		auto response = std::make_shared<conflux::http::DeferredResponse>(std::chrono::seconds{5});
+		{
+			std::scoped_lock const lock{pending->mutex};
+			pending->request = request;
+			pending->response = response;
+		}
+		pending->changed.notify_one();
+		return conflux::http::Response::deferred(std::move(response));
+	});
+	router.get("/barrier", [pending](conflux::http::RequestView const &) {
+		std::scoped_lock const lock{pending->mutex};
+		return conflux::http::Response::text("barrier");
+	});
+	router.get("/after", [](conflux::http::RequestView const &) { return conflux::http::Response::text("after"); });
+	auto config = mw_config();
+	config.rings = 1;
+	ScopedTestServer server{config, std::move(router)};
+	for (bool const chunked: {false, true}) {
+		for (unsigned kind = 0; kind < 4; ++kind) {
+			std::string body;
+			std::string content_type = "text/plain";
+			std::string form_value;
+			std::string file_data;
+			if (kind < 2) {
+				body = kind == 0 ? "abc" : std::string(4096, 'x');
+			} else if (kind == 2) {
+				body = "field=one%20two";
+				content_type = "application/x-www-form-urlencoded";
+				form_value = "one two";
+			} else {
+				file_data = std::string(4096, 'f');
+				body =
+					"--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n"
+					"--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.txt\"\r\n"
+					"Content-Type: text/plain\r\n\r\n"
+					+ file_data
+					+ "\r\n--b--\r\n";
+				content_type = "multipart/form-data; boundary=b";
+				form_value = "value";
+			}
+			{
+				std::scoped_lock const lock{pending->mutex};
+				pending->request.reset();
+				pending->response.reset();
+			}
+			LocalTcpClient client{server.port()};
+			client.set_recv_timeout(std::chrono::seconds{5});
+			auto wire = std::format(
+				"POST http://api.example/inspect?q=a%20b HTTP/1.1\r\nHost: ignored.example\r\n"
+				"X-Marker: retained\r\nCookie: session=cookie-value\r\nContent-Type: {}\r\n",
+				content_type);
+			wire +=
+				chunked ? "Transfer-Encoding: chunked\r\n\r\n" : std::format("Content-Length: {}\r\n\r\n", body.size());
+			wire += chunked ? std::format("{:x}\r\n{}\r\n0\r\nX-Trailer: ignored\r\n\r\n", body.size(), body) : body;
+			wire += "GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+			REQUIRE(client.send(wire) == static_cast<ssize_t>(wire.size()));
+			{
+				std::unique_lock lock{pending->mutex};
+				REQUIRE(pending->changed.wait_for(lock, std::chrono::seconds{5}, [&] {
+					return pending->response != nullptr;
+				}));
+			}
+			CHECK(http_get_on(server.port(), "/barrier").ends_with("barrier"));
+			std::shared_ptr<conflux::http::DeferredResponse> deferred;
+			std::string observed;
+			{
+				std::scoped_lock const lock{pending->mutex};
+				auto const &request = *pending->request;
+				observed = std::format(
+					"{}|{}|{}|{}|{}|{}|{}|{}|",
+					request.method,
+					request.path,
+					request.version,
+					request.header("host"),
+					request.header("x-marker"),
+					request.query["q"],
+					request.cookies["session"],
+					request.form["field"]);
+				if (!request.files.empty()) {
+					auto const &file = request.files.front();
+					observed += std::format("{}|{}|{}|", file.name, file.filename, file.data);
+				}
+				observed += request.body;
+				deferred = pending->response;
+			}
+			auto expected = std::format("POST|/inspect|HTTP/1.1|api.example|retained|a b|cookie-value|{}|", form_value);
+			if (kind == 3) {
+				expected += "upload|a.txt|" + file_data + "|";
+			}
+			expected += body;
+			deferred->complete(conflux::http::Response::text(std::move(observed)));
+			auto const responses = client.read_until_close();
+			auto const header_end = responses.find("\r\n\r\n");
+			REQUIRE(header_end != std::string::npos);
+			REQUIRE(responses.size() >= header_end + 4 + expected.size());
+			CHECK(responses.substr(header_end + 4, expected.size()) == expected);
+			auto const second = std::string_view{responses}.substr(header_end + 4 + expected.size());
+			CHECK(second.starts_with("HTTP/1.1 200"));
+			CHECK(second.ends_with("after"));
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP nested deferred transformations preserve intermediate metadata and outer overrides once") {
+	conflux::http::Router router;
+	router.get("/nested", [](conflux::http::RequestView const &request) {
+		auto ready = conflux::http::Response::text("terminal-body");
+		ready.headers = {
+			{"vArY", "Accept-Encoding, accept-encoding"},
+			{"VARY", "Accept-Language, ACCEPT-ENCODING"}
+        };
+		if (request.query["wildcard"] == "terminal") {
+			ready.headers.append("vary", "*");
+		}
+		ready.headers["X-Middle-Override"] = "terminal";
+		ready.headers["X-Outer-Override"] = "terminal";
+		ready.headers["Location"] = "/terminal";
+		ready.set_cookie("terminal", "value");
+		auto inner = std::make_shared<conflux::http::DeferredResponse>();
+		inner->complete(std::move(ready));
+		auto intermediate = conflux::http::Response::deferred(std::move(inner));
+		intermediate.headers.append("vArY", "Origin, origin");
+		intermediate.headers.append("VARY", "Accept-Language, ACCEPT-ENCODING");
+		if (request.query["wildcard"] == "middle") {
+			intermediate.headers.append("vary", "*");
+		}
+		intermediate.headers["x-MIDDLE-override"] = "middle";
+		intermediate.headers["x-OUTER-override"] = "middle";
+		intermediate.headers["lOcAtIoN"] = "/middle";
+		intermediate.set_cookie("middle", "value");
+		auto outer = std::make_shared<conflux::http::DeferredResponse>();
+		outer->complete(std::move(intermediate));
+		auto envelope = conflux::http::Response::deferred(std::move(outer));
+		envelope.headers.append("VaRy", "User-Agent, ORIGIN");
+		envelope.headers.append("vary", "accept-language, User-Agent");
+		if (request.query["wildcard"] == "outer") {
+			envelope.headers.append("vary", "*");
+		}
+		envelope.headers["X-Outer-Override"] = "outer";
+		envelope.set_cookie("outer", "value");
+		if (request.query["transform"] != "yes") {
+			return envelope;
+		}
+		return conflux::http::DeferredResponse::transform(std::move(envelope), [](conflux::http::Response response) {
+			response.set_text_body(
+				std::format(
+					"{}|{}|{}|{}",
+					response.headers.header_value("X-Middle-Override"),
+					response.headers.header_value("X-Outer-Override"),
+					response.headers.header_value("Location"),
+					response.set_cookies.size()));
+			return response;
+		});
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (bool const transformed: {false, true}) {
+		CAPTURE(transformed);
+		auto const response = http_get_on(server.port(), transformed ? "/nested?transform=yes" : "/nested");
+		REQUIRE(response.starts_with("HTTP/1.1 200"));
+		CHECK(extract_header(response, "Vary") == "Accept-Encoding, Accept-Language, Origin, User-Agent");
+		auto const vary_count = std::ranges::count_if(
+			std::string_view{response}.substr(0, response.find("\r\n\r\n"))
+				| std::views::split(std::string_view{"\r\n"}),
+			[](auto const &line) {
+				auto const field = std::string_view{line.begin(), line.end()};
+				return conflux::http::ascii_iequals(field.substr(0, field.find(':')), "Vary");
+			});
+		CHECK(vary_count == 1);
+		CHECK(response.find("x-MIDDLE-override: middle\r\n") != std::string::npos);
+		CHECK(response.find("X-Outer-Override: outer\r\n") != std::string::npos);
+		CHECK(response.find("lOcAtIoN: /middle\r\n") != std::string::npos);
+		for (std::string_view const name: {"terminal", "middle", "outer"}) {
+			auto const field = std::format("Set-Cookie: {}=value", name);
+			auto const first = response.find(field);
+			REQUIRE(first != std::string::npos);
+			CHECK(response.find(field, first + field.size()) == std::string::npos);
+		}
+		CHECK(response.ends_with(transformed ? "middle|outer|/middle|3" : "terminal-body"));
+		for (std::string_view const wildcard: {"terminal", "middle", "outer"}) {
+			CAPTURE(wildcard);
+			auto const wildcard_response = http_get_on(
+				server.port(),
+				std::format("/nested?transform={}&wildcard={}", transformed ? "yes" : "no", wildcard));
+			REQUIRE(wildcard_response.starts_with("HTTP/1.1 200"));
+			CHECK(extract_header(wildcard_response, "Vary") == "*");
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP/1 responses use each request version for immediate deferred and error results",
+	"[http1][review-regression]") {
+	conflux::http::Router router;
+	router.get("/ordinary", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::text("ordinary");
+	});
+	router.get("/deferred", [](conflux::http::RequestView const &) {
+		auto pending = std::make_shared<conflux::http::DeferredResponse>();
+		pending->complete(conflux::http::Response::text("deferred"));
+		return conflux::http::Response::deferred(std::move(pending));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (std::string_view const path: {"/ordinary", "/deferred", "/missing"}) {
+		for (bool const persistent: {false, true}) {
+			CAPTURE(path, persistent);
+			LocalTcpClient client{server.port()};
+			client.set_recv_timeout(std::chrono::seconds{2});
+			auto request =
+				std::format("GET {} HTTP/1.0\r\n{}\r\n", path, persistent ? "Connection: keep-alive\r\n" : "");
+			if (persistent) {
+				request += "GET /ordinary HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+			}
+			REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+			auto const received = read_until_close_with_state(client.fd());
+			REQUIRE(received.closed());
+			CHECK(received.bytes.starts_with(path == "/missing" ? "HTTP/1.0 404" : "HTTP/1.0 200"));
+			if (persistent) {
+				CHECK(received.bytes.find("HTTP/1.1 200") != std::string::npos);
+				CHECK(received.bytes.ends_with("ordinary"));
+			}
+		}
+	}
+}
+
+TEST_CASE(
+	"HTTP/1 parser errors and header timeouts use the current request version",
+	"[http1][review-regression]") {
+	conflux::http::Router router;
+	router.get("/ping", [](conflux::http::RequestView const &) { return conflux::http::Response::text("pong"); });
+	auto config = mw_config();
+	config.request_timeout_ms = 100;
+	ScopedTestServer server{config, std::move(router)};
+	for (std::string_view const version: {"HTTP/1.0", "HTTP/1.1"}) {
+		for (bool const prior: {false, true}) {
+			for (bool const timeout: {false, true}) {
+				CAPTURE(version, prior, timeout);
+				LocalTcpClient client{server.port()};
+				client.set_recv_timeout(std::chrono::seconds{3});
+				if (prior) {
+					auto const preceding = version == "HTTP/1.0" ? "HTTP/1.1" : "HTTP/1.0";
+					auto const request =
+						std::format("GET /ping {}\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n", preceding);
+					REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+					REQUIRE(client.read_one_response().starts_with(std::format("{} 200", preceding)));
+				}
+				auto const request = std::format(
+					"GET /ping {}\r\n{}",
+					version,
+					timeout ? "Host: localhost\r\n" : "Bad Header: value\r\n\r\n");
+				REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+				auto const received = read_until_close_with_state(client.fd());
+				REQUIRE(received.closed());
+				CHECK(received.bytes.starts_with(std::format("{} {}", version, timeout ? 408 : 400)));
+			}
+		}
+	}
 }

@@ -1180,6 +1180,8 @@ function(conflux_add_header_test_compile_targets)
         tests/file_io_test
         tests/h2_external
         tests/h3_external
+        tests/h3_async_client_external
+        tests/h3_transport_external
         tests/http3_test
         tests/http_core_test
         tests/http_protocol_e2e

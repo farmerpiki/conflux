@@ -1,5 +1,6 @@
 // Plain TU — helper API behavior does not need an E2E server.
 #include <catch2/catch_test_macros.hpp>
+#include <locale.h>
 
 import std;
 import conflux.types;
@@ -80,7 +81,7 @@ TEST_CASE(
 
 	conflux::http::Response resp;
 	resp.set_ws_upgrade(up);
-	resp.headers["X-Ignored"] = "must not be serialized";
+	resp.headers["X-Handshake"] = "retained";
 	resp.set_text_body("body ignored by upgrade");
 	resp.set_ws_upgrade(up);
 
@@ -89,7 +90,8 @@ TEST_CASE(
 		"HTTP/1.1 101 Switching Protocols\r\n"
 		"Upgrade: websocket\r\n"
 		"Connection: Upgrade\r\n"
-		"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+		"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+		"X-Handshake: retained\r\n\r\n");
 }
 
 TEST_CASE(
@@ -126,21 +128,54 @@ TEST_CASE(
 TEST_CASE(
 	"http_server_helpers: header parameter extraction handles quoted and token values",
 	"[http_server_helpers]") {
+	std::string decoded_value;
 	std::string_view header = R"(form-data; name="upload"; filename="a b.txt")";
-	CHECK(conflux::http::extract_param(header, "name") == "upload");
-	CHECK(conflux::http::extract_param(header, "filename") == "a b.txt");
-	CHECK(conflux::http::extract_param("attachment; filename=plain.txt; size=3", "filename") == "plain.txt");
-	CHECK(conflux::http::extract_param("attachment; filename=unterminated", "filename") == "unterminated");
-	CHECK(conflux::http::extract_param("attachment; filename", "filename").empty());
-	CHECK(conflux::http::extract_param(header, "missing").empty());
-	CHECK(conflux::http::extract_param("multipart/form-data; boundary=abc123", "boundary") == "abc123");
-	CHECK(conflux::http::extract_param("form-data; filename=only-file.txt", "name").empty());
-	CHECK(conflux::http::extract_param("form-data; x-name=wrong; name=right", "name") == "right");
-	CHECK(conflux::http::extract_param("form-data; NAME=upper", "name") == "upper");
-	CHECK(conflux::http::extract_param(R"(form-data; name="upload"; filename="a;b.txt")", "filename") == "a;b.txt");
+	CHECK(conflux::http::extract_param(header, "name", decoded_value) == "upload");
+	CHECK(conflux::http::extract_param(header, "filename", decoded_value) == "a b.txt");
 	CHECK(
-		conflux::http::extract_param(R"(multipart/form-data; boundary="abc;123"; charset=utf-8)", "boundary")
+		conflux::http::extract_param("attachment; filename=plain.txt; size=3", "filename", decoded_value)
+		== "plain.txt");
+	CHECK(
+		conflux::http::extract_param("attachment; filename=unterminated", "filename", decoded_value) == "unterminated");
+	CHECK(conflux::http::extract_param("attachment; filename", "filename", decoded_value).has_value() == false);
+	CHECK(conflux::http::extract_param(header, "missing", decoded_value).has_value() == false);
+	CHECK(conflux::http::extract_param("multipart/form-data; boundary=abc123", "boundary", decoded_value) == "abc123");
+	CHECK(
+		conflux::http::extract_param("form-data; filename=only-file.txt", "name", decoded_value).has_value() == false);
+	CHECK(conflux::http::extract_param("form-data; x-name=wrong; name=right", "name", decoded_value) == "right");
+	CHECK(conflux::http::extract_param("form-data; NAME=upper", "name", decoded_value) == "upper");
+	CHECK(
+		conflux::http::extract_param(R"(form-data; name="upload"; filename="a;b.txt")", "filename", decoded_value)
+		== "a;b.txt");
+	CHECK(
+		conflux::http::extract_param(
+			R"(multipart/form-data; boundary="abc;123"; charset=utf-8)",
+			"boundary",
+			decoded_value)
 		== "abc;123");
+}
+
+TEST_CASE(
+	"http_server_helpers: header parameters decode quoted-pairs and retain presence",
+	"[http_server_helpers]") {
+	std::string decoded_value;
+	std::string_view const header = R"(form-data; name="up\"load\\slot"; filename="")";
+	auto name = conflux::http::extract_param(header, "name", decoded_value);
+	REQUIRE(name.has_value());
+	CHECK(*name == "up\"load\\slot");
+	CHECK(decoded_value == *name);
+	auto filename = conflux::http::extract_param(header, "filename", decoded_value);
+	REQUIRE(filename.has_value());
+	CHECK(filename->empty());
+	CHECK(decoded_value.empty());
+	CHECK_FALSE(conflux::http::extract_param(header, "missing", decoded_value).has_value());
+	CHECK_FALSE(conflux::http::extract_param(R"(form-data; name="unterminated)", "name", decoded_value).has_value());
+	CHECK_FALSE(conflux::http::extract_param(R"(form-data; name="closed"junk)", "name", decoded_value).has_value());
+	std::string_view const plain = R"(form-data; name="plain")";
+	auto const borrowed = conflux::http::extract_param(plain, "name", decoded_value);
+	REQUIRE(borrowed.has_value());
+	CHECK(borrowed->data() == plain.data() + plain.find('"') + 1);
+	CHECK(decoded_value.empty());
 }
 
 TEST_CASE(
@@ -318,6 +353,20 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"http_server_helpers: multipart decoded field names survive append and view copies",
+	"[http_server_helpers]") {
+	std::string_view const body = "--b\r\nContent-Disposition: form-data; name=\"fi\\;eld\"\r\n\r\nvalue\r\n--b--\r\n";
+	conflux::http::HttpFieldsView form;
+	form.emplace_back_owned("existing", "retained");
+	std::vector<conflux::http::UploadedFile> files;
+	REQUIRE(conflux::http::parse_multipart(body, "b", form, files));
+	auto copied = form;
+	form.clear();
+	CHECK(copied["existing"] == "retained");
+	CHECK(copied["fi;eld"] == "value");
+}
+
+TEST_CASE(
 	"http_server_helpers: multipart parser ignores malformed part header names",
 	"[http_server_helpers]") {
 	auto parse = [](std::string_view part_headers) {
@@ -351,7 +400,7 @@ TEST_CASE(
 	"[http_server_helpers]") {
 	std::string body;
 	auto consumed =
-		conflux::http::decode_chunked("4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nTrailer: ok\r\n\r\nextra", 64, 8, body);
+		conflux::http::decode_chunked("4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: ok\r\n\r\nextra", 64, 8, body);
 	REQUIRE(consumed > 0);
 	CHECK(body == "Wikipedia");
 
@@ -396,4 +445,65 @@ TEST_CASE(
 	auto const headers = conflux::http::format_sse_headers(true);
 	CHECK(headers.find("\r\nDate: ") != std::string::npos);
 	CHECK(headers.ends_with("Connection: close\r\n\r\n"));
+}
+
+TEST_CASE(
+	"http_server_helpers: chunk extensions and trailers require valid field syntax") {
+	for (std::string_view const line: {"1;name=token", "1 \t; name = \"a\\\"b\" ; flag", "1;name=\"\""}) {
+		std::string body;
+		CHECK(
+			conflux::http::decode_chunked(std::format("{}\r\nx\r\n0\r\nX-Trailer: value\r\n\r\n", line), 64, 8, body)
+			> 0);
+		CHECK(body == "x");
+	}
+	for (std::string_view const line:
+		 {"1;",
+		  "1;=value",
+		  "1;name=",
+		  "1;name=\"unterminated",
+		  "1;bad:name=value",
+		  "1;name=\"bad\x01\"",
+		  "1;name=\"ok\"junk"}) {
+		std::string body;
+		CHECK(conflux::http::decode_chunked(std::format("{}\r\nx\r\n0\r\n\r\n", line), 64, 8, body) == -1);
+	}
+	for (std::string_view const trailer:
+		 {"missing-colon",
+		  "Bad Name: value",
+		  "X-Trailer: bad\x01",
+		  "Content-Length: 1",
+		  "Transfer-Encoding: chunked"}) {
+		std::string body;
+		CHECK(conflux::http::decode_chunked(std::format("0\r\n{}\r\n\r\n", trailer), 64, 8, body) == -1);
+	}
+}
+
+TEST_CASE(
+	"http_server_helpers: HTTP dates ignore process time locale and apply the relative RFC850 year") {
+	auto const original = std::string{::setlocale(LC_TIME, nullptr)};
+	auto const changed = ::setlocale(LC_TIME, "de_DE.UTF-8");
+	INFO("German LC_TIME available: " << (changed != nullptr));
+	auto const formatted = conflux::http::http_date(time_t{784111777});
+	auto const modern = conflux::http::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT");
+	auto const obsolete = conflux::http::parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT");
+	auto const ascii = conflux::http::parse_http_date("Sun Nov  6 08:49:37 1994");
+	CHECK(::setlocale(LC_TIME, original.c_str()) != nullptr);
+	CHECK(formatted == "Sun, 06 Nov 1994 08:49:37 GMT");
+	CHECK(modern == time_t{784111777});
+	CHECK(obsolete.has_value());
+	CHECK(ascii == modern);
+	auto const current =
+		std::chrono::year_month_day{std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now())};
+	auto const current_year = static_cast<int>(current.year());
+	for (auto const delta: {49, 51}) {
+		auto const supplied_year = current_year + delta;
+		auto const expected_year = delta > 50 ? supplied_year - 100 : supplied_year;
+		auto const value = std::format("Sunday, 06-Nov-{:02} 08:49:37 GMT", supplied_year % 100);
+		auto const expected = std::chrono::sys_days{std::chrono::year{expected_year} / std::chrono::November / 6}
+							+ std::chrono::hours{8}
+							+ std::chrono::minutes{49}
+							+ std::chrono::seconds{37};
+		CHECK(conflux::http::parse_http_date(value) == std::chrono::system_clock::to_time_t(expected));
+	}
+	CHECK_FALSE(conflux::http::parse_http_date("Fri, 30 Feb 2024 08:49:37 GMT").has_value());
 }

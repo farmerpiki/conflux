@@ -1,12 +1,15 @@
 // Plain TU — not a module unit. std::thread lambdas + raw POSIX helpers.
 #include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 import std;
@@ -151,6 +154,76 @@ void sigterm_shutdown_handler(
 }
 
 } // namespace
+
+TEST_CASE(
+	"chaos resource: failed later shutdown descriptor releases earlier resources",
+	"[chaos][resource][http]") {
+	pid_t const child = ::fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		int const result = [] {
+			try {
+				int const before = count_open_fds();
+				if (before < 0) {
+					return 1;
+				}
+				rlimit original{};
+				if (::getrlimit(RLIMIT_NOFILE, &original) != 0) {
+					return 2;
+				}
+				auto limited = original;
+				limited.rlim_cur = std::min(original.rlim_cur, rlim_t{128});
+				std::vector<FdGuard> fillers;
+				fillers.reserve(128);
+				if (::setrlimit(RLIMIT_NOFILE, &limited) != 0) {
+					return 3;
+				}
+				for (;;) {
+					int const fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+					if (fd < 0) {
+						if (errno != EMFILE || fillers.empty()) {
+							return 4;
+						}
+						break;
+					}
+					fillers.emplace_back(fd);
+				}
+				fillers.pop_back();
+				auto cfg = chaos_config();
+				cfg.rings = 2;
+				auto owned = std::make_shared<int>(1);
+				std::weak_ptr<int> lifetime = owned;
+				conflux::http::Router router;
+				router.get("/ping", [owned](conflux::http::OwnedRequest const &) {
+					return conflux::http::Response::text(std::to_string(*owned));
+				});
+				owned.reset();
+				auto server = conflux::http::HttpServer::try_create(cfg, std::move(router));
+				if (server || !lifetime.expired() || server.error().find("eventfd (shutdown)") == std::string::npos) {
+					return 5;
+				}
+				FdGuard const available{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
+				if (available.get() < 0) {
+					return 6;
+				}
+				if (::setrlimit(RLIMIT_NOFILE, &original) != 0) {
+					return 7;
+				}
+				fillers.clear();
+				return count_open_fds() == before + 1 ? 0 : 8;
+			} catch (...) { return 9; }
+		}();
+		::_exit(result);
+	}
+	int status = 0;
+	pid_t waited = -1;
+	do {
+		waited = ::waitpid(child, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	REQUIRE(waited == child);
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
+}
 
 TEST_CASE(
 	"chaos resource: repeated HTTP start/stop preserves fd budget",

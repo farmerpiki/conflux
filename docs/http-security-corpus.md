@@ -67,6 +67,14 @@ HTTP lifecycle tests; configuration defaults live in `tests/config_test.cxx`.
   coverage verifies incomplete-header `header_timeout` and incomplete-body
   `body_timeout` rejection responses.
 
+## Client response framing
+
+`tests/http_client_e2e.cxx` covers rejection of
+`HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nok\r\n0\r\n\r\n`.
+Blocking, asynchronous, and streaming clients reject HTTP/1.0 transfer encoding
+as a protocol error in the response-header phase, including when the peer sends
+`Connection: close`.
+
 ## Response cache isolation and freshness
 
 `tests/http_response_cache_e2e.cxx` covers host isolation, exact raw query

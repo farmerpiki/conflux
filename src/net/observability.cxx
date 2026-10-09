@@ -104,6 +104,9 @@ constexpr std::string_view kRoutePatternParam = "__conflux_route_pattern";
 [[nodiscard]] std::string path_without_query(
 	conflux::http::RequestView const &req,
 	bool include_query) {
+	if (include_query && req.has_query()) {
+		return std::format("{}?{}", conflux::http::path_without_query(req.path), req.query_string);
+	}
 	std::string_view path{req.path};
 	if (!include_query) {
 		path = conflux::http::path_without_query(path);
@@ -178,7 +181,8 @@ void append_headers_json(
 	std::vector<std::string> const &sensitive,
 	conflux::http::RequestView const &req,
 	conflux::http::Response const &resp,
-	std::chrono::steady_clock::duration elapsed) {
+	std::chrono::steady_clock::duration elapsed,
+	std::size_t bytes_in) {
 	auto const route = route_label(req, resp);
 	auto const request_id = req.header("x-request-id");
 	auto const traceparent = req.header("traceparent");
@@ -217,7 +221,7 @@ void append_headers_json(
 	line += R"(,"duration_ms":)";
 	line += std::format("{}", ms);
 	line += R"(,"bytes_in":)";
-	detail::append_decimal(line, req.body.size());
+	detail::append_decimal(line, bytes_in);
 	line += R"(,"bytes_out":)";
 	detail::append_decimal(line, resp.content_length());
 	line += R"(,"remote_addr":)";
@@ -568,6 +572,33 @@ struct ObservabilityState {
 #endif
 };
 
+[[nodiscard]] Response observe_response(
+	std::shared_ptr<ObservabilityState> const &state,
+	RequestView const &req,
+	Response resp,
+	std::chrono::steady_clock::time_point start,
+	std::size_t bytes_in) {
+	auto elapsed = std::chrono::steady_clock::now() - start;
+#if CONFLUX_HAS_METRICS
+	if (state && state->registry) {
+		state->registry->observe(state->options, req, resp, elapsed);
+	}
+#endif
+	if (state && state->options.access_log) {
+		auto line =
+			observability_detail::access_log_line(state->options, state->sensitive, req, resp, elapsed, bytes_in);
+		if (state->sinks.access_logs) {
+			state->sinks.access_logs(line);
+		} else if (state->options.access_log_sink) {
+			state->options.access_log_sink(line);
+		} else {
+			conflux::utils::eprintln(line);
+		}
+	}
+	resp.headers.erase("__conflux-route-pattern");
+	return resp;
+}
+
 } // namespace observability_detail
 
 struct ObservabilityMiddleware {
@@ -577,30 +608,36 @@ struct ObservabilityMiddleware {
 	[[nodiscard]] conflux::http::Response operator ()(
 		conflux::http::RequestView const &req,
 		conflux::http::Router::Handler const &next) const {
-		auto observed_req = req.to_owned();
-		observed_req.params.set("__conflux_observe_route", "1");
-		conflux::http::RequestView const observed_view{observed_req};
-		auto start = std::chrono::steady_clock::now();
-		auto resp = next(observed_view);
-		auto elapsed = std::chrono::steady_clock::now() - start;
-#if CONFLUX_HAS_METRICS
-		if (state && state->registry) {
-			state->registry->observe(state->options, observed_view, resp, elapsed);
+		auto observed_view = req;
+		if (!observed_view.params.get("__conflux_observe_route")) {
+			observed_view.params.emplace_back("__conflux_observe_route", "1");
 		}
-#endif
-		if (state && state->options.access_log) {
-			auto line =
-				observability_detail::access_log_line(state->options, state->sensitive, observed_view, resp, elapsed);
-			if (state->sinks.access_logs) {
-				state->sinks.access_logs(line);
-			} else if (state->options.access_log_sink) {
-				state->options.access_log_sink(line);
-			} else {
-				conflux::utils::eprintln(line);
-			}
+		auto const start = std::chrono::steady_clock::now();
+		auto response = next(observed_view);
+		if (!response.is_deferred()) {
+			return observability_detail::observe_response(
+				state,
+				observed_view,
+				std::move(response),
+				start,
+				req.body.size());
 		}
-		resp.headers.erase("__conflux-route-pattern");
-		return resp;
+		OwnedRequest metadata;
+		metadata.method = req.method;
+		metadata.path = req.path;
+		metadata.query_string = req.query_string;
+		metadata.query_present = req.has_query();
+		metadata.version = req.version;
+		metadata.remote_addr = req.remote_addr;
+		metadata.is_tls = req.is_tls;
+		metadata.params = observed_view.params.to_owned();
+		metadata.headers = req.headers.to_owned();
+		return DeferredResponse::transform(
+			std::move(response),
+			[state = state, metadata = std::move(metadata), start, bytes_in = req.body.size()](Response ready) {
+				RequestView const view{metadata};
+				return observability_detail::observe_response(state, view, std::move(ready), start, bytes_in);
+			});
 	}
 };
 

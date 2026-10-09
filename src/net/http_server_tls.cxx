@@ -123,6 +123,7 @@ void Ring::tls_queue_send(
 	};
 
 	conn.send_queued = true;
+	conn.send_started = std::chrono::steady_clock::now();
 	bool const submitted = conn.accepted_direct ?
 							   submit_tls_send(DirectFd::from_direct(static_cast<std::uint32_t>(fd))) :
 							   submit_tls_send(OsFd::from_os(fd));
@@ -130,7 +131,7 @@ void Ring::tls_queue_send(
 		conn.send_queued = false;
 		defer_op([this, fd, gen] {
 			auto const ufd = static_cast<std::size_t>(fd);
-			if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0) {
+			if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0 && !fd_table[ufd].closing) {
 				tls_queue_send(fd_table[ufd]);
 			}
 		});
@@ -189,6 +190,10 @@ void Ring::handle_send_tls_complete(
 	conn.send_queued = false;
 
 	if (conn.tls_shutdown_after_send) {
+		if (!conn.tls_send_pending.empty()) {
+			tls_queue_send(conn);
+			return;
+		}
 		if (conn.tls_wait_peer_shutdown) {
 			begin_tls_peer_shutdown_wait(fd, conn);
 		} else {
@@ -273,6 +278,8 @@ void Ring::handle_send_tls_complete(
 			}
 		} else if (conn.is_deferred && conn.deferred_response) {
 			queue_deferred_wait(fd);
+		} else if (conn.recv_eof) {
+			finish_http1_receive_eof(fd, conn);
 		} else if (!conn.recv_armed) {
 			queue_multishot_recv(fd);
 		}
@@ -346,8 +353,22 @@ void Ring::phase1b_tls_one(
 		}
 	}
 	int const ssl_err = SSL_get_error(conn.ssl.get(), n);
-	if (ssl_err == SSL_ERROR_ZERO_RETURN
-		|| (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE && ssl_err != SSL_ERROR_NONE)) {
+	if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+		bool preserve_http1_output = SSL_version(conn.ssl.get()) >= TLS1_3_VERSION && !conn.tls_wait_peer_shutdown;
+	#if CONFLUX_HAS_HTTP2
+		preserve_http1_output = preserve_http1_output && !conn.is_h2;
+	#endif
+		if (preserve_http1_output) {
+			conn.recv_eof = true;
+		} else {
+			conn.partial.clear();
+			conn.tls_send_pending.clear();
+			conn.tls_sending_response = false;
+			queue_tls_shutdown(conn.fd, conn);
+			rc.res = -1;
+			return;
+		}
+	} else if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE && ssl_err != SSL_ERROR_NONE) {
 		if (!conn.send_queued) {
 			queue_close(conn.fd);
 		}

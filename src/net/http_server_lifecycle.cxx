@@ -79,6 +79,7 @@ void Ring::conn_erase(
 	conn.fd = -1;
 	conn.accepted_direct = false;
 	conn.recv_armed = false;
+	conn.recv_eof = false;
 	conn.last_recv_cqe_flags = {};
 	conn.have_last_recv_cqe_flags = false;
 	conn.closing = false;
@@ -87,6 +88,9 @@ void Ring::conn_erase(
 	conn.own_response.clear();
 	conn.written = 0;
 	conn.request_bytes = 0;
+	conn.http1_header_scan = {};
+	conn.http1_pending_body_bytes = 0;
+	conn.http1_is_http10 = false;
 	conn.request_in_progress = false;
 	conn.request_started = {};
 	conn.is_sse = false;
@@ -95,6 +99,7 @@ void Ring::conn_erase(
 	conn.is_deferred = false;
 	conn.deferred_head_only = false;
 	conn.sse_efd = -1;
+	cancel_sse_wait(std::exchange(conn.sse_poll_slot, -1));
 	conn.sse_channel.reset();
 	clear_deferred_wait(conn.deferred_efd);
 	conn.deferred_efd = -1;
@@ -129,6 +134,7 @@ void Ring::conn_erase(
 	conn.streamed_delivered = 0;
 	conn.streamed_splice_in_flight = false;
 	conn.zc_state.waiting_notification = false;
+	conn.zc_abort_queued = false;
 	conn.zc_state.after_notification = conflux::http::SendZcPendingAction::none;
 	conn.zc_state.close_after_notification = false;
 	conn.zc_tls_bypass_counted = false;
@@ -154,16 +160,20 @@ void Ring::conn_erase(
 	conn.h2_ctx.reset();
 	for (auto const &[_, stream]: conn.h2_streams) {
 		clear_deferred_wait(stream.deferred_efd);
+		cancel_sse_wait(stream.sse_poll_slot);
+		if (stream.sse_channel) {
+			stream.sse_channel->close();
+		}
 	}
 	conn.h2_streams.clear();
+	conn.h2_buffered_body_bytes = 0;
 	conn.h2_closed_streams.clear();
-	conn.h2_stream_window_updates.clear();
-	conn.h2_max_client_stream_id = 0;
 	conn.h2_client_preface_seen = false;
+	conn.h2_continuation_stream = 0;
+	conn.h2_prevalidate_pending.clear();
+	conn.h2_frame_started = {};
 	conn.h2_pending_send.clear();
 	conn.is_h2 = false;
-	conn.h2_sse_stream_id = -1;
-	conn.h2_sse_pending_wait = false;
 #endif
 }
 
@@ -189,7 +199,7 @@ void Ring::cancel_accept_or_defer(
 	if (fd < 0) {
 		return;
 	}
-	if (!submit_cancel_by_ud(raw_, pack(Op::Accept, 0, fd), 0)) {
+	if (!submit_cancel_by_ud(raw_, pack(Op::Accept, 0, fd), pack(Op::Nop, 0, 0))) {
 		defer_op([this, fd] { cancel_accept_or_defer(fd); });
 	}
 }
@@ -307,6 +317,59 @@ void Ring::handle_fd_shutdown(
 	submit_conn_close_or_defer(fd, gen);
 }
 
+void Ring::abort_zc_connection_or_defer(
+	int fd,
+	std::uint32_t gen) {
+	auto const index = static_cast<std::size_t>(fd);
+	if (index >= fd_table.size()) {
+		return;
+	}
+	auto &conn = fd_table[index];
+	if (conn.fd < 0
+		|| conn.gen != gen
+		|| !conn.zc_state.waiting_notification
+		|| !conn.zc_state.close_after_notification
+		|| conn.zc_abort_queued) {
+		return;
+	}
+	static sockaddr const abort_address{.sa_family = AF_UNSPEC};
+	auto const submitted = conn.accepted_direct ? submit_connect_borrowed(
+													  raw_,
+													  DirectFd::from_direct(static_cast<std::uint32_t>(fd)),
+													  &abort_address,
+													  sizeof(abort_address),
+													  pack(Op::AbortZc, gen, fd)) :
+												  submit_connect_borrowed(
+													  raw_,
+													  OsFd::from_os(fd),
+													  &abort_address,
+													  sizeof(abort_address),
+													  pack(Op::AbortZc, gen, fd));
+	if (!submitted) {
+		defer_op([this, fd, gen] { abort_zc_connection_or_defer(fd, gen); });
+		return;
+	}
+	conn.zc_abort_queued = true;
+}
+void Ring::handle_zc_abort(
+	int fd,
+	int res,
+	std::uint32_t gen) {
+	auto const index = static_cast<std::size_t>(fd);
+	if (index >= fd_table.size() || fd_table[index].gen != gen) {
+		return;
+	}
+	if (res < 0) {
+		conflux::utils::eprintln(std::format("HTTP zero-copy connection abort failed: fd={}, errno={}", fd, -res));
+		if (res == -EINTR || res == -EAGAIN) {
+			fd_table[index].zc_abort_queued = false;
+			abort_zc_connection_or_defer(fd, gen);
+		} else {
+			submit_fd_shutdown_or_defer(fd, gen);
+		}
+	}
+}
+
 void Ring::queue_close(
 	int fd) {
 	auto const ufd = static_cast<std::size_t>(fd);
@@ -330,6 +393,7 @@ void Ring::queue_close(
 			fd_table[ufd].zc_state.close_after_notification = true;
 			fd_table[ufd].closing = true;
 			invalidate_recv_if_armed(fd);
+			abort_zc_connection_or_defer(fd, fd_table[ufd].gen);
 			return;
 		}
 		if (fd_table[ufd].send_queued) {

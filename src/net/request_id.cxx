@@ -54,8 +54,8 @@ Router::Middleware request_id_middleware(
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		std::string id;
-		if (opts.trust_incoming) {
-			auto existing = req.headers[lower_header];
+		if (opts.trust_incoming && req.headers.header_count(lower_header) == 1) {
+			auto existing = req.headers.header_value(lower_header);
 			if (!existing.empty()) {
 				id = std::string{existing};
 			}
@@ -64,12 +64,28 @@ Router::Middleware request_id_middleware(
 			id = request_id_detail::generate_uuid();
 		}
 
-		// Inject the ID into the request so downstream handlers can read it.
-		auto enriched = req.to_owned();
-		enriched.headers[lower_header] = id;
-
+		if (req.headers.header_count(lower_header) == 1 && req.headers.header_value(lower_header) == id) {
+			auto resp = next(req);
+			resp.headers.erase_header(opts.header);
+			resp.headers.append(opts.header, id);
+			return resp;
+		}
+		auto headers = std::make_shared<HttpFields>(true);
+		headers->reserve(req.headers.size() + 1);
+		for (auto const &[name, value]: req.headers) {
+			if (!ascii_iequals(name, lower_header)) {
+				headers->append(std::string{name}, std::string{value});
+			}
+		}
+		headers->append(lower_header, id);
+		auto enriched = req;
+		enriched.headers = HttpFieldsView{*headers};
 		auto resp = next(enriched);
-		resp.headers[opts.header] = id;
+		if (auto const &deferred = resp.deferred_response_ptr()) {
+			deferred->keep_alive(headers);
+		}
+		resp.headers.erase_header(opts.header);
+		resp.headers.append(opts.header, id);
 		return resp;
 	};
 }

@@ -5,6 +5,7 @@
 	#include <brotli/encode.h>
 #endif
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <zlib.h>
 #if CONFLUX_HAS_ZSTD
@@ -252,9 +253,16 @@ struct CompressionStateGuard {
 TEST_CASE(
 	"compression matrix: 32-bit gzip backends reject oversize input",
 	"[compression]") {
-	[[maybe_unused]] std::string_view const oversize{
-		nullptr,
-		static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) + 1U};
+	struct InputMapping {
+		void *data;
+		std::size_t size;
+		~InputMapping() { CHECK(::munmap(data, size) == 0); }
+	};
+	auto const size = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) + 1U;
+	auto *data = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	REQUIRE(data != MAP_FAILED);
+	InputMapping const mapping{data, size};
+	[[maybe_unused]] std::string_view const oversize{static_cast<char const *>(mapping.data), mapping.size};
 #if CONFLUX_HAS_ZLIB
 	CHECK(conflux::compress_backends::zlib_gzip_compress(oversize).empty());
 #endif
@@ -319,11 +327,11 @@ TEST_CASE(
 		CHECK(body_of(resp) == std::string(4096, 'A'));
 	}
 
-	SECTION("q=0 excludes every supported dynamic coding") {
+	SECTION("q=0 excludes dynamic codings and the wildcard excludes identity") {
 		auto resp = http_get_on(compression_port(), "/large", "Accept-Encoding: gzip;q=0, zstd;q=0, *;q=0\r\n");
-		REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
+		REQUIRE(resp.starts_with("HTTP/1.1 406 Not Acceptable"));
 		CHECK(header_value(resp, "Content-Encoding: ").empty());
-		CHECK(body_of(resp) == std::string(4096, 'A'));
+		CHECK(body_of(resp).empty());
 	}
 
 	SECTION("small body remains below compression threshold") {
@@ -434,10 +442,10 @@ TEST_CASE(
 	CHECK(header_value(first, "Content-Encoding: ") == "gzip");
 	CHECK(gzip_decompress(body_of(first)) == old_identity);
 
-	dir.write("asset.txt.gz", new_gzip);
 	auto put = http_request_on(server.port(), "PUT", "/static/asset.txt", "text/plain", new_identity);
 	REQUIRE(put.starts_with("HTTP/1.1 204 No Content"));
 
+	dir.write("asset.txt.gz", new_gzip);
 	auto second = http_get_on(server.port(), "/static/asset.txt", "Accept-Encoding: gzip\r\n");
 	REQUIRE(second.starts_with("HTTP/1.1 200 OK"));
 	CHECK(header_value(second, "Content-Encoding: ") == "gzip");

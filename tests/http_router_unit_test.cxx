@@ -82,11 +82,38 @@ TEST_CASE(
 			[](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("bad"); }),
 		std::invalid_argument);
 
+	for (std::string_view pattern: {"/{:u64}", "/{*:u64}"}) {
+		CHECK_THROWS_AS(
+			router.get(
+				pattern,
+				[](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("bad"); }),
+			std::invalid_argument);
+	}
+
 	conflux::http::OwnedRequest req;
 	req.method = "GET";
 	req.path = "/admin/acme";
 	auto resp = router.dispatch(req);
 	REQUIRE(resp.status == 404);
+}
+
+TEST_CASE(
+	"router rejects repeated capture names before admitting a route",
+	"[http.router][review-regression]") {
+	for (auto const pattern:
+		 {"/a/{id}/b/{id}", "/a/{id:u64}/b/{id:string}", "/a/{id}/b/{*id}", "/a/{id:u64}/b/{id:u64}"}) {
+		CAPTURE(pattern);
+		conflux::http::Router router;
+		CHECK_THROWS_AS(
+			router.get(
+				pattern,
+				[](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("bad"); }),
+			std::invalid_argument);
+		conflux::http::OwnedRequest request;
+		request.method = "GET";
+		request.path = "/a/42/b/value";
+		CHECK(router.dispatch(request).status == 404);
+	}
 }
 
 TEST_CASE(

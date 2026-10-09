@@ -302,7 +302,10 @@ struct AuthThrottleState {
 	std::string_view subject,
 	std::size_t max_subject_bytes) {
 	if (subject.size() <= max_subject_bytes) {
-		return std::string{subject};
+		std::string key;
+		key.reserve(subject.size() + 4);
+		key.append("raw:").append(subject);
+		return key;
 	}
 	return auth_throttle_digest_subject(subject);
 }
@@ -315,6 +318,9 @@ void refresh_auth_bucket_window(
 		bucket.failures = 0;
 		bucket.window_start = now;
 		bucket.locked_until = {};
+		return;
+	}
+	if (bucket.locked_until != AuthThrottleClock::time_point{} && now < bucket.locked_until) {
 		return;
 	}
 	auto const elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - bucket.window_start);
@@ -341,7 +347,7 @@ void refresh_auth_bucket_window(
 		};
 	}
 	if (bucket.failures >= opts.max_failures) {
-		auto const deadline = bucket.window_start + opts.window;
+		auto const deadline = detail::http_deadline_after(opts.window, bucket.window_start);
 		return {
 			.allowed = false,
 			.retry_after = retry_after_until(deadline, now),
@@ -444,7 +450,7 @@ AuthThrottleOutcome AuthFailureLimiter::record_failure(
 	}
 	++state.metrics.failures_recorded;
 	if (bucket.failures >= opts_.max_failures && opts_.lockout.count() > 0) {
-		bucket.locked_until = now + opts_.lockout;
+		bucket.locked_until = detail::http_deadline_after(opts_.lockout, now);
 	}
 	return auth_detail::auth_bucket_outcome(bucket, opts_, now);
 }
@@ -554,10 +560,23 @@ conflux::http::Router::Middleware auth_throttle_middleware(
 			return auth_throttle_too_many_requests(gate);
 		}
 		auto response = next(req);
-		if (auth_detail::auth_response_is_failure(response, opts)) {
-			(void)limiter.record_failure(*key);
-		} else if (opts.clear_on_success && auth_detail::auth_response_is_success(response, opts)) {
-			limiter.record_success(*key);
+		auto record = [](AuthFailureLimiter &target,
+						 std::string_view subject,
+						 AuthThrottleMiddlewareOptions const &policy,
+						 Response const &ready) {
+			if (auth_detail::auth_response_is_failure(ready, policy)) {
+				auto _ = target.record_failure(subject);
+			} else if (policy.clear_on_success && auth_detail::auth_response_is_success(ready, policy)) {
+				target.record_success(subject);
+			}
+		};
+		if (response.is_deferred()) {
+			auto _ = response.deferred_response_ptr()->on_complete(
+				[record, limiter, key = std::move(*key), opts](Response const &ready) mutable {
+					record(limiter, key, opts, ready);
+				});
+		} else {
+			record(limiter, *key, opts, response);
 		}
 		return response;
 	};
@@ -566,16 +585,33 @@ template<typename Validator>
 conflux::http::Router::Middleware basic_auth_middleware(
 	Validator &&validator,
 	BasicAuthOptions opts) {
+	if (!is_valid_header_value(opts.realm)) {
+		throw std::invalid_argument("Basic authentication realm contains forbidden field controls");
+	}
+	std::string challenge{"Basic realm=\""};
+	for (char const c: opts.realm) {
+		if (c == '"' || c == '\\') {
+			challenge.push_back('\\');
+		}
+		challenge.push_back(c);
+	}
+	challenge.push_back('"');
 	auto state = std::shared_ptr<auth_detail::FailedAuthState>{
 		new auth_detail::FailedAuthState(std::max<std::size_t>(opts.max_failed_clients, 1))};
-	return [v = std::decay_t<Validator>(std::forward<Validator>(validator)), opts = std::move(opts), state](
+	return [v = std::decay_t<Validator>(std::forward<Validator>(validator)),
+			opts = std::move(opts),
+			state,
+			challenge = std::move(challenge)](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		std::string const limiter_key = auth_detail::failed_auth_key(req);
 		auto const now = auth_detail::Clock::now();
-		auto credentials = parse_basic_credentials(req.headers["authorization"]);
+		if (req.headers.header_count("authorization") != 1) {
+			return auth_detail::unauthorized(challenge);
+		}
+		auto credentials = parse_basic_credentials(req.headers.header_value("authorization"));
 		if (!credentials) {
-			return auth_detail::unauthorized(std::format("Basic realm=\"{}\"", opts.realm));
+			return auth_detail::unauthorized(challenge);
 		}
 		if (auto retry_after = auth_detail::basic_auth_retry_after(*state, opts, limiter_key, now)) {
 			return auth_detail::too_many_auth_attempts(*retry_after);
@@ -585,7 +621,7 @@ conflux::http::Router::Middleware basic_auth_middleware(
 			return next(req);
 		}
 		auth_detail::record_basic_auth_failure(*state, opts, limiter_key, now);
-		return auth_detail::unauthorized(std::format("Basic realm=\"{}\"", opts.realm));
+		return auth_detail::unauthorized(challenge);
 	};
 }
 
@@ -604,7 +640,10 @@ conflux::http::Router::Middleware bearer_auth_middleware(
 	return [v = std::decay_t<Validator>(std::forward<Validator>(validator))](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
-		auto auth = req.headers["authorization"];
+		if (req.headers.header_count("authorization") != 1) {
+			return auth_detail::unauthorized("Bearer");
+		}
+		auto auth = req.headers.header_value("authorization");
 		auto credentials = conflux::http::credentials_for_auth_scheme(auth, "Bearer");
 		if (!credentials) {
 			return auth_detail::unauthorized("Bearer");

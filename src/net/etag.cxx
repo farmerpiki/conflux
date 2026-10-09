@@ -8,6 +8,7 @@ module;
 
 export module conflux.net.etag;
 import std;
+import conflux.utils;
 import conflux.types;
 import conflux.net.http.types;
 import conflux.net.router;
@@ -20,13 +21,65 @@ struct ETagOptions {
 	bool weak{false};
 	std::function<std::optional<std::string>(RequestView const &)> current_etag{};
 };
+namespace etag_detail {
+
+[[nodiscard]] Response conditional_response(
+	Response resp,
+	bool weak,
+	std::string_view inm) {
+	if (resp.status < 200 || resp.status >= 300) {
+		return resp;
+	}
+
+	auto const wildcard = conflux::utils::trim(inm) == "*";
+	auto etag = resp.headers.header_value("ETag");
+	if (etag.empty()) {
+		if (resp.status == 206 || !resp.is_text() || resp.text_body().empty()) {
+			if (!wildcard) {
+				return resp;
+			}
+		} else {
+			std::uint64_t const hash_value = conflux::support::fnv1a64(resp.text_body());
+			auto generated = weak ? std::format("W/\"{:x}\"", hash_value) : std::format("\"{:x}\"", hash_value);
+			resp.headers["ETag"] = std::move(generated);
+			etag = resp.headers.header_value("ETag");
+		}
+	}
+
+	if (!inm.empty()) {
+		if (wildcard || entity_tag_matches(inm, etag)) {
+			auto not_modified = conflux::http::Response::not_modified(etag);
+			for (auto &[name, value]: resp.headers) {
+				auto const body_field = std::ranges::any_of(
+					std::array<std::string_view, 7>{
+						"ETag",
+						"Content-Length",
+						"Transfer-Encoding",
+						"Trailer",
+						"Content-Range",
+						"Content-Digest",
+						"Content-MD5"},
+					[&](std::string_view excluded) { return ascii_iequals(name, excluded); });
+				if (!body_field) {
+					not_modified.headers.append(std::move(name), std::move(value));
+				}
+			}
+			not_modified.set_cookies = std::move(resp.set_cookies);
+			return not_modified;
+		}
+	}
+	return resp;
+}
+
+}
 Router::Middleware etag_middleware(
 	ETagOptions opts = {}) {
 	return [opts](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		if (req.method != "GET" && req.method != "HEAD") {
-			auto const condition = req.headers["if-none-match"];
+			std::string conditions;
+			auto const condition = combined_http_field(req.headers, "if-none-match", conditions);
 			if (opts.current_etag && !condition.empty()) {
 				auto const current = opts.current_etag(req);
 				if (current && entity_tag_matches(condition, *current)) {
@@ -35,42 +88,17 @@ Router::Middleware etag_middleware(
 			}
 			return next(req);
 		}
-		auto resp = next(req);
-		if (resp.status < 200 || resp.status >= 300) {
-			return resp;
+		auto response = next(req);
+		std::string combined;
+		auto const condition = combined_http_field(req.headers, "if-none-match", combined);
+		if (!response.is_deferred()) {
+			return etag_detail::conditional_response(std::move(response), opts.weak, condition);
 		}
-
-		// Skip: already has ETag, empty body, SSE/WS, or mmap response.
-		if (!std::as_const(resp.headers)["ETag"].empty()) {
-			return resp;
-		}
-		if (!resp.is_text()) {
-			return resp;
-		}
-		if (resp.text_body().empty()) {
-			return resp;
-		}
-
-		std::uint64_t const hash_value = conflux::support::fnv1a64(resp.text_body());
-
-		auto etag = opts.weak ? std::format("W/\"{:x}\"", hash_value) : std::format("\"{:x}\"", hash_value);
-		resp.headers["ETag"] = etag;
-
-		// Check If-None-Match (comma-separated list of ETags).
-		auto inm = req.headers["if-none-match"];
-		if (!inm.empty()) {
-			if (entity_tag_matches(inm, etag)) {
-				auto not_modified = conflux::http::Response::not_modified(etag);
-				for (auto const name: {"Cache-Control", "Content-Location", "Date", "Expires", "Vary"}) {
-					auto const value = std::as_const(resp.headers)[name];
-					if (!value.empty()) {
-						not_modified.headers[name] = std::string{value};
-					}
-				}
-				return not_modified;
-			}
-		}
-		return resp;
+		return DeferredResponse::transform(
+			std::move(response),
+			[weak = opts.weak, condition = std::string{condition}](Response ready) {
+				return etag_detail::conditional_response(std::move(ready), weak, condition);
+			});
 	};
 }
 

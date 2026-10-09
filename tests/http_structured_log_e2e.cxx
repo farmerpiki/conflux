@@ -1,14 +1,17 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 import std;
 import conflux.json;
 import conflux.net.config;
 import conflux.net.router;
+import conflux.work;
 import conflux.net.structured_log;
 import conflux.tests.support;
+import conflux.tests.assert_probe_support;
 
 using conflux::http::Config;
 using namespace conflux::json;
@@ -219,4 +222,95 @@ TEST_CASE(
 	REQUIRE(has("GET /ping 200"));
 	REQUIRE(has("GET /missing 404"));
 	REQUIRE(has("[20"));
+}
+
+TEST_CASE(
+	"structured_log: deferred responses log final status and size") {
+	char path[] = "/tmp/conflux_slog_deferred_XXXXXX";
+	int const fd = ::mkstemp(path);
+	REQUIRE(fd >= 0);
+	REQUIRE(::close(fd) == 0);
+	conflux::http::StructuredLogCounters counters;
+	conflux::http::Router router;
+	router.use(conflux::http::structured_log_middleware({.log_file = path, .counters = counters}));
+	router.get("/async", [](conflux::http::OwnedRequest const &) -> conflux::work::root::Task<conflux::http::Response> {
+		auto [task, source] = conflux::work::root::make_task_source<conflux::http::Response>();
+		auto const _ = source.try_set_value(
+			conflux::work::root::Success<conflux::http::Response>{conflux::http::Response::text("failed", 500)});
+		return std::move(task);
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(http_get_on(server.port(), "/async").starts_with("HTTP/1.1 500"));
+	REQUIRE(wait_until([&] { return counters.written_lines() == 1; }));
+	auto const line = read_log_file(path);
+	CHECK(line.find("\"status\":500") != std::string::npos);
+	CHECK(line.find("\"bytes\":6") != std::string::npos);
+	REQUIRE(::unlink(path) == 0);
+}
+
+TEST_CASE(
+	"structured_log: FIFO pressure and absent readers cannot block teardown") {
+	char directory[] = "/tmp/conflux_slog_fifo_XXXXXX";
+	REQUIRE(::mkdtemp(directory) != nullptr);
+	auto const path = std::string{directory} + "/log";
+	REQUIRE(::mkfifo(path.c_str(), 0600) == 0);
+	for (bool const connected: {false, true}) {
+		int const reader = connected ? ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+		if (connected) {
+			REQUIRE(reader >= 0);
+		}
+		conflux::http::StructuredLogCounters counters;
+		auto const started = std::chrono::steady_clock::now();
+		{
+			conflux::http::Router router;
+			router.use(conflux::http::structured_log_middleware({.log_file = path, .counters = counters}));
+			router.get("/x", [](conflux::http::RequestView const &) { return conflux::http::Response::text("x"); });
+			conflux::http::OwnedRequest request;
+			request.method = "GET";
+			request.path = "/x";
+			for (int i = 0; i < 1000; ++i) {
+				CHECK(router.dispatch(request).status == 200);
+			}
+		}
+		CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{2});
+		if (connected) {
+			CHECK(counters.dropped_lines() > 0);
+			REQUIRE(::close(reader) == 0);
+		} else {
+			CHECK(counters.write_errors() > 0);
+		}
+	}
+	REQUIRE(::unlink(path.c_str()) == 0);
+	REQUIRE(::rmdir(directory) == 0);
+}
+
+TEST_CASE(
+	"structured_log: socket stderr remains blocking for its owner and logs without waiting") {
+	std::array<int, 2> sockets{};
+	REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets.data()) == 0);
+	auto const saved = ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
+	REQUIRE(saved >= 0);
+	REQUIRE(::dup2(sockets[0], STDERR_FILENO) == STDERR_FILENO);
+	auto restore = conflux::tests::ScopeExit{[&] {
+		auto const _ =
+			std::array{::dup2(saved, STDERR_FILENO), ::close(saved), ::close(sockets[0]), ::close(sockets[1])};
+	}};
+	conflux::http::StructuredLogCounters counters;
+	{
+		conflux::http::Router router;
+		router.use(conflux::http::structured_log_middleware({.counters = counters}));
+		router.get("/socket", [](conflux::http::RequestView const &) { return conflux::http::Response::text("ok"); });
+		conflux::http::OwnedRequest request;
+		request.method = "GET";
+		request.path = "/socket";
+		REQUIRE(router.dispatch(request).status == 200);
+	}
+	REQUIRE(counters.written_lines() == 1);
+	CHECK((::fcntl(STDERR_FILENO, F_GETFL) & O_NONBLOCK) == 0);
+	std::array<char, 1024> received{};
+	auto const count = ::recv(sockets[1], received.data(), received.size(), MSG_DONTWAIT);
+	REQUIRE(count > 0);
+	auto const line = std::string_view{received.data(), static_cast<std::size_t>(count)};
+	CHECK(line.ends_with("\n"));
+	CHECK(line.find("/socket") != std::string_view::npos);
 }

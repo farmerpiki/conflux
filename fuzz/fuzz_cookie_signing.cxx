@@ -39,16 +39,20 @@ extern "C" int LLVMFuzzerTestOneInput(
 			size - 2U - value_size - secret_size};
 	}
 
-	auto const signed_value = sign_cookie_unchecked(value, secret);
-	auto const verified = verify_cookie_unchecked(signed_value, secret);
+	auto const signed_value = sign_cookie_unchecked("session", value, secret);
+	auto const verified = verify_cookie_unchecked("session", signed_value, secret);
 	if (!verified || *verified != value) {
 		__builtin_trap();
 	}
-	auto const rejected = verify_cookie_unchecked(signed_value, std::string_view{"different-secret"});
+	auto const rejected = verify_cookie_unchecked("session", signed_value, std::string_view{"different-secret"});
 	if (rejected) {
 		__builtin_trap();
 	}
-	auto const arbitrary_verified = verify_cookie_unchecked(arbitrary, secret);
+	auto const wrong_name = verify_cookie_unchecked("preference", signed_value, secret);
+	if (wrong_name) {
+		__builtin_trap();
+	}
+	auto const arbitrary_verified = verify_cookie_unchecked("session", arbitrary, secret);
 	if (arbitrary_verified && arbitrary.find('.') == std::string_view::npos) {
 		__builtin_trap();
 	}

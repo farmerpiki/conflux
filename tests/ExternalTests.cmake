@@ -75,12 +75,17 @@ if(CONFLUX_HAS_HTTP3 STREQUAL "true")
     target_sources(conflux_h3_external
         PRIVATE
             h3_external.cxx
+            h3_transport_external.cxx
         PRIVATE FILE_SET CXX_MODULES FILES
             support.cxx
             external_support.cxx
     )
     target_link_libraries(conflux_h3_external
         PRIVATE conflux conflux_options Catch2::Catch2WithMain)
+    if(TARGET conflux_net_async_client)
+        target_sources(conflux_h3_external PRIVATE h3_async_client_external.cxx)
+        target_link_libraries(conflux_h3_external PRIVATE conflux_net_async_client)
+    endif()
 endif()
 
 if(CONFLUX_ENABLE_THIRD_PARTY_TESTS AND TARGET conflux_http_app)

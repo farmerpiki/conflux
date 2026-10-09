@@ -82,7 +82,7 @@ int main() {
 			{.mode = conflux::http::TrailingSlashMode::remove, .redirect_status = 308}));
 	app.use(
 		conflux::http::cookie_signing_middleware({.secrets = cookie_secrets, .required_signed_cookies = {"session"}}));
-	app.use(conflux::http::csrf_middleware({.cookie_attrs = "Path=/; SameSite=Strict"}));
+	app.use(conflux::http::csrf_middleware({.cookie_name = "csrf_token", .cookie_attrs = "Path=/; SameSite=Strict"}));
 	app.use(conflux::http::etag_middleware({.weak = true}));
 	app.use(
 		conflux::http::response_cache_middleware({
@@ -127,6 +127,14 @@ int main() {
 	});
 
 	app.get("/form", [](conflux::http::OwnedRequest const &req) {
+		auto const token = req.cookies["csrf_token"];
+		if (token.empty()) {
+			return conflux::http::Response::redirect("/form", 303);
+		}
+		if (token.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+			!= std::string_view::npos) {
+			return conflux::http::Response::bad_request("invalid CSRF cookie");
+		}
 		return conflux::http::Response::html(
 			std::format(
 				"<html><body><h1>CSRF form</h1>"
@@ -135,11 +143,11 @@ int main() {
 				"<input name='value' value='example'>"
 				"<button>Submit</button>"
 				"</form></body></html>",
-				req.cookies["csrf_token"]));
+				token));
 	});
 
 	app.get("/login", [cookie_secrets](conflux::http::OwnedRequest const &) {
-		auto signed_session = conflux::http::sign_cookie("demo-user", cookie_secrets);
+		auto signed_session = conflux::http::sign_cookie("session", "demo-user", cookie_secrets);
 		if (!signed_session) {
 			return conflux::http::Response::internal_error("failed to sign session cookie");
 		}

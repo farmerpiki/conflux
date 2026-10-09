@@ -63,6 +63,176 @@ using conflux::uring::OsFd;
 	#define HTTP_TRACE(MSG) ((void)0)
 #endif
 
+#if CONFLUX_HAS_TLS
+namespace conflux::http::detail::ws_handoff {
+
+struct HandoffBioState {
+	conflux::net_tls::UniqueBio socket;
+	std::shared_ptr<BIO_METHOD> method{};
+	std::string input;
+	std::size_t input_offset{};
+	std::string output;
+	std::size_t output_offset{};
+};
+struct BioMethodDeleter {
+	void operator ()(
+		BIO_METHOD *method) const noexcept {
+		BIO_meth_free(method);
+	}
+};
+using UniqueBioMethod = std::unique_ptr<BIO_METHOD, BioMethodDeleter>;
+
+int create_handoff_bio(
+	BIO *bio) {
+	BIO_set_init(bio, 1);
+	return 1;
+}
+int destroy_handoff_bio(
+	BIO *bio) {
+	if (bio != nullptr) {
+		std::unique_ptr<HandoffBioState> const state{static_cast<HandoffBioState *>(BIO_get_data(bio))};
+		BIO_set_data(bio, nullptr);
+		BIO_set_init(bio, 0);
+	}
+	return 1;
+}
+void copy_socket_retry(
+	BIO *bio,
+	BIO *socket) noexcept {
+	BIO_set_flags(bio, BIO_get_retry_flags(socket));
+	BIO_set_retry_reason(bio, BIO_get_retry_reason(socket));
+}
+int flush_handoff_output(
+	BIO *bio,
+	HandoffBioState &state) {
+	while (state.output_offset < state.output.size()) {
+		auto const count = static_cast<int>(std::min(
+			state.output.size() - state.output_offset,
+			static_cast<std::size_t>(std::numeric_limits<int>::max())));
+		int const written = BIO_write(state.socket.get(), state.output.data() + state.output_offset, count);
+		if (written <= 0) {
+			copy_socket_retry(bio, state.socket.get());
+			return written;
+		}
+		state.output_offset += static_cast<std::size_t>(written);
+	}
+	return 1;
+}
+int read_handoff_bio(
+	BIO *bio,
+	char *output,
+	int size) {
+	BIO_clear_retry_flags(bio);
+	if (size <= 0) {
+		return 0;
+	}
+	auto &state = *static_cast<HandoffBioState *>(BIO_get_data(bio));
+	if (flush_handoff_output(bio, state) <= 0) {
+		return -1;
+	}
+	if (state.input_offset < state.input.size()) {
+		auto const count = std::min(static_cast<std::size_t>(size), state.input.size() - state.input_offset);
+		std::ranges::copy(std::string_view{state.input}.substr(state.input_offset, count), output);
+		state.input_offset += count;
+		return static_cast<int>(count);
+	}
+	int const result = BIO_read(state.socket.get(), output, size);
+	copy_socket_retry(bio, state.socket.get());
+	return result;
+}
+int write_handoff_bio(
+	BIO *bio,
+	char const *input,
+	int size) {
+	BIO_clear_retry_flags(bio);
+	auto &state = *static_cast<HandoffBioState *>(BIO_get_data(bio));
+	if (flush_handoff_output(bio, state) <= 0) {
+		return -1;
+	}
+	int const result = BIO_write(state.socket.get(), input, size);
+	copy_socket_retry(bio, state.socket.get());
+	return result;
+}
+long control_handoff_bio(
+	BIO *bio,
+	int command,
+	long argument,
+	void *pointer) {
+	auto &state = *static_cast<HandoffBioState *>(BIO_get_data(bio));
+	if (command == BIO_CTRL_PENDING) {
+		return static_cast<long>(state.input.size() - state.input_offset);
+	}
+	if (command == BIO_CTRL_WPENDING) {
+		return static_cast<long>(state.output.size() - state.output_offset);
+	}
+	if (command == BIO_CTRL_EOF && state.input_offset < state.input.size()) {
+		return 0;
+	}
+	if (command == BIO_CTRL_FLUSH) {
+		BIO_clear_retry_flags(bio);
+		if (flush_handoff_output(bio, state) <= 0) {
+			return 0;
+		}
+	}
+	long const result = BIO_ctrl(state.socket.get(), command, argument, pointer);
+	copy_socket_retry(bio, state.socket.get());
+	return result;
+}
+[[nodiscard]] bool install_handoff_bio(
+	SSL *ssl,
+	int fd) {
+	if (BIO_ctrl_pending(SSL_get_rbio(ssl)) == 0 && BIO_ctrl_pending(SSL_get_wbio(ssl)) == 0) {
+		auto bio = conflux::net_tls::socket_bio_no_sigpipe(fd);
+		if (!bio) {
+			return false;
+		}
+		SSL_set_bio(ssl, bio.get(), bio.get());
+		auto const _ = bio.release();
+		return true;
+	}
+	static std::shared_ptr<BIO_METHOD> const method = [] {
+		UniqueBioMethod result{BIO_meth_new(BIO_get_new_index() | BIO_TYPE_FILTER, "conflux WebSocket TLS handoff")};
+		if (!result
+			|| BIO_meth_set_create(result.get(), create_handoff_bio) != 1
+			|| BIO_meth_set_destroy(result.get(), destroy_handoff_bio) != 1
+			|| BIO_meth_set_read(result.get(), read_handoff_bio) != 1
+			|| BIO_meth_set_write(result.get(), write_handoff_bio) != 1
+			|| BIO_meth_set_ctrl(result.get(), control_handoff_bio) != 1) {
+			result.reset();
+		}
+		return std::shared_ptr<BIO_METHOD>{result.release(), BioMethodDeleter{}};
+	}();
+	if (!method) {
+		return false;
+	}
+	conflux::net_tls::UniqueBio bio{BIO_new(method.get())};
+	if (!bio) {
+		return false;
+	}
+	auto state = std::make_unique<HandoffBioState>();
+	state->socket = conflux::net_tls::socket_bio_no_sigpipe(fd);
+	state->method = method;
+	if (!state->socket) {
+		return false;
+	}
+	char *data{};
+	long const input_size = BIO_get_mem_data(SSL_get_rbio(ssl), &data);
+	if (input_size > 0) {
+		state->input.assign(data, static_cast<std::size_t>(input_size));
+	}
+	long const output_size = BIO_get_mem_data(SSL_get_wbio(ssl), &data);
+	if (output_size > 0) {
+		state->output.assign(data, static_cast<std::size_t>(output_size));
+	}
+	BIO_set_data(bio.get(), state.release());
+	auto *transport = bio.release();
+	SSL_set_bio(ssl, transport, transport);
+	return true;
+}
+
+}
+#endif
+
 [[nodiscard]] bool Ring::make_blocking_fd(
 	int fd) {
 	// NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,hicpp-vararg)
@@ -106,6 +276,17 @@ std::uint64_t Ring::shutdown_active_ws_for_pressure() {
 	return active_ws_registry->fds.size();
 }
 
+Ring::ActiveWsLease::~ActiveWsLease() noexcept {
+	{
+		std::scoped_lock const lk{registry->mu};
+		registry->fds.erase(fd);
+	}
+	connection.reset();
+	if (::close(fd) < 0) {
+		conflux::utils::eprintln(std::format("WebSocket handoff: close failed fd={} errno={}", fd, errno));
+	}
+}
+
 void Ring::launch_plain_ws_handler(
 	Ring::WsHandoffState state,
 	int fd,
@@ -119,13 +300,9 @@ void Ring::launch_plain_ws_handler(
 	auto pool = std::move(state.pool);
 	if (!pool->enqueue(
 			[registry, state = std::move(state), fd, ibuf = std::move(initial_buf), pressure_counter]() mutable {
-				conflux::http::WsConn ws{fd, std::move(ibuf), std::move(pressure_counter)};
+				ActiveWsLease lease{registry, fd};
+				auto &ws = lease.connection.emplace(fd, std::move(ibuf), std::move(pressure_counter));
 				state.upgrade->handler(state.request, ws);
-				{
-					std::scoped_lock const lk{registry->mu};
-					registry->fds.erase(fd);
-				}
-				::close(fd);
 			})) {
 		unregister_active_ws(fd);
 		{
@@ -209,13 +386,9 @@ void Ring::launch_tls_ws_handler(
 						ibuf = std::move(initial_buf),
 						pressure_counter]() mutable {
 			conflux::net_tls::OpenSslThreadCleanup const openssl_thread_cleanup;
-			conflux::http::WsConn ws{fd, std::move(ssl_owned), std::move(ibuf), std::move(pressure_counter)};
+			ActiveWsLease lease{registry, fd};
+			auto &ws = lease.connection.emplace(fd, std::move(ssl_owned), std::move(ibuf), std::move(pressure_counter));
 			state.upgrade->handler(state.request, ws);
-			{
-				std::scoped_lock const lk{registry->mu};
-				registry->fds.erase(fd);
-			}
-			::close(fd);
 		})) {
 		unregister_active_ws(fd);
 		{
@@ -235,7 +408,11 @@ void Ring::handoff_tls_ws(
 	conn.request_bytes = 0;
 
 	std::string initial_buf = conn.partial.take();
-	auto orig_ssl = std::move(conn.ssl); // transfer ownership to the std::thread
+	if (!tls_feed_rbio(conn)) {
+		queue_close(fd);
+		return;
+	}
+	auto orig_ssl = std::move(conn.ssl);
 	bool const cancel_recv = conn.recv_armed;
 	retire_incremental_partial(fd, conn.gen, conn);
 	auto state = begin_ws_handoff(conn);
@@ -265,7 +442,13 @@ void Ring::queue_ws_cancel(
 	Ring::WsInstallEntry entry) {
 	auto *sqe = get_sqe();
 	if (sqe == nullptr) {
-		defer_op([this, fd, e = std::move(entry)]() mutable { queue_ws_cancel(fd, std::move(e)); });
+		ws_cancel_handoffs.emplace(fd, std::move(entry));
+		defer_op([this, fd] {
+			auto node = ws_cancel_handoffs.extract(fd);
+			if (!node.empty()) {
+				queue_ws_cancel(fd, std::move(node.mapped()));
+			}
+		});
 		return;
 	}
 	ws_cancel_handoffs.emplace(fd, std::move(entry));
@@ -286,11 +469,9 @@ void Ring::finish_tls_ws_handoff(
 		queue_ws_fixed_install(fd, std::move(entry.state), std::move(entry.initial_buf), std::move(entry.ssl));
 		return;
 	}
-	// Replace memory BIOs with a socket BIO and make fd blocking.
-	// TRICKS.md #2 says "DO NOT call SSL_set_fd" for the io_uring path.
-	// Here we're exiting that path — blocking I/O is correct for the WS std::thread.
-	SSL_set_fd(entry.ssl.get(), fd); // replaces memory BIOs with socket BIOs
-	if (!make_blocking_fd(fd)) {
+	if (!entry.state.pool
+		|| !conflux::http::detail::ws_handoff::install_handoff_bio(entry.ssl.get(), fd)
+		|| !make_blocking_fd(fd)) {
 		entry.ssl.reset();
 		{
 			std::scoped_lock lk{metrics_mu_};
@@ -390,8 +571,8 @@ void Ring::handle_fixed_fd_install(
 
 #if CONFLUX_HAS_TLS
 	if (entry.ssl) {
-		SSL_set_fd(entry.ssl.get(), real_fd);
-		if (!make_blocking_fd(real_fd)) {
+		if (!conflux::http::detail::ws_handoff::install_handoff_bio(entry.ssl.get(), real_fd)
+			|| !make_blocking_fd(real_fd)) {
 			entry.ssl.reset();
 			{
 				std::scoped_lock lk{metrics_mu_};

@@ -604,9 +604,10 @@ void apply_phase(
 
 	files.clear();
 	if (conflux::http::content_type_is_multipart_form_data(headers["content-type"])) {
-		auto const boundary = conflux::http::extract_param(headers["content-type"], "boundary");
-		if (!boundary.empty()) {
-			conflux::http::parse_multipart(body, boundary, form, files);
+		std::string decoded_boundary;
+		auto const boundary = conflux::http::extract_param(headers["content-type"], "boundary", decoded_boundary);
+		if (boundary && !boundary->empty()) {
+			conflux::http::parse_multipart(body, *boundary, form, files);
 		}
 	}
 

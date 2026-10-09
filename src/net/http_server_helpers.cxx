@@ -53,55 +53,6 @@ export void note_rejection(
 	}
 }
 
-export [[nodiscard]] bool is_valid_header_name(
-	std::string_view name) noexcept {
-	if (name.empty()) {
-		return false;
-	}
-	for (auto c: name) {
-		auto const u = static_cast<unsigned char>(c);
-		if (u >= 0x80U) {
-			return false;
-		}
-		bool const ok = (c >= '0' && c <= '9')
-					 || (c >= 'a' && c <= 'z')
-					 || (c >= 'A' && c <= 'Z')
-					 || c == '!'
-					 || c == '#'
-					 || c == '$'
-					 || c == '%'
-					 || c == '&'
-					 || c == '\''
-					 || c == '*'
-					 || c == '+'
-					 || c == '-'
-					 || c == '.'
-					 || c == '^'
-					 || c == '_'
-					 || c == '`'
-					 || c == '|'
-					 || c == '~';
-		if (!ok) {
-			return false;
-		}
-	}
-	return true;
-}
-
-[[nodiscard]] static bool is_valid_header_value(
-	std::string_view value) noexcept {
-	for (auto c: value) {
-		auto const u = static_cast<unsigned char>(c);
-		if (u < 0x20 && u != '\t') {
-			return false;
-		}
-		if (u == 0x7F) {
-			return false;
-		}
-	}
-	return true;
-}
-
 [[nodiscard]] static bool is_valid_reason_phrase(
 	std::string_view value) noexcept {
 	for (auto c: value) {
@@ -142,7 +93,8 @@ static void append_sv(
 export std::string format_response(
 	conflux::http::Response const &r,
 	std::string_view alt_svc = {},
-	bool close = false) {
+	bool close = false,
+	bool http10 = false) {
 	if (r.is_ws_upgrade() && r.ws_upgrade_ptr()) {
 		auto const &accept = r.ws_upgrade_ptr()->accept_key;
 		std::string out;
@@ -158,32 +110,68 @@ export std::string format_response(
 		out += "Connection: Upgrade\r\n";
 		out += "Sec-WebSocket-Accept: ";
 		out += accept;
-		out += "\r\n\r\n";
+		out += "\r\n";
+		auto const connection = r.headers.header_value("connection");
+		bool const repeated_connection = r.headers.header_count("connection") > 1;
+		for (auto const &[name, value]: r.headers) {
+			if (ascii_iequals(name, "Content-Digest")
+				|| is_response_framing_header(name)
+				|| ascii_iequals(name, "upgrade")
+				|| ascii_iequals(name, "sec-websocket-accept")
+				|| is_connection_nominated_header(r.headers, name, connection, repeated_connection)
+				|| !is_valid_header_name(name)
+				|| !is_valid_header_value(value)) {
+				continue;
+			}
+			out += name;
+			out += ": ";
+			out += value;
+			out += "\r\n";
+		}
+		for (auto const &cookie: r.set_cookies) {
+			if (!is_valid_header_value(cookie)) {
+				continue;
+			}
+			out += "Set-Cookie: ";
+			out += cookie;
+			out += "\r\n";
+		}
+		out += "\r\n";
 		return out;
 	}
 	bool const status_no_body = must_not_have_body(r.status);
-	bool const suppress_body = status_no_body || r.head_only;
-	bool const include_body = !suppress_body && !r.is_mapped_file() && !r.is_streamed_file();
+	bool const suppress_body = status_no_body || r.status == 205 || r.head_only;
+	bool const is_sse = r.is_sse() && !suppress_body;
+	bool const include_body = !suppress_body && !r.is_mapped_file() && !r.is_streamed_file() && !is_sse;
 	std::string out;
 	out.reserve(response_reserve_hint(r, alt_svc, include_body));
-	out += "HTTP/1.1 ";
+	out += http10 ? "HTTP/1.0 " : "HTTP/1.1 ";
 	conflux::http::detail::append_decimal(out, r.status);
 	out += ' ';
 	if (is_valid_reason_phrase(r.status_text)) {
 		out += r.status_text;
 	}
 	out += "\r\nDate: ";
-	auto const supplied_date = r.headers["Date"];
+	auto const supplied_date = r.headers.header_value("Date");
 	append_sv(out, supplied_date.empty() || !is_valid_header_value(supplied_date) ? http_date_now() : supplied_date);
 	out += "\r\n";
-	auto const supplied_type = r.headers["Content-Type"];
+	auto const supplied_type = r.headers.header_value("Content-Type");
 	auto const content_type = supplied_type.empty() ? std::string_view{r.content_type} : supplied_type;
 	if (!content_type.empty() && is_valid_header_value(content_type)) {
 		out += "Content-Type: ";
 		out += content_type;
 		out += "\r\n";
 	}
-	if (r.status == 304) {
+	if (is_sse) {
+		if (!http10) {
+			out += "Transfer-Encoding: chunked\r\n";
+		}
+		if (r.headers.header_value("Cache-Control").empty()) {
+			out += "Cache-Control: no-cache\r\n";
+		}
+	} else if (r.status == 205) {
+		out += "Content-Length: 0\r\n";
+	} else if (r.status == 304) {
 		if (r.content_length_hint != 0) {
 			out += "Content-Length: ";
 			conflux::http::detail::append_decimal(out, r.content_length_hint);
@@ -194,10 +182,11 @@ export std::string format_response(
 		conflux::http::detail::append_decimal(out, r.content_length());
 		out += "\r\n";
 	}
-	auto const connection = r.headers["connection"];
-	bool const multiple_connection_fields = r.headers.count("connection") > 1;
+	auto const connection = r.headers.header_value("connection");
+	bool const multiple_connection_fields = r.headers.header_count("connection") > 1;
 	for (auto const &[k, v]: r.headers) {
 		if (conflux::http::is_response_framing_header(k)
+			|| (suppress_body && ascii_iequals(k, "Content-Digest"))
 			|| ascii_iequals(k, "date")
 			|| ascii_iequals(k, "content-type")
 			|| is_connection_nominated_header(r.headers, k, connection, multiple_connection_fields)) {
@@ -249,38 +238,6 @@ export [[nodiscard]] std::string format_http_chunk(
 	append_sv(out, payload);
 	out += "\r\n";
 	return out;
-}
-
-export [[nodiscard]] std::string_view extract_param(
-	std::string_view header,
-	std::string_view param_name) {
-	for (auto const param: conflux::http::header_params(header)) {
-		if (!param.has_value || !conflux::http::ascii_iequals(param.name, param_name)) {
-			continue;
-		}
-		auto value = conflux::utils::trim(param.value);
-		if (value.empty() || value.front() != '"') {
-			return value;
-		}
-		value.remove_prefix(1);
-		bool escaped = false;
-		for (std::size_t i = 0; i < value.size(); ++i) {
-			char const c = value[i];
-			if (escaped) {
-				escaped = false;
-				continue;
-			}
-			if (c == '\\') {
-				escaped = true;
-				continue;
-			}
-			if (c == '"') {
-				return value.substr(0, i);
-			}
-		}
-		return value;
-	}
-	return {};
 }
 
 [[nodiscard]] std::string_view trim_cookie_ows(
@@ -388,6 +345,8 @@ export [[nodiscard]] bool has_valid_chunked_transfer_encoding(
 struct MultipartBoundaryMatch {
 	std::size_t delim_pos{};
 	std::size_t content_end{};
+	std::size_t after_line{};
+	bool final{};
 };
 
 [[nodiscard]] static std::optional<MultipartBoundaryMatch> find_multipart_boundary_line(
@@ -405,14 +364,19 @@ struct MultipartBoundaryMatch {
 		bool const after_lf = !after_crlf && pos >= 1 && body[pos - 1] == '\n';
 		if (at_start || after_crlf || after_lf) {
 			auto const after = pos + delim.size();
-			bool const valid_end = after == body.size()
-								|| body.substr(after, 2) == "--"
-								|| body.substr(after, 2) == "\r\n"
-								|| body[after] == '\n';
-			if (valid_end) {
+			bool incomplete{};
+			bool excessive_padding{};
+			auto const suffix =
+				detail::parse_multipart_boundary_suffix(body.substr(after), true, incomplete, excessive_padding, true);
+			if (excessive_padding) {
+				return {};
+			}
+			if (suffix) {
 				return MultipartBoundaryMatch{
 					.delim_pos = pos,
-					.content_end = after_crlf ? pos - 2 : (after_lf ? pos - 1 : pos)};
+					.content_end = after_crlf ? pos - 2 : (after_lf ? pos - 1 : pos),
+					.after_line = after + suffix->consumed,
+					.final = suffix->final};
 			}
 		}
 		search = pos + 1;
@@ -420,50 +384,51 @@ struct MultipartBoundaryMatch {
 	return std::nullopt;
 }
 
-export void parse_multipart(
+export bool parse_multipart(
 	std::string_view body,
 	std::string_view boundary,
 	conflux::http::HttpFieldsView &form,
-	std::vector<conflux::http::UploadedFile> &files) {
+	std::vector<conflux::http::UploadedFile> &files,
+	std::size_t max_fields = 1000) {
+	if (!detail::valid_multipart_boundary(boundary)) {
+		return false;
+	}
+	auto parsed_form = form;
+	std::vector<conflux::http::UploadedFile> parsed_files;
 	std::string delim;
 	delim.reserve(boundary.size() + 2);
 	delim += "--";
 	delim += boundary;
 	auto first = find_multipart_boundary_line(body, delim, 0);
 	if (!first) {
-		return;
+		return false;
 	}
-	std::size_t pos = first->delim_pos;
+	auto current = *first;
+	std::size_t pos{};
 
-	static constexpr std::size_t kMaxMultipartParts = 1000;
 	static constexpr std::size_t kMaxPartHeaderBytes = std::size_t{16} * 1024;
 	std::size_t part_count = 0;
 	while (true) {
-		if (++part_count > kMaxMultipartParts) {
-			break;
+		if (current.final) {
+			form = std::move(parsed_form);
+			if (files.empty()) {
+				files = std::move(parsed_files);
+			} else {
+				files.append_range(std::move(parsed_files) | std::views::as_rvalue);
+			}
+			return true;
 		}
-		pos += delim.size();
-		if (pos + 1 >= body.size()) {
-			break;
+		if (++part_count > max_fields) {
+			return false;
 		}
-		if (body.substr(pos, 2) == "--") {
-			break;
-		}
-
-		if (body.substr(pos, 2) == "\r\n") {
-			pos += 2;
-		} else if (body[pos] == '\n') {
-			++pos;
-		} else {
-			break;
-		}
+		pos = current.after_line;
 
 		auto headers_end = body.find("\r\n\r\n", pos);
 		if (headers_end == std::string_view::npos) {
-			break;
+			return false;
 		}
 		if (headers_end < pos || headers_end - pos > kMaxPartHeaderBytes) {
-			break;
+			return false;
 		}
 
 		auto part_headers_sv = body.substr(pos, headers_end - pos);
@@ -471,16 +436,18 @@ export void parse_multipart(
 
 		auto next_boundary = find_multipart_boundary_line(body, delim, content_start);
 		if (!next_boundary) {
-			break;
+			return false;
 		}
 
 		auto content_end = next_boundary->content_end;
 		if (content_end < content_start) {
-			break;
+			return false;
 		}
 		auto content = body.substr(content_start, content_end - content_start);
 
 		std::string_view disposition;
+		std::size_t disposition_count{};
+		std::size_t content_type_count{};
 		std::string_view part_ct = "text/plain";
 		std::size_t h = 0;
 		while (h < part_headers_sv.size()) {
@@ -489,13 +456,23 @@ export void parse_multipart(
 			if (auto colon = line.find(':'); colon != std::string_view::npos) {
 				auto key = line.substr(0, colon);
 				auto val = conflux::utils::trim(line.substr(colon + 1));
-				if (conflux::http::is_valid_header_name(key)) {
-					if (conflux::http::ascii_iequals(key, "content-disposition")) {
-						disposition = val;
-					} else if (conflux::http::ascii_iequals(key, "content-type")) {
-						part_ct = val;
-					}
+				if (!conflux::http::is_valid_header_name(key)
+					|| !conflux::http::is_valid_header_value(line.substr(colon + 1))) {
+					return false;
 				}
+				if (conflux::http::ascii_iequals(key, "content-disposition")) {
+					if (++disposition_count != 1) {
+						return false;
+					}
+					disposition = val;
+				} else if (conflux::http::ascii_iequals(key, "content-type")) {
+					if (++content_type_count != 1) {
+						return false;
+					}
+					part_ct = val;
+				}
+			} else {
+				return false;
 			}
 			if (le == std::string_view::npos) {
 				break;
@@ -503,43 +480,71 @@ export void parse_multipart(
 			h = le + 2;
 		}
 
-		auto name = extract_param(disposition, "name");
-		auto filename = extract_param(disposition, "filename");
-		if (!filename.empty()) {
-			files.push_back(conflux::http::UploadedFile::borrowed(name, filename, part_ct, content));
-		} else if (!name.empty()) {
-			form.emplace_back(name, content);
+		if (disposition_count != 1 || !detail::valid_form_data_disposition(disposition)) {
+			return false;
 		}
-		pos = next_boundary->delim_pos;
+		std::string decoded_name;
+		std::string decoded_filename;
+		auto const name = extract_param(disposition, "name", decoded_name).value();
+		auto const filename = extract_param(disposition, "filename", decoded_filename);
+		if (filename) {
+			auto file = conflux::http::UploadedFile::borrowed(name, *filename, part_ct, content);
+			if (!decoded_name.empty() || !decoded_filename.empty()) {
+				file.owned_name = decoded_name.empty() ? std::string{name} : std::move(decoded_name);
+				file.owned_filename = decoded_filename.empty() ? std::string{*filename} : std::move(decoded_filename);
+				file.owned_content_type = part_ct;
+				file.name = file.owned_name;
+				file.filename = file.owned_filename;
+				file.content_type = file.owned_content_type;
+				file.owns_metadata = true;
+			}
+			parsed_files.push_back(std::move(file));
+		} else if (!decoded_name.empty()) {
+			parsed_form.emplace_back_owned_name(std::move(decoded_name), content);
+		} else {
+			parsed_form.emplace_back(name, content);
+		}
+		current = *next_boundary;
 	}
 }
 
-export void populate_request_parts(
+export bool populate_request_parts(
 	conflux::http::PathQueryView const &target,
 	conflux::http::HttpFieldsView const &headers,
 	std::string_view body,
 	conflux::http::HttpFieldsView &query,
 	conflux::http::HttpFieldsView &form,
 	conflux::http::HttpFieldsView &cookies,
-	std::vector<conflux::http::UploadedFile> &files) {
+	std::vector<conflux::http::UploadedFile> &files,
+	std::size_t max_fields = 1024,
+	bool parse_body = true) {
+	if (headers.header_count("content-type") > 1 || headers.header_count("cookie") > 1) {
+		return false;
+	}
 	if (!target.query_suffix.empty()) {
-		conflux::http::parse_urlencoded(target.query, query);
-	}
-
-	auto const content_type = headers["content-type"];
-	if (conflux::http::content_type_is_form_urlencoded(content_type)) {
-		conflux::http::parse_urlencoded(body, form);
-	}
-	if (conflux::http::content_type_is_multipart_form_data(content_type)) {
-		auto const boundary = extract_param(content_type, "boundary");
-		if (!boundary.empty()) {
-			parse_multipart(body, boundary, form, files);
+		if (!conflux::http::parse_urlencoded(target.query, query, max_fields)) {
+			return false;
 		}
 	}
 
-	if (auto const cookie = headers["cookie"]; !cookie.empty()) {
+	auto const content_type = headers.header_value("content-type");
+	if (parse_body && conflux::http::content_type_is_form_urlencoded(content_type)) {
+		if (!conflux::http::parse_urlencoded(body, form, max_fields)) {
+			return false;
+		}
+	}
+	if (parse_body && conflux::http::content_type_is_multipart_form_data(content_type)) {
+		std::string decoded_boundary;
+		auto const boundary = extract_param(content_type, "boundary", decoded_boundary);
+		if (!boundary || boundary->empty() || !parse_multipart(body, *boundary, form, files, max_fields)) {
+			return false;
+		}
+	}
+
+	if (auto const cookie = headers.header_value("cookie"); !cookie.empty()) {
 		parse_cookies(cookie, cookies);
 	}
+	return true;
 }
 
 } // namespace conflux::http

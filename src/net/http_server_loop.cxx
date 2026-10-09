@@ -68,26 +68,6 @@ using conflux::uring::UserDataFn;
 	#define HTTP_TRACE(MSG) ((void)0)
 #endif
 
-namespace conflux::http::server_detail {
-
-struct RequestBufferDeleter {
-	std::shared_ptr<RequestBufferPool> pool;
-	void operator ()(
-		std::string *ptr) noexcept {
-		if (ptr == nullptr) {
-			return;
-		}
-		try {
-			ptr->clear();
-			std::scoped_lock lock{pool->mutex};
-			pool->buffers.push_back(std::move(*ptr));
-		} catch (...) {} // NOLINT(bugprone-empty-catch): buffer-pool return is best-effort during deleter cleanup.
-		delete ptr;
-	}
-};
-
-} // namespace conflux::http::server_detail
-
 std::uint64_t Ring::pack_fd_gen(
 	int fd,
 	std::uint32_t gen) noexcept {
@@ -100,23 +80,9 @@ Ring::~Ring() {
 	if (listen_fd >= 0) {
 		::close(listen_fd);
 	}
-	io_uring_queue_exit(&ring);
-}
-
-[[nodiscard]] std::shared_ptr<std::string> Ring::acquire_request_buffer() {
-	std::string initial;
-	auto pool = request_buffer_pool;
-	{
-		std::scoped_lock lock{pool->mutex};
-		if (!pool->buffers.empty()) {
-			initial = std::move(pool->buffers.back());
-			pool->buffers.pop_back();
-		}
+	if (ring_initialized) {
+		io_uring_queue_exit(&ring);
 	}
-	auto *storage = new std::string{std::move(initial)};
-	return std::shared_ptr<std::string>{
-		storage,
-		conflux::http::server_detail::RequestBufferDeleter{.pool = std::move(pool)}};
 }
 
 [[nodiscard]] conflux::http::Response Ring::dispatch(
@@ -163,10 +129,24 @@ Ring::~Ring() {
 void Ring::clear_deferred_wait(
 	int deferred_efd) {
 	if (deferred_efd >= 0) {
-		if (auto it = deferred_waits.find(deferred_efd); it != deferred_waits.end() && it->second.response) {
-			it->second.response->cancel_disconnect();
+		if (auto it = deferred_waits.find(deferred_efd); it != deferred_waits.end()) {
+			auto const ud = it->second.user_data;
+			if (it->second.response) {
+				it->second.response->cancel_disconnect();
+			}
+			cancel_deferred_read_or_defer(ud);
 		}
 		deferred_waits.erase(deferred_efd);
+	}
+}
+
+void Ring::cancel_deferred_read_or_defer(
+	std::uint64_t user_data) {
+	if (!in_flight_read_bufs.contains(user_data)) {
+		return;
+	}
+	if (!submit_cancel_by_ud(raw_, user_data, pack(Op::Nop, 0, 0))) {
+		defer_op([this, user_data] { cancel_deferred_read_or_defer(user_data); });
 	}
 }
 
@@ -178,23 +158,80 @@ void Ring::queue_deferred_wait(
 	if (deferred_efd < 0 || !response) {
 		return;
 	}
-	auto const conn_gen = conn_for(conn_fd).gen;
-	auto const ud = pack(Op::DeferredPoll, conn_gen, deferred_efd);
-	if (deferred_waits.contains(deferred_efd) && in_flight_read_bufs.contains(ud)) {
+	auto cancel_wait = [&] {
+		if (auto it = deferred_waits.find(deferred_efd);
+			it != deferred_waits.end() && it->second.response == response) {
+			clear_deferred_wait(deferred_efd);
+		} else {
+			response->cancel_disconnect();
+		}
+	};
+	auto const index = static_cast<std::size_t>(conn_fd);
+	if (index >= fd_table.size() || fd_table[index].fd < 0 || fd_table[index].closing) {
+		cancel_wait();
 		return;
 	}
+	auto const &conn = fd_table[index];
+	if (stream_id < 0) {
+		if (!conn.is_deferred || conn.deferred_response != response || conn.deferred_efd != deferred_efd) {
+			cancel_wait();
+			return;
+		}
+	} else {
+#if CONFLUX_HAS_HTTP2
+		auto stream = conn.h2_streams.find(stream_id);
+		if (!conn.is_h2 || stream == conn.h2_streams.end() || stream->second.deferred_efd != deferred_efd) {
+			cancel_wait();
+			return;
+		}
+#else
+		cancel_wait();
+		return;
+#endif
+	}
+	auto const conn_gen = conn.gen;
+	auto it = deferred_waits.try_emplace(deferred_efd).first;
+	auto &wait = it->second;
+	if (wait.retry_pending || in_flight_read_bufs.contains(wait.user_data)) {
+		return;
+	}
+	wait.conn_fd = conn_fd;
+	wait.conn_gen = conn_gen;
+	wait.stream_id = stream_id;
+	wait.response = std::move(response);
+	arm_timer(wait.response->deadline());
 	auto *sqe = get_sqe();
 	if (sqe == nullptr) {
-		defer_op([this, conn_fd, deferred_efd, response, stream_id]() mutable {
-			queue_deferred_wait(conn_fd, deferred_efd, std::move(response), stream_id);
+		wait.retry_pending = true;
+		defer_op([this, conn_fd, conn_gen, deferred_efd, response = std::weak_ptr{wait.response}] {
+			auto it = deferred_waits.find(deferred_efd);
+			if (it == deferred_waits.end()
+				|| it->second.conn_fd != conn_fd
+				|| it->second.conn_gen != conn_gen
+				|| it->second.response != response.lock()) {
+				return;
+			}
+			it->second.retry_pending = false;
+			auto const index = static_cast<std::size_t>(conn_fd);
+			if (index >= fd_table.size()
+				|| fd_table[index].gen != conn_gen
+				|| fd_table[index].fd < 0
+				|| fd_table[index].closing) {
+				clear_deferred_wait(deferred_efd);
+				return;
+			}
+			queue_deferred_wait(conn_fd, deferred_efd, it->second.response, it->second.stream_id);
 		});
 		return;
 	}
 
-	auto &wait = deferred_waits[deferred_efd];
-	wait.conn_fd = conn_fd;
-	wait.stream_id = stream_id;
-	wait.response = std::move(response);
+	std::uint64_t ud{};
+	do {
+		next_deferred_poll_slot = (next_deferred_poll_slot + 1) & static_cast<std::uint32_t>(FD_MASK);
+		ud = pack(Op::DeferredPoll, conn_gen, static_cast<int>(next_deferred_poll_slot));
+	} while (in_flight_deferred_responses.contains(ud));
+	wait.user_data = ud;
+	in_flight_deferred_responses[ud] = wait.response;
 
 	auto buf = std::make_unique<std::uint64_t>(0);
 	conflux::uring::Sqe{sqe}
@@ -245,7 +282,7 @@ void Ring::defer_queue_send_if_current(
 	std::uint32_t gen) {
 	defer_op([this, fd, gen] {
 		auto const ufd = static_cast<std::size_t>(fd);
-		if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0) {
+		if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0 && !fd_table[ufd].closing) {
 			start_response_send(fd, fd_table[ufd]);
 		}
 	});
@@ -265,11 +302,26 @@ void Ring::defer_handle_send_complete_if_current(
 void Ring::defer_start_streamed_body_if_current(
 	int fd,
 	std::uint32_t gen) {
-	defer_op([this, fd, gen] {
+	auto const ufd = static_cast<std::size_t>(fd);
+	if (ufd >= fd_table.size() || fd_table[ufd].gen != gen || !fd_table[ufd].streamed_file) {
+		return;
+	}
+	defer_op([this, fd, gen, file = fd_table[ufd].streamed_file] {
 		auto const ufd = static_cast<std::size_t>(fd);
-		if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0) {
-			start_streamed_body(fd);
+		if (ufd >= fd_table.size()
+			|| fd_table[ufd].gen != gen
+			|| fd_table[ufd].fd < 0
+			|| fd_table[ufd].closing
+			|| fd_table[ufd].streamed_file != file) {
+			return;
 		}
+#if CONFLUX_HAS_TLS
+		if (fd_table[ufd].ssl != nullptr) {
+			start_streamed_tls_chunk(fd);
+			return;
+		}
+#endif
+		start_streamed_body(fd);
 	});
 }
 
@@ -318,6 +370,9 @@ void Ring::queue_multishot_accept() {
 void Ring::queue_multishot_recv(
 	int fd) {
 	auto &conn = conn_for(fd);
+	if (conn.fd < 0 || conn.closing || conn.recv_armed || conn.recv_eof) {
+		return;
+	}
 	auto const arm = resolve_recv_arm_policy(conn);
 	bool const submitted = conn.accepted_direct ? submit_recv_multishot(
 													  raw_,
@@ -334,7 +389,12 @@ void Ring::queue_multishot_recv(
 													  use_recv_bundle,
 													  arm);
 	if (!submitted) {
-		defer_op([this, fd] { queue_multishot_recv(fd); });
+		defer_op([this, fd, gen = conn.gen] {
+			auto const ufd = static_cast<std::size_t>(fd);
+			if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0) {
+				queue_multishot_recv(fd);
+			}
+		});
 		return;
 	}
 	conn.recv_armed = true;
@@ -343,6 +403,9 @@ void Ring::queue_multishot_recv(
 void Ring::queue_direct_accept_setup(
 	int fd) {
 	auto &conn = conn_for(fd);
+	if (conn.fd < 0 || conn.closing || conn.recv_armed || conn.recv_eof) {
+		return;
+	}
 	auto handle = DirectFd::from_direct(static_cast<std::uint32_t>(fd));
 	DirectTcpAcceptSetup setup{};
 	bool const cmd_sock_opts = cmd_sock_setsockopt_enabled_ && caps.cmd_sock_setsockopt;
@@ -360,28 +423,69 @@ void Ring::queue_direct_accept_setup(
 			pack(Op::Nop, 0, 0),
 			pack(Op::Recv, conn.gen, fd),
 			setup)) {
-		defer_op([this, fd] { queue_direct_accept_setup(fd); });
+		defer_op([this, fd, gen = conn.gen] {
+			auto const ufd = static_cast<std::size_t>(fd);
+			if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0) {
+				queue_direct_accept_setup(fd);
+			}
+		});
 		return;
 	}
 	conn.recv_armed = true;
 }
 
 void Ring::queue_sse_wait(
-	int fd) {
+	int fd,
+	std::int32_t stream_id) {
 	auto &conn = conn_for(fd);
-	auto *sqe = get_sqe();
-	if (sqe == nullptr) {
-		defer_op([this, fd] { queue_sse_wait(fd); });
+	auto channel = conn.sse_channel;
+	auto *slot = &conn.sse_poll_slot;
+#if CONFLUX_HAS_HTTP2
+	if (stream_id >= 0) {
+		auto it = conn.h2_streams.find(stream_id);
+		if (it == conn.h2_streams.end()) {
+			return;
+		}
+		channel = it->second.sse_channel;
+		slot = &it->second.sse_poll_slot;
+	}
+#endif
+	if (!channel || conn.fd < 0 || (*slot >= 0 && sse_waits.contains(*slot))) {
 		return;
 	}
-	auto const ud = pack(Op::SsePoll, conn.gen, fd);
+	auto *sqe = get_sqe();
+	if (sqe == nullptr) {
+		defer_op([this, fd, gen = conn.gen, stream_id] {
+			auto const index = static_cast<std::size_t>(fd);
+			if (index < fd_table.size() && fd_table[index].gen == gen && fd_table[index].fd >= 0) {
+				queue_sse_wait(fd, stream_id);
+			}
+		});
+		return;
+	}
+	do {
+		next_sse_poll_slot = (next_sse_poll_slot + 1U) & static_cast<std::uint32_t>(FD_MASK);
+	} while (sse_waits.contains(static_cast<int>(next_sse_poll_slot)));
+	*slot = static_cast<int>(next_sse_poll_slot);
+	auto const ud = pack(Op::SsePoll, conn.gen, *slot);
 	auto buf = std::make_unique<std::uint64_t>(0);
-	// Blocking read on the eventfd — io_uring uses io-wq when the fd
-	// is not immediately readable.  Offset 0 is ignored for eventfd.
+	sse_waits.emplace(*slot, SseWait{.conn_fd = fd, .conn_gen = conn.gen, .stream_id = stream_id, .channel = channel});
 	conflux::uring::Sqe{sqe}
-		.prep_read(conflux::uring::SqeFd{conn.sse_efd}, buf.get(), sizeof(std::uint64_t), 0)
+		.prep_read(conflux::uring::SqeFd{channel->eventfd_fd()}, buf.get(), sizeof(std::uint64_t), 0)
 		.user_data(conflux::uring::UserData{ud});
 	in_flight_read_bufs[ud] = std::move(buf);
+}
+
+void Ring::cancel_sse_wait(
+	int slot) {
+	auto it = sse_waits.find(slot);
+	if (it == sse_waits.end()) {
+		return;
+	}
+	auto const ud = pack(Op::SsePoll, it->second.conn_gen, slot);
+	if (!submit_cancel_by_ud(raw_, ud, pack(Op::Nop, 0, 0))) {
+		defer_op([this, slot] { cancel_sse_wait(slot); });
+	}
 }
 
 void Ring::queue_deferred_wait(
@@ -405,6 +509,8 @@ void Ring::arm_shutdown_read() {
 // Drives SSE/WS/normal post-send state machine.
 conflux::http::RunStatus Ring::run_loop() {
 	static constexpr unsigned BATCH = 256;
+	static constexpr auto max_submit_pressure = std::chrono::seconds{1};
+	std::optional<std::chrono::steady_clock::time_point> submit_pressure_started;
 	if (ring_core_ >= 0) {
 		cpu_set_t cs;
 		CPU_ZERO(&cs);
@@ -433,7 +539,6 @@ conflux::http::RunStatus Ring::run_loop() {
 	queue_multishot_accept();
 	arm_shutdown_read();
 	arm_timer();
-	auto _ = raw_.submit();
 
 	for (;;) {
 		if (ring_integrity_suspect()) {
@@ -454,9 +559,6 @@ conflux::http::RunStatus Ring::run_loop() {
 
 		int const rc = io_uring_submit_and_wait(&ring, 1);
 		if (rc < 0) {
-			if (rc == -EINTR) {
-				continue;
-			}
 			if (rc == -EBADR) {
 				enter_ring_fatal(ServerFatalReason::submit_wait_ebadr);
 				flush_overflow_cqes_until_clear_or_limit();
@@ -468,7 +570,21 @@ conflux::http::RunStatus Ring::run_loop() {
 				close_tracked_fds_sync();
 				return conflux::http::RunStatus::fatal_cq_overflow_no_nodrop;
 			}
-			continue;
+			bool const resource_pressure = rc == -EAGAIN || rc == -EBUSY || rc == -ENOMEM;
+			if (resource_pressure && !submit_pressure_started) {
+				submit_pressure_started = std::chrono::steady_clock::now();
+			}
+			bool const pressure_expired =
+				resource_pressure && std::chrono::steady_clock::now() - *submit_pressure_started >= max_submit_pressure;
+			if ((rc != -EINTR && !resource_pressure) || pressure_expired) {
+				conflux::utils::eprintln(std::format("run_loop: io_uring_submit_and_wait failed rc={}", rc));
+				enter_ring_fatal(ServerFatalReason::internal_exception);
+				emit_ring_diagnostics();
+				close_tracked_fds_sync();
+				return conflux::http::RunStatus::fatal_internal_exception;
+			}
+		} else {
+			submit_pressure_started.reset();
 		}
 
 		std::array<io_uring_cqe *, BATCH> cqes{};
@@ -485,6 +601,9 @@ conflux::http::RunStatus Ring::run_loop() {
 				emit_ring_diagnostics();
 				close_tracked_fds_sync();
 				return conflux::http::RunStatus::fatal_cq_overflow_no_nodrop;
+			}
+			if (rc == -EAGAIN || rc == -EBUSY || rc == -ENOMEM) {
+				std::this_thread::sleep_for(std::chrono::milliseconds{1});
 			}
 			continue;
 		}

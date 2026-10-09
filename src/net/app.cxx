@@ -377,7 +377,7 @@ class App : public detail::AppRouteVerbAccessors {
 		std::chrono::milliseconds timeout) {
 		if (timeout.count() > 0 && response.is_deferred()) {
 			if (auto const &deferred = response.deferred_response_ptr()) {
-				deferred->set_deadline(std::chrono::steady_clock::now() + timeout);
+				deferred->set_deadline(detail::http_deadline_after(timeout));
 			}
 		}
 		return response;
@@ -563,6 +563,9 @@ public:
 							 }) {
 			record_route_metadata<std::tuple<conflux::http::RequestView>>(method, path, "app", loc);
 			record_return_metadata<std::invoke_result_t<Fn &, conflux::http::RequestView const &>>();
+			if (detail::validate_path_pattern(path)) {
+				return *this;
+			}
 			auto policy = capture_route_policy();
 #if CONFLUX_HAS_JSON
 			auto json_options = json_options_;
@@ -620,6 +623,9 @@ public:
 							 }) {
 			record_route_metadata<std::tuple<conflux::http::OwnedRequest>>(method, path, "app", loc);
 			record_return_metadata<std::invoke_result_t<Fn &, conflux::http::OwnedRequest const &>>();
+			if (detail::validate_path_pattern(path)) {
+				return *this;
+			}
 			auto policy = capture_route_policy();
 #if CONFLUX_HAS_JSON
 			auto json_options = json_options_;
@@ -678,6 +684,9 @@ public:
 							 }) {
 			record_route_metadata<std::tuple<conflux::http::RequestView>>(method, path, "app", loc);
 			record_return_metadata<std::invoke_result_t<Fn &, conflux::http::RequestView const &>>();
+			if (detail::validate_path_pattern(path)) {
+				return *this;
+			}
 			auto policy = capture_route_policy();
 			router_.add_context_with_timeout(
 				method,
@@ -707,6 +716,9 @@ public:
 							 }) {
 			record_route_metadata<std::tuple<conflux::http::OwnedRequest>>(method, path, "app", loc);
 			record_return_metadata<std::invoke_result_t<Fn &, conflux::http::OwnedRequest const &>>();
+			if (detail::validate_path_pattern(path)) {
+				return *this;
+			}
 			auto policy = capture_route_policy();
 			router_.add_context_with_timeout(
 				method,
@@ -1012,6 +1024,9 @@ public:
 			"sse",
 			loc);
 		record_return_metadata<Response>();
+		if (detail::validate_path_pattern(path)) {
+			return *this;
+		}
 		router_.sse(path, std::forward<F>(handler));
 		return *this;
 	}
@@ -1026,6 +1041,9 @@ public:
 			"ws",
 			loc);
 		record_return_metadata<Response>();
+		if (detail::validate_path_pattern(path)) {
+			return *this;
+		}
 		router_.ws(path, std::forward<F>(handler));
 		return *this;
 	}
@@ -1372,6 +1390,9 @@ public:
 		using Fn = std::decay_t<F>;
 		record_route_metadata<std::tuple<conflux::http::RequestView>>(method, path, "context", loc);
 		record_return_metadata<conflux::work::root::Task<Response>>();
+		if (detail::validate_path_pattern(path)) {
+			return;
+		}
 		auto policy = capture_route_policy();
 		router_.add_context_with_timeout(
 			method,
@@ -1779,23 +1800,23 @@ public:
 	[[nodiscard]] static auto make_auth_arg(
 		conflux::http::RequestView const &req) {
 		if constexpr (detail::BearerArg<Clean>) {
-			auto token = credentials_for_auth_scheme(req.header("authorization"), "Bearer");
+			auto token = detail::parse_bearer_auth(req);
 			return Clean{.token = token.value_or(std::string_view{})};
 		} else if constexpr (detail::RequiredBearerArg<Clean>) {
-			auto token = credentials_for_auth_scheme(req.header("authorization"), "Bearer");
+			auto token = detail::parse_bearer_auth(req);
 			if (!token || token->empty()) {
 				throw ExtractorFailure{Response::unauthorized("Bearer")};
 			}
 			return Clean{.token = *token};
 		} else if constexpr (detail::OptionalBearerArg<Clean>) {
-			auto token = credentials_for_auth_scheme(req.header("authorization"), "Bearer");
+			auto token = detail::parse_bearer_auth(req);
 			return Clean{.token = token && !token->empty() ? std::optional<std::string_view>{*token} : std::nullopt};
 		} else if constexpr (detail::BasicAuthArg<Clean>) {
 			return detail::parse_basic_auth(req).value_or(BasicAuth{});
 		} else if constexpr (detail::RequiredBasicAuthArg<Clean>) {
 			auto credentials = detail::parse_basic_auth(req);
 			if (!credentials) {
-				throw ExtractorFailure{Response::unauthorized("Basic")};
+				throw ExtractorFailure{Response::unauthorized("Basic realm=\"Restricted\"")};
 			}
 			return RequiredBasicAuth{.credentials = std::move(*credentials)};
 		} else {
@@ -2118,6 +2139,9 @@ public:
 		auto &meta = route_metadata_.back();
 		record_inline_path_extractors<Path, Args>(meta, std::make_index_sequence<std::tuple_size_v<Args>>{});
 		record_extracted_return_metadata<Fn, Args>(std::make_index_sequence<std::tuple_size_v<Args>>{});
+		if (detail::validate_path_pattern(Path.view())) {
+			return RouteRef{*this, route_metadata_.size() - 1};
+		}
 		auto policy = capture_route_policy();
 		using Indices = std::make_index_sequence<std::tuple_size_v<Args>>;
 		using Result = typename ExtractedInvokeResult<Fn, Args, Indices>::type;
@@ -2304,6 +2328,9 @@ public:
 		using Args = typename detail::CallableArgs<Fn>::type;
 		record_route_metadata<Args>(method, path, "app", loc);
 		record_extracted_return_metadata<Fn, Args>(std::make_index_sequence<std::tuple_size_v<Args>>{});
+		if (detail::validate_path_pattern(path)) {
+			return *this;
+		}
 		auto policy = capture_route_policy();
 		using Indices = std::make_index_sequence<std::tuple_size_v<Args>>;
 		using Result = typename ExtractedInvokeResult<Fn, Args, Indices>::type;
@@ -2446,6 +2473,9 @@ public:
 		route_metadata_.back().consumes = {"application/json", "application/problem+json"};
 		route_metadata_.back().produces = {"application/json"};
 		route_metadata_.back().request_body_schema = detail::schema_json_or_object<BodyValue>();
+		if (detail::validate_path_pattern(path)) {
+			return RouteRef{*this, route_metadata_.size() - 1};
+		}
 		auto max_body_size = route_metadata_.back().max_body_size;
 		auto app_max_body_size = cfg_.max_body_size;
 		auto json_options = json_options_;

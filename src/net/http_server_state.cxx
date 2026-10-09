@@ -31,9 +31,11 @@ import std.compat;
 import conflux.net.http.server_types;
 import conflux.net.http.send_zc_state;
 import conflux.net.http.parse_helpers;
+import conflux.net.http1_parser;
 
 import conflux.net.http.types;
 import conflux.net.http.response;
+import conflux.net.http.realtime;
 import conflux.net.router;
 import conflux.file_map;
 import conflux.net.detail.direct_slot_pool;
@@ -80,6 +82,8 @@ enum class Op : std::uint8_t {
 	ClientRing,
 	Nop,
 	SendZc,
+	AbortZc,
+	TimerUpdate,
 
 };
 
@@ -193,10 +197,6 @@ struct RecvComp {
 	std::uint32_t gen;
 	conflux::uring::CqeFlags flags;
 };
-struct RequestBufferPool {
-	std::mutex mutex{};
-	std::vector<std::string> buffers{};
-};
 inline constexpr std::size_t FD_TABLE_RESERVE = 4096;
 inline constexpr unsigned DEFAULT_RING_ENTRIES = 1024U;
 enum class Http1UploadChunkPhase : std::uint8_t {
@@ -224,18 +224,22 @@ struct Nghttp2CallbacksDeleter {
 using UniqueNghttp2Session = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter>;
 using UniqueNghttp2Callbacks = std::unique_ptr<nghttp2_session_callbacks, Nghttp2CallbacksDeleter>;
 struct H2Stream {
+	std::chrono::steady_clock::time_point request_started{};
+	std::chrono::steady_clock::time_point response_progress{};
 	std::string method{};
 	std::string path{};
 	std::string scheme{"https"};
 	std::string authority{};
-	conflux::http::HttpFields headers{};
+	conflux::http::HttpFields headers{true};
 	std::string body{};
 	std::shared_ptr<conflux::http::detail::UploadBodyState> upload_body{};
 	std::size_t expected_body_size{};
 	std::size_t body_received{};
+	std::size_t buffered_body_bytes{};
 	bool end_stream_seen{};
 	bool rejected{};
 	bool upload_dispatched{};
+	bool cancel_upload_after_response{};
 	bool regular_header_seen{};
 	bool seen_method{};
 	bool head_only{};
@@ -243,6 +247,8 @@ struct H2Stream {
 	bool seen_scheme{};
 	bool seen_authority{};
 	bool seen_content_length{};
+	bool seen_content_type{};
+	int sse_poll_slot{-1};
 	std::size_t header_count{};
 	std::size_t header_list_size{};
 	// conflux::http::Response state for the data provider callback:
@@ -288,11 +294,13 @@ struct alignas(
 	std::uint32_t gen = 0;
 	bool accepted_direct = false;
 	bool recv_armed = false;
+	bool recv_eof = false;
 	std::uint16_t incremental_buf_id{};
 	bool have_incremental_buf_id{};
 	conflux::uring::CqeFlags last_recv_cqe_flags{};
 	bool have_last_recv_cqe_flags{};
 	bool send_queued = false;
+	std::chrono::steady_clock::time_point send_started{};
 	bool is_sse = false;
 	bool sse_headers_sent = false;
 	bool is_ws = false; // true → WebSocket upgrade; hand off fd to WS std::thread after send
@@ -302,6 +310,7 @@ struct alignas(
 	bool close_after_send = false; // true → close instead of re-arming recv
 	std::chrono::steady_clock::time_point close_after_send_deadline{}; // force-close grace deadline during shutdown
 	int sse_efd = -1;
+	int sse_poll_slot{-1};
 	std::shared_ptr<conflux::http::SseChannel> sse_channel{};
 	int deferred_efd = -1;
 	std::shared_ptr<conflux::http::DeferredResponse> deferred_response{};
@@ -331,6 +340,9 @@ struct alignas(
 	conflux::file_io::FixedBuffer send_buf{};
 	std::size_t send_buf_base_written{};
 	std::size_t send_buf_len{};
+	conflux::http1::HeaderScanState http1_header_scan{};
+	std::size_t http1_pending_body_bytes{};
+	bool http1_is_http10{};
 	std::size_t request_bytes = 0; // bytes consumed by current dispatched request
 	std::chrono::steady_clock::time_point last_activity; // updated on accept and recv
 	std::chrono::steady_clock::time_point request_started{};
@@ -366,19 +378,20 @@ struct alignas(
 	std::uint64_t streamed_delivered = 0;
 	bool streamed_splice_in_flight = false;
 	conflux::http::SendZcCqeState zc_state{};
+	bool zc_abort_queued{};
 	bool zc_tls_bypass_counted = false;
 #if CONFLUX_HAS_HTTP2
 	bool is_h2{};
 	UniqueNghttp2Session h2_session{};
 	std::unique_ptr<H2ConnCtx> h2_ctx;
 	std::map<std::int32_t, H2Stream> h2_streams{};
+	std::size_t h2_buffered_body_bytes{};
 	std::set<std::int32_t> h2_closed_streams{};
-	std::map<std::int32_t, std::uint32_t> h2_stream_window_updates{};
-	std::int32_t h2_max_client_stream_id{};
 	bool h2_client_preface_seen{};
+	std::int32_t h2_continuation_stream{};
+	std::string h2_prevalidate_pending{};
+	std::chrono::steady_clock::time_point h2_frame_started{};
 	std::string h2_pending_send{};
-	std::int32_t h2_sse_stream_id{-1}; // stream_id of active H2 SSE stream (-1 = none)
-	bool h2_sse_pending_wait{}; // set by on_frame_recv_cb to trigger queue_sse_wait after h2_do_send
 #endif
 };
 
@@ -422,7 +435,10 @@ struct Ring {
 	};
 	struct DeferredWait {
 		int conn_fd{-1};
+		std::uint32_t conn_gen{};
+		std::uint64_t user_data{};
 		std::int32_t stream_id{-1};
+		bool retry_pending{};
 		std::shared_ptr<conflux::http::DeferredResponse> response{};
 	};
 	struct WsHandoffState {
@@ -441,6 +457,19 @@ struct Ring {
 		std::mutex mu{};
 		std::unordered_set<int> fds{};
 	};
+	struct ActiveWsLease {
+		std::shared_ptr<ActiveWsRegistry> registry;
+		int fd;
+		std::optional<conflux::http::WsConn> connection{};
+		ActiveWsLease(
+			std::shared_ptr<ActiveWsRegistry> owned_registry,
+			int owned_fd) noexcept
+			: registry(std::move(owned_registry))
+			, fd(owned_fd) {}
+		ActiveWsLease(ActiveWsLease const &) = delete;
+		ActiveWsLease &operator =(ActiveWsLease const &) = delete;
+		~ActiveWsLease() noexcept;
+	};
 	struct RetiredIncrementalBuf {
 		std::uint16_t id{};
 		bool present{};
@@ -450,6 +479,7 @@ struct Ring {
 	static constexpr std::uint32_t MAX_FILES = 65536;
 
 	io_uring ring{};
+	bool ring_initialized = false;
 	SocketRawRing raw_{conflux::uring::RingRef{ring}};
 	mutable CompletionTable client_ct_{64};
 	mutable std::optional<SocketTaskRing> client_task_ring_{};
@@ -459,11 +489,23 @@ struct Ring {
 	sockaddr_in6 client_addr{};
 	socklen_t client_addr_len = sizeof(client_addr);
 
-	std::shared_ptr<RequestBufferPool> request_buffer_pool{std::make_shared<RequestBufferPool>()};
 	std::string request_tail_scratch{};
 	std::vector<Conn> fd_table{};
 	std::vector<RecvComp> recvs{};
 	std::unordered_map<int, DeferredWait> deferred_waits{};
+	std::uint32_t next_deferred_poll_slot{};
+	std::unordered_map<std::uint64_t, std::shared_ptr<conflux::http::DeferredResponse>> in_flight_deferred_responses{};
+	bool timer_armed{false};
+	std::chrono::steady_clock::time_point timer_deadline{};
+	std::chrono::steady_clock::time_point connection_timer_deadline{};
+	struct SseWait {
+		int conn_fd{-1};
+		std::uint32_t conn_gen{};
+		std::int32_t stream_id{-1};
+		std::shared_ptr<conflux::http::SseChannel> channel{};
+	};
+	std::unordered_map<int, SseWait> sse_waits{};
+	std::uint32_t next_sse_poll_slot{};
 	std::unordered_map<std::uint64_t, std::unique_ptr<std::uint64_t>> in_flight_read_bufs{};
 	std::unordered_map<int, WsInstallEntry> ws_cancel_handoffs{};
 	std::unordered_map<int, WsInstallEntry> ws_installs{};
@@ -515,6 +557,7 @@ struct Ring {
 	std::atomic<std::uint64_t> recv_bundle_slices_{};
 	std::atomic<std::uint64_t> recv_bundle_bytes_{};
 	std::size_t max_body_size = std::size_t{1024} * 1024; // set from Config before run_loop()
+	std::size_t max_h2_buffered_body_bytes = std::size_t{16} * 1024 * 1024;
 	std::size_t upload_stream_queue_capacity = 16;
 	std::uint32_t request_timeout_ms = 30000; // set from Config before run_loop(); 0 = disabled
 	std::uint32_t tls_sniff_timeout_ms = 10000; // set from Config before run_loop(); 0 = disabled
@@ -578,9 +621,9 @@ struct Ring {
 	[[nodiscard]] std::optional<conflux::http::Response> try_dispatch_context(
 		conflux::http::RequestView const &req,
 		std::shared_ptr<conflux::http::detail::UploadBodyState> upload_body = {}) const;
-	[[nodiscard]] std::shared_ptr<std::string> acquire_request_buffer();
 	[[nodiscard]] std::shared_ptr<WorkPool> resolve_ws_work_pool(conflux::http::RequestView const &req) const;
 	void clear_deferred_wait(int deferred_efd);
+	void cancel_deferred_read_or_defer(std::uint64_t user_data);
 	void queue_deferred_wait(
 		int conn_fd,
 		int deferred_efd,
@@ -601,9 +644,13 @@ struct Ring {
 	// ---------------------------------------------------------------------------
 	// nghttp2 static callbacks (passed as C function pointers; no capture)
 	// ---------------------------------------------------------------------------
-	static void
-	h2_reject_stream(nghttp2_session *session, H2Stream &stream, std::int32_t stream_id, std::uint32_t error_code);
-	[[nodiscard]] bool h2_prevalidate_client_frames(Conn &conn, std::string_view bytes);
+	static void h2_reject_stream(
+		H2ConnCtx const &ctx,
+		nghttp2_session *session,
+		H2Stream &stream,
+		std::int32_t stream_id,
+		std::uint32_t error_code);
+	[[nodiscard]] bool h2_receive_client_frames(Conn &conn, std::string_view bytes);
 	[[nodiscard]] static bool h2_valid_regular_header_name(std::string_view name) noexcept;
 	[[nodiscard]] static bool h2_forbidden_connection_header(std::string_view name) noexcept;
 	// nghttp2 wants to write bytes to the wire; accumulate into h2_pending_send.
@@ -646,6 +693,7 @@ struct Ring {
 	static void h2_submit_response(Conn &conn, std::int32_t stream_id, conflux::http::Response resp);
 	[[nodiscard]] bool
 	h2_try_start_upload_request(Conn &conn, H2Stream &stream, std::int32_t stream_id, nghttp2_session *session);
+	static int h2_on_frame_send_cb(nghttp2_session *session, nghttp2_frame const *frame, void *user_data);
 	static int h2_on_frame_recv_cb(nghttp2_session *session, nghttp2_frame const *frame, void *user_data);
 	static int h2_on_invalid_frame_recv_cb(
 		nghttp2_session *session,
@@ -763,12 +811,15 @@ struct Ring {
 	void submit_conn_close_or_defer(int fd, std::uint32_t gen);
 	void submit_fd_shutdown_or_defer(int fd, std::uint32_t gen);
 	void handle_fd_shutdown(int fd, int res, std::uint32_t gen);
+	void abort_zc_connection_or_defer(int fd, std::uint32_t gen);
+	void handle_zc_abort(int fd, int res, std::uint32_t gen);
 	void queue_close(int fd);
-	void queue_sse_wait(int fd);
+	void queue_sse_wait(int fd, std::int32_t stream_id = -1);
+	void cancel_sse_wait(int slot);
 	void queue_deferred_wait(int fd);
 	void arm_shutdown_read();
 	// Arm a one-shot periodic timer that fires every ~1 second for connection reaping.
-	void arm_timer();
+	void arm_timer(std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
 	[[nodiscard]] bool handle_drain_deadline(std::chrono::steady_clock::time_point now);
 	void expire_deferred_waits(std::chrono::steady_clock::time_point now);
 	[[nodiscard]] bool close_if_shutdown_send_deadline(Conn &conn, std::chrono::steady_clock::time_point now);
@@ -889,6 +940,7 @@ struct Ring {
 	void phase2_build_responses();
 	// Phase 3: return unconsumed buffers + dispatch send/close.
 	void phase3_dispatch();
+	void finish_http1_receive_eof(int fd, Conn &conn);
 	[[nodiscard]] bool ring_integrity_suspect() const noexcept;
 	void note_recv_bundle_slices(RecvSlices const &slices) noexcept;
 	void note_recv_payload(RecvPayload const &payload) noexcept;

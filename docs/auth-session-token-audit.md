@@ -56,6 +56,15 @@ intentionally accept tokens without those claims must start from
 rejects negative registered timestamps, rejects `exp < iat`, and caps the token
 lifetime even when `exp` is far in the future.
 
+Registered dates are nonnegative integer seconds since the Unix epoch. Zero is
+a present date; explicit JSON null and other nonnumeric values are invalid.
+Thus `exp: 0` is expired under normal expiration verification and
+`iat: 0` counts toward required-claim and lifetime checks. Compatibility mode
+permits absent dates but still verifies present expiration and not-before dates;
+`verify_exp = false` explicitly disables expiration checking. `JwtClaims` keeps
+its existing numeric fields, which contain zero for both absent and epoch dates;
+applications needing that distinction can inspect the raw payload.
+
 ## Revocation
 
 JWTs are stateless, so revocation requires one of these application-level strategies:
@@ -82,6 +91,20 @@ configuration still remains caller-owned; applications should avoid retaining
 extra plaintext copies after resolving rotation settings.
 
 ## Cookie/session storage
+
+Cookie helpers require the exact, case-sensitive cookie name:
+`sign_cookie(name, value, secrets)` and `verify_cookie(name, signed_value, secrets)`.
+The unchecked variants take the same name argument before the value.
+The wire format remains `value.BASE64URL(HMAC-SHA256(...))`, but authenticated
+bytes are `conflux-cookie-v1:` followed by the decimal byte length of the name,
+`:` followed by the name bytes, then the value bytes. The length keeps name and
+value boundaries unambiguous. Middleware verifies using each incoming cookie's
+actual name under both active and previous secrets, preventing a signed
+preference value from being replayed as a session cookie.
+
+Existing name-independent signatures are invalid. See the
+[cookie name binding migration](migration/cookie-name-binding.md) for the API
+change and deployment requirements.
 
 Signed cookies only provide integrity. They do not encrypt contents, enforce expiry by themselves, or provide revocation. Store only low-sensitivity opaque identifiers unless the payload has its own expiry and revocation policy.
 

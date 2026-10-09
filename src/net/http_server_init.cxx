@@ -74,6 +74,7 @@ void Ring::init_uring_queue(
 			stripped_setup_flags_ = (conflux::uring::SetupFlags{stripped_setup_flags_} | *stripped).raw();
 		}
 	}
+	ring_initialized = true;
 }
 
 void Ring::detect_ring_capabilities() {

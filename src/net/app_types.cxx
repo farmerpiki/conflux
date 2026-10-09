@@ -49,16 +49,117 @@ struct AppJsonOptions {
 };
 #endif
 
-struct Problem {
-	Response response;
-	std::string code{};
-	std::string type{"about:blank"};
-	std::string title{};
-	std::string detail{};
-	std::string instance{};
-	std::vector<std::pair<std::string, std::string>> extensions{};
-	std::vector<std::pair<std::string, std::string>> fields{};
-	bool dirty{true};
+class Problem {
+public:
+	Problem() = default;
+	explicit Problem(
+		int status,
+		std::string_view title,
+		std::string_view code = {},
+		std::string_view detail = {})
+		: response_(Response::problem_json({}, status, std::string{Response::status_text_for(status)}))
+		, code_(code)
+		, title_(title)
+		, detail_(detail) {
+		rebuild_response();
+	}
+
+	[[nodiscard]] std::string_view code() const noexcept { return code_; }
+	[[nodiscard]] std::string_view type() const noexcept { return type_; }
+	[[nodiscard]] std::string_view title() const noexcept { return title_; }
+	[[nodiscard]] std::string_view detail() const noexcept { return detail_; }
+	[[nodiscard]] std::string_view instance() const noexcept { return instance_; }
+	[[nodiscard]] std::span<std::pair<std::string, std::string> const> extensions() const noexcept {
+		return extensions_;
+	}
+	[[nodiscard]] std::span<std::pair<std::string, std::string> const> fields() const noexcept { return fields_; }
+	[[nodiscard]] int status() const noexcept { return response_.status; }
+	[[nodiscard]] Response const &response() {
+		rebuild_response();
+		return response_;
+	}
+	[[nodiscard]] Response take_response() && {
+		rebuild_response();
+		return std::move(response_);
+	}
+
+	[[nodiscard]] decltype(auto) code(
+		this auto &&self,
+		std::string_view value) {
+		self.code_ = std::string{value};
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) status(
+		this auto &&self,
+		int value) {
+		self.response_.status_text = std::string{Response::status_text_for(value)};
+		self.response_.status = value;
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) type_uri(
+		this auto &&self,
+		std::string_view value) {
+		self.type_ = std::string{value};
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) title_text(
+		this auto &&self,
+		std::string_view value) {
+		self.title_ = std::string{value};
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) detail_text(
+		this auto &&self,
+		std::string_view value) {
+		self.detail_ = std::string{value};
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) instance_uri(
+		this auto &&self,
+		std::string_view value) {
+		self.instance_ = std::string{value};
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) extension(
+		this auto &&self,
+		std::string_view name,
+		std::string_view value) {
+		self.extensions_.emplace_back(name, value);
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) field(
+		this auto &&self,
+		std::string_view name,
+		std::string_view detail) {
+		self.fields_.emplace_back(name, detail);
+		self.dirty_ = true;
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+	[[nodiscard]] decltype(auto) header(
+		this auto &&self,
+		std::string_view name,
+		std::string_view value) {
+		self.response_.headers[name] = std::string{value};
+		return builder_result(std::forward<decltype(self)>(self));
+	}
+
+private:
+	Response response_;
+	std::string code_{};
+	std::string type_{"about:blank"};
+	std::string title_{};
+	std::string detail_{};
+	std::string instance_{};
+	std::vector<std::pair<std::string, std::string>> extensions_{};
+	std::vector<std::pair<std::string, std::string>> fields_{};
+	bool dirty_{true};
 
 	template<class Self>
 	[[nodiscard]] static decltype(auto) builder_result(
@@ -70,84 +171,41 @@ struct Problem {
 		}
 	}
 
-	Problem &rebuild() {
-		if (!dirty) {
-			return *this;
+	void rebuild_response() {
+		if (!dirty_) {
+			return;
 		}
 		detail::ProblemBodyBuilder body;
-		body.member("type", type.empty() ? std::string_view{"about:blank"} : std::string_view{type});
-		body.member("title", title);
-		auto status_value = std::to_string(response.status);
-		body.raw_member("status", status_value);
-		if (!detail.empty()) {
-			body.member("detail", detail);
+		body.member("type", type_.empty() ? std::string_view{"about:blank"} : std::string_view{type_});
+		body.member("title", title_);
+		std::array<char, std::numeric_limits<int>::digits10 + 3> status_buffer{};
+		auto const [end, error] =
+			std::to_chars(status_buffer.data(), status_buffer.data() + status_buffer.size(), response_.status);
+		auto _ = error;
+		body.raw_member("status", std::string_view{status_buffer.data(), end});
+		if (!detail_.empty()) {
+			body.member("detail", detail_);
 		}
-		if (!instance.empty()) {
-			body.member("instance", instance);
+		if (!instance_.empty()) {
+			body.member("instance", instance_);
 		}
-		if (!code.empty()) {
-			body.member("code", code);
+		if (!code_.empty()) {
+			body.member("code", code_);
 		}
-		for (auto const &[name, value]: extensions) {
+		for (auto const &[name, value]: extensions_) {
 			body.member(name, value);
 		}
-		if (!fields.empty()) {
+		if (!fields_.empty()) {
 			detail::ProblemBodyBuilder fields_body;
-			for (auto const &[name, value]: fields) {
+			for (auto const &[name, value]: fields_) {
 				fields_body.member(name, value);
 			}
 			auto fields_json = fields_body.finish();
 			body.raw_member("fields", fields_json);
 		}
-		response.content_type = std::string{Response::kContentTypeProblemJson};
-		response.set_text_body(body.finish());
-		dirty = false;
-		return *this;
-	}
-
-	[[nodiscard]] decltype(auto) type_uri(
-		this auto &&self,
-		std::string_view value) {
-		self.type = std::string{value};
-		self.dirty = true;
-		return builder_result(std::forward<decltype(self)>(self));
-	}
-	[[nodiscard]] decltype(auto) title_text(
-		this auto &&self,
-		std::string_view value) {
-		self.title = std::string{value};
-		self.dirty = true;
-		return builder_result(std::forward<decltype(self)>(self));
-	}
-	[[nodiscard]] decltype(auto) detail_text(
-		this auto &&self,
-		std::string_view value) {
-		self.detail = std::string{value};
-		self.dirty = true;
-		return builder_result(std::forward<decltype(self)>(self));
-	}
-	[[nodiscard]] decltype(auto) instance_uri(
-		this auto &&self,
-		std::string_view value) {
-		self.instance = std::string{value};
-		self.dirty = true;
-		return builder_result(std::forward<decltype(self)>(self));
-	}
-	[[nodiscard]] decltype(auto) extension(
-		this auto &&self,
-		std::string_view name,
-		std::string_view value) {
-		self.extensions.emplace_back(name, value);
-		self.dirty = true;
-		return builder_result(std::forward<decltype(self)>(self));
-	}
-	[[nodiscard]] decltype(auto) field(
-		this auto &&self,
-		std::string_view name,
-		std::string_view detail) {
-		self.fields.emplace_back(name, detail);
-		self.dirty = true;
-		return builder_result(std::forward<decltype(self)>(self));
+		response_.content_type = std::string{Response::kContentTypeProblemJson};
+		response_.set_text_body(body.finish());
+		dirty_ = false;
 	}
 };
 

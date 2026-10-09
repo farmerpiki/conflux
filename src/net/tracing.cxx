@@ -106,13 +106,19 @@ std::pair<std::string, std::string> parse_traceparent(
 		return {};
 	}
 	auto is_hex = [](std::string_view s) {
-		return std::ranges::all_of(s, [](unsigned char c) {
-			return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-		});
+		return std::ranges::all_of(s, [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 	};
 	auto trace_id = tp.substr(3, 32);
 	auto parent_id = tp.substr(36, 16);
-	if (!is_hex(trace_id) || !is_hex(parent_id)) {
+	if (!is_hex(tp.substr(0, 2))
+		|| tp.substr(0, 2) == "ff"
+		|| !is_hex(tp.substr(53, 2))
+		|| (tp.substr(0, 2) == "00" && tp.size() != 55)
+		|| (tp.size() > 55 && tp[55] != '-')
+		|| !is_hex(trace_id)
+		|| !is_hex(parent_id)
+		|| std::ranges::all_of(trace_id, [](char c) { return c == '0'; })
+		|| std::ranges::all_of(parent_id, [](char c) { return c == '0'; })) {
 		return {};
 	}
 	return {std::string{trace_id}, std::string{parent_id}};
@@ -125,32 +131,74 @@ Router::Middleware tracing_middleware(
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		TracingContext ctx;
+		std::string_view flags = "01";
 		// Parse incoming traceparent.
-		auto incoming_tp = req.headers["traceparent"];
-		if (!incoming_tp.empty()) {
+		auto incoming_tp = req.headers.header_value("traceparent");
+		if (!incoming_tp.empty() && req.headers.header_count("traceparent") == 1) {
 			auto [tid, pid] = tracing_detail::parse_traceparent(incoming_tp);
 			ctx.trace_id = std::move(tid);
 			ctx.parent_id = std::move(pid);
+			if (!ctx.trace_id.empty()) {
+				flags = incoming_tp.substr(53, 2);
+			}
 		}
 		if (ctx.trace_id.empty()) {
 			ctx.trace_id = tracing_detail::gen_hex(16);
 		}
 		ctx.span_id = tracing_detail::gen_hex(8);
-		ctx.traceparent = std::format("00-{}-{}-01", ctx.trace_id, ctx.span_id);
+		ctx.traceparent = std::format("00-{}-{}-{}", ctx.trace_id, ctx.span_id, flags);
 
-		auto modified = req.to_owned();
-		modified.headers["traceparent"] = ctx.traceparent;
+		if (!opts.on_start && !opts.on_end) {
+			auto headers = std::make_shared<HttpFields>(true);
+			headers->reserve(req.headers.size() + 1);
+			for (auto const &[name, value]: req.headers) {
+				if (!ascii_iequals(name, "traceparent")) {
+					headers->append(std::string{name}, std::string{value});
+				}
+			}
+			headers->append("traceparent", ctx.traceparent);
+			auto modified = req;
+			modified.headers = HttpFieldsView{*headers};
+			auto resp = next(modified);
+			if (auto const &deferred = resp.deferred_response_ptr()) {
+				deferred->keep_alive(headers);
+			}
+			if (opts.propagate_in_response) {
+				resp.headers.erase_header("Traceparent");
+				resp.headers.append("Traceparent", ctx.traceparent);
+			}
+			return resp;
+		}
+		auto modified = std::make_shared<OwnedRequest>(req.to_owned());
+		modified->headers.erase_header("traceparent");
+		modified->headers.append("traceparent", ctx.traceparent);
 		if (opts.on_start) {
-			opts.on_start(modified, ctx);
+			opts.on_start(*modified, ctx);
 		}
 
-		auto resp = next(modified);
+		auto resp = next(*modified);
+		if (auto const &deferred = resp.deferred_response_ptr()) {
+			deferred->keep_alive(modified);
+		}
+		if (resp.is_deferred() && opts.on_end) {
+			return DeferredResponse::transform(
+				std::move(resp),
+				[opts, modified = std::move(modified), ctx = std::move(ctx)](Response ready) {
+					if (opts.propagate_in_response) {
+						ready.headers.erase_header("Traceparent");
+						ready.headers.append("Traceparent", ctx.traceparent);
+					}
+					opts.on_end(*modified, ready, ctx);
+					return ready;
+				});
+		}
 
 		if (opts.propagate_in_response) {
-			resp.headers["Traceparent"] = ctx.traceparent;
+			resp.headers.erase_header("Traceparent");
+			resp.headers.append("Traceparent", ctx.traceparent);
 		}
 		if (opts.on_end) {
-			opts.on_end(modified, resp, ctx);
+			opts.on_end(*modified, resp, ctx);
 		}
 		return resp;
 	};

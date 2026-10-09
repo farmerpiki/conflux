@@ -38,6 +38,10 @@ one small service.
 - [ ] Structured logs redact `Authorization`, `Proxy-Authorization`, `Cookie`,
   `Set-Cookie`, `X-Api-Key`, `X-Api-Token`, `X-Auth-Token`, and `X-CSRF-Token`.
 
+- [ ] Enabled security-header policies replace every matching response field
+  regardless of case, including completed deferred responses. Disabled policies
+  retain handler-provided fields; TLS-only HSTS is inactive on plain HTTP.
+
 ## Lifecycle
 
 - Install a shutdown path that calls `conflux::http::HttpServer::drain()` or `shutdown()`.

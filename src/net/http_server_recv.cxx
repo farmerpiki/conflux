@@ -262,7 +262,26 @@ bool Ring::handle_ws_cancel_recv_handoff(
 	RecvComp &rc,
 	WsInstallEntry &entry,
 	conflux::uring::CqeFlags orig_flags) {
-	if (!append_recv_buf_to(entry.initial_buf, rc)) {
+#if CONFLUX_HAS_TLS
+	if (entry.ssl) {
+		std::string cipher;
+		if (!append_recv_buf_to(cipher, rc)) {
+			return false;
+		}
+		auto remaining = std::string_view{cipher};
+		while (!remaining.empty()) {
+			auto const count =
+				static_cast<int>(std::min(remaining.size(), static_cast<std::size_t>(std::numeric_limits<int>::max())));
+			int const written = BIO_write(SSL_get_rbio(entry.ssl.get()), remaining.data(), count);
+			if (written <= 0) {
+				entry.state.pool.reset();
+				break;
+			}
+			remaining.remove_prefix(static_cast<std::size_t>(written));
+		}
+	} else
+#endif
+		if (!append_recv_buf_to(entry.initial_buf, rc)) {
 		return false;
 	}
 	clear_retired_incremental_if_final(rc.fd, rc.gen, orig_flags);
@@ -349,12 +368,18 @@ void Ring::reject_oversized_receive_buffer(
 			conflux::http::HttpRejectReason::body_too_large,
 			conflux::http::kHttpRequestEntityTooLarge);
 	}
-	conn.own_response =
-		"HTTP/1.1 413 Content Too Large\r\n"
-		"Content-Type: application/problem+json\r\n"
-		"Content-Length: 78\r\n"
-		"Connection: close\r\n\r\n"
-		"{\"code\":\"body_too_large\",\"detail\":\"request body exceeds the configured limit\"}";
+	if (conn.send_queued
+		|| conn.is_tls
+#if CONFLUX_HAS_HTTP2
+		|| conn.is_h2
+#endif
+	) {
+		queue_close(fd);
+		return;
+	}
+	auto response = conflux::http::make_rejection_response(conflux::http::HttpRejectReason::body_too_large);
+	response.head_only = conn.deferred_head_only || conn.partial.view().starts_with("HEAD ");
+	conn.own_response = conflux::http::format_response(response, alt_svc_header, true, conn.http1_is_http10);
 	conn.has_response = true;
 	conn.close_after_send = true;
 	start_response_send(fd, conn);
@@ -399,11 +424,7 @@ void Ring::phase1_copy_recv_bufs() {
 	for (auto &rc: recvs) {
 		auto const ufd = static_cast<std::size_t>(rc.fd);
 		auto ws_it = ws_cancel_handoffs.find(rc.fd);
-		bool const ws_pending = ws_it != ws_cancel_handoffs.end()
-#if CONFLUX_HAS_TLS
-							 && ws_it->second.ssl == nullptr
-#endif
-			;
+		bool const ws_pending = ws_it != ws_cancel_handoffs.end();
 		if (rc.res <= 0
 			|| ufd >= fd_table.size()
 			|| (!ws_pending && (fd_table[ufd].gen != rc.gen || fd_table[ufd].fd < 0))) {
@@ -432,11 +453,11 @@ void Ring::phase1_copy_recv_bufs() {
 			continue;
 		}
 		mark_request_receive_started(conn);
-		if (conn.send_queued) {
-			continue;
-		}
 		if (*recv_buffered > raw_receive_cap()) {
 			reject_oversized_receive_buffer(rc.fd, conn);
+			continue;
+		}
+		if (conn.send_queued) {
 			continue;
 		}
 		if (!maybe_start_tls_sniff(conn)) {
@@ -485,27 +506,14 @@ void Ring::phase2_build_responses() {
 				h2_setup_conn(conn);
 			}
 			if (!conn.partial.empty()) {
-				if (!h2_prevalidate_client_frames(conn, conn.partial.view())) {
+				if (!h2_receive_client_frames(conn, conn.partial.view())) {
 					conn.partial.clear();
 					h2_do_send(conn);
 					continue;
 				}
-				auto n = nghttp2_session_mem_recv(
-					conn.h2_session.get(),
-					reinterpret_cast<std::uint8_t const *>(conn.partial.data()),
-					conn.partial.size());
 				conn.partial.clear();
-				if (n < 0) {
-					queue_close(conn.fd);
-					continue;
-				}
 			}
 			h2_do_send(conn);
-			// Arm SSE eventfd poll for new H2 SSE streams.
-			if (conn.h2_sse_pending_wait) {
-				conn.h2_sse_pending_wait = false;
-				queue_sse_wait(conn.fd);
-			}
 			continue;
 		}
 #endif
@@ -525,6 +533,43 @@ void Ring::phase2_build_responses() {
 	}
 }
 
+void Ring::finish_http1_receive_eof(
+	int fd,
+	Conn &conn) {
+	conn.recv_eof = true;
+	if (conn.http1_upload_body) {
+		conn.http1_upload_body->fail(
+			conflux::http::UploadError{
+				.kind = conflux::http::UploadErrorKind::disconnected,
+				.detail = "HTTP/1 upload connection closed before request body completed"});
+		conn.http1_upload_body.reset();
+		{
+			std::scoped_lock lk{metrics_mu_};
+			++upload_counters_.disconnected;
+		}
+		queue_close(fd);
+		return;
+	}
+	if (response_send_ready(conn)) {
+		start_response_send(fd, conn);
+		return;
+	}
+	if (conn.send_queued || conn.is_sse || conn.is_ws) {
+		return;
+	}
+	if (conn.is_deferred) {
+		queue_deferred_wait(fd);
+		return;
+	}
+#if CONFLUX_HAS_TLS
+	if (conn.ssl != nullptr) {
+		queue_tls_shutdown(fd, conn);
+		return;
+	}
+#endif
+	queue_close(fd);
+}
+
 // Phase 3: return unconsumed buffers + dispatch send/close.
 void Ring::phase3_dispatch() {
 	for (auto &rc: recvs) {
@@ -537,6 +582,22 @@ void Ring::phase3_dispatch() {
 			continue;
 		}
 		auto &conn = fd_table[ufd];
+		if (conn.closing) {
+			continue;
+		}
+#if CONFLUX_HAS_TLS
+		if (conn.tls_shutdown_after_send) {
+			continue;
+		}
+#endif
+		bool http1_receive_eof = rc.res >= 0 && (conn.recv_eof || (rc.res == 0 && !conn.is_tls));
+#if CONFLUX_HAS_HTTP2
+		http1_receive_eof = http1_receive_eof && !conn.is_h2;
+#endif
+		if (http1_receive_eof) {
+			finish_http1_receive_eof(rc.fd, conn);
+			continue;
+		}
 		if (rc.res <= 0) {
 			if (conn.http1_upload_body) {
 				conn.http1_upload_body->fail(
@@ -546,9 +607,7 @@ void Ring::phase3_dispatch() {
 				std::scoped_lock lk{metrics_mu_};
 				++upload_counters_.disconnected;
 			}
-			if (!conn.send_queued) {
-				queue_close(rc.fd);
-			}
+			queue_close(rc.fd);
 			continue;
 		}
 		if (conn.fd < 0) {

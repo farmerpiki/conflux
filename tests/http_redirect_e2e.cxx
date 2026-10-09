@@ -80,3 +80,26 @@ TEST_CASE(
 	REQUIRE(resp.starts_with("HTTP/1.1 307"));
 	REQUIRE(resp.find("Location: /y\r\n") != std::string::npos);
 }
+
+TEST_CASE(
+	"redirect: prefix suffixes stay in the configured destination path") {
+	for (auto const &[destination, path, expected]:
+		 std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 6>{
+			 {{"/", "/old/attacker.example", "/attacker.example"},
+			  {"https://trusted.example", "/old.attacker.example", "https://trusted.example/.attacker.example"},
+			  {"https://trusted.example?fixed=1", "/old/next", "https://trusted.example/next?fixed=1"},
+			  {"/new/", "/old/next", "/new/next"},
+			  {"/new", "/old/next", "/new/next"},
+			  {"//trusted.example", "/old/next", "//trusted.example/next"}}
+    }) {
+		INFO(destination);
+		conflux::http::Router router;
+		router.use(
+			conflux::http::redirect_middleware(
+				{.rules = {{.from = "/old", .to = std::string{destination}, .prefix_match = true}}}));
+		ScopedTestServer server{mw_config(), std::move(router)};
+		auto const response = http_get_on(server.port(), path);
+		CHECK(response.starts_with("HTTP/1.1 302"));
+		CHECK(response.find(std::format("Location: {}\r\n", expected)) != std::string::npos);
+	}
+}

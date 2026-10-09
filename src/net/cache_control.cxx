@@ -24,6 +24,37 @@ struct CacheControlOptions {
 	// Empty std::string → no Cache-Control header added.
 	std::string default_directive;
 };
+
+namespace cache_control_detail {
+
+[[nodiscard]] Response apply_policy(
+	Response resp,
+	CacheControlOptions const &opts) {
+	if (!resp.headers.header_value("Cache-Control").empty()) {
+		return resp;
+	}
+
+	auto const explicit_type = resp.headers.header_value("Content-Type");
+	auto const mime = conflux::http::content_type_media_type(
+		explicit_type.empty() ? std::string_view{resp.content_type} : explicit_type);
+
+	for (auto const &rule: opts.rules) {
+		if (mime.size() >= rule.mime_prefix.size()
+			&& ascii_iequals(mime.substr(0, rule.mime_prefix.size()), rule.mime_prefix)) {
+			if (!rule.directive.empty()) {
+				resp.headers["Cache-Control"] = rule.directive;
+			}
+			return resp;
+		}
+	}
+
+	if (!opts.default_directive.empty()) {
+		resp.headers["Cache-Control"] = opts.default_directive;
+	}
+	return resp;
+}
+
+}
 // Middleware factory: set Cache-Control header on responses.
 // Rules are matched against the response Content-Type (MIME prefix).
 // First matching rule wins; falls back to default_directive if set.
@@ -32,28 +63,13 @@ Router::Middleware cache_control_middleware(
 	return [opts = std::move(opts)](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
-		auto resp = next(req);
-
-		// Don't overwrite an explicit Cache-Control already set by the handler.
-		if (!resp.headers["Cache-Control"].empty()) {
-			return resp;
+		auto response = next(req);
+		if (!response.is_deferred()) {
+			return cache_control_detail::apply_policy(std::move(response), opts);
 		}
-
-		auto const mime = conflux::http::content_type_media_type(resp.content_type);
-
-		for (auto const &rule: opts.rules) {
-			if (rule.mime_prefix.empty() || mime.starts_with(rule.mime_prefix)) {
-				if (!rule.directive.empty()) {
-					resp.headers["Cache-Control"] = rule.directive;
-				}
-				return resp;
-			}
-		}
-
-		if (!opts.default_directive.empty()) {
-			resp.headers["Cache-Control"] = opts.default_directive;
-		}
-		return resp;
+		return DeferredResponse::transform(std::move(response), [opts](Response ready) {
+			return cache_control_detail::apply_policy(std::move(ready), opts);
+		});
 	};
 }
 

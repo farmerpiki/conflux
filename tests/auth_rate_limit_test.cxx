@@ -5,6 +5,7 @@ import std;
 import conflux.types;
 import conflux.net.router;
 import conflux.net.auth;
+import conflux.crypto;
 
 namespace {
 
@@ -196,4 +197,47 @@ TEST_CASE(
 	auto metrics = limiter.snapshot();
 	CHECK(metrics.failures_recorded == 1);
 	CHECK(metrics.blocked_attempts == 1);
+}
+
+TEST_CASE(
+	"auth throttle: lockout outlives the earlier failure window",
+	"[auth][rate-limit]") {
+	conflux::http::AuthFailureLimiter limiter{
+		{.max_failures = 2,
+		 .window = std::chrono::seconds{60},
+		 .lockout = std::chrono::seconds{300},
+		 .max_subjects = 4}
+    };
+	CHECK(limiter.before_attempt("alice", at(0)).allowed);
+	auto const _ = limiter.record_failure("alice", at(1));
+	CHECK_FALSE(limiter.record_failure("alice", at(50)).allowed);
+	CHECK_FALSE(limiter.before_attempt("alice", at(60)).allowed);
+	CHECK_FALSE(limiter.before_attempt("alice", at(349)).allowed);
+	CHECK(limiter.before_attempt("alice", at(350)).allowed);
+}
+
+TEST_CASE(
+	"auth throttle: literal digest subjects cannot clear long subject lockouts") {
+	conflux::http::AuthFailureLimiter limiter{
+		{.max_failures = 1, .window = std::chrono::seconds{60}, .lockout = std::chrono::seconds{60}}
+    };
+	auto const subject = std::string(1024, 'x');
+	auto const digest = conflux::crypto::sha256(conflux::crypto::to_unsigned_span(subject));
+	auto const literal = std::format("sha256:{}", conflux::crypto::base64url_encode(digest));
+	auto const result = limiter.record_failure(subject, at(1));
+	CHECK_FALSE(result.allowed);
+	CHECK(limiter.before_attempt(literal, at(2)).allowed);
+	limiter.record_success(literal);
+	CHECK_FALSE(limiter.before_attempt(subject, at(3)).allowed);
+}
+TEST_CASE(
+	"auth throttle: maximal window and lockout saturate deadlines") {
+	for (auto const lockout: {std::chrono::seconds{0}, std::chrono::seconds::max()}) {
+		conflux::http::AuthFailureLimiter limiter{
+			{.max_failures = 1, .window = std::chrono::seconds::max(), .lockout = lockout}
+        };
+		auto const result = limiter.record_failure("subject", at(1));
+		CHECK_FALSE(result.allowed);
+		CHECK_FALSE(limiter.before_attempt("subject", at(2)).allowed);
+	}
 }

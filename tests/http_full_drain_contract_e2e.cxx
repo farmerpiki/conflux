@@ -49,8 +49,8 @@ void set_recv_timeout(
 
 void shrink_recv_buffer(
 	int fd) {
-	int size = 4096;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+	int size = 64 * 1024;
+	REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) == 0);
 }
 
 [[nodiscard]] bool is_recv_timeout_error(
@@ -227,4 +227,14 @@ TEST_CASE(
 	CHECK(metrics.pressure.drain_started >= 1);
 	CHECK(metrics.pressure.connections_closed_for_pressure >= 1);
 	CHECK(metrics.pressure.websocket_closed_for_pressure >= 1);
+}
+
+TEST_CASE(
+	"HTTP drain accepts the maximal deadline and finishes an idle server") {
+	chttp::Router router;
+	router.get("/ping", [](chttp::RequestView const &) { return chttp::Response::text("pong"); });
+	ScopedTestServer server{drain_contract_cfg(), std::move(router)};
+	REQUIRE(http_get_on(server.port(), "/ping").starts_with("HTTP/1.1 200"));
+	auto const report = server.drain({.deadline = std::chrono::milliseconds::max()});
+	CHECK_FALSE(report.deadline_hit);
 }

@@ -1,5 +1,4 @@
 // Cookie signing: HMAC-SHA256 in pure C++ (no OpenSSL dep).
-// Signed std::format: "value.BASE64URL(HMAC-SHA256(secret, value))".
 module;
 #include <cstdint>
 
@@ -17,21 +16,26 @@ export namespace conflux::http {
 namespace cookie_signing_detail {
 
 std::string mac_b64(
+	std::string_view name,
 	std::string_view value,
 	std::string_view secret) {
 	auto key = conflux::crypto::to_unsigned_span(secret);
-	auto msg = conflux::crypto::to_unsigned_span(value);
+	auto authenticated = std::format("conflux-cookie-v1:{}:{}", name.size(), name);
+	authenticated += value;
+	auto msg = conflux::crypto::to_unsigned_span(authenticated);
 	return conflux::crypto::base64url_encode(conflux::crypto::hmac_sha256(key, msg));
 }
 
 [[nodiscard]] bool signed_value_matches(
+	std::string_view name,
 	std::string_view value,
 	std::string_view sig,
 	std::string_view secret) {
-	return conflux::crypto::constant_time_eq(sig, mac_b64(value, secret));
+	return conflux::crypto::constant_time_eq(sig, mac_b64(name, value, secret));
 }
 
 std::optional<std::string> verify_cookie_with_validated_secrets(
+	std::string_view name,
 	std::string_view signed_value,
 	conflux::http::ResolvedSecretRotation const &secrets) {
 	auto dot = signed_value.rfind('.');
@@ -40,11 +44,11 @@ std::optional<std::string> verify_cookie_with_validated_secrets(
 	}
 	auto value = signed_value.substr(0, dot);
 	auto sig = signed_value.substr(dot + 1);
-	if (signed_value_matches(value, sig, secrets.active)) {
+	if (signed_value_matches(name, value, sig, secrets.active)) {
 		return std::string{value};
 	}
 	for (auto const &previous: secrets.previous) {
-		if (signed_value_matches(value, sig, previous)) {
+		if (signed_value_matches(name, value, sig, previous)) {
 			return std::string{value};
 		}
 	}
@@ -52,11 +56,11 @@ std::optional<std::string> verify_cookie_with_validated_secrets(
 }
 
 } // namespace cookie_signing_detail
-// Sign a cookie value. Returns "value.BASE64URL(HMAC-SHA256(secret, value))".
 std::string sign_cookie_unchecked(
+	std::string_view name,
 	std::string_view value,
 	std::string_view secret) {
-	auto mac = cookie_signing_detail::mac_b64(value, secret);
+	auto mac = cookie_signing_detail::mac_b64(name, value, secret);
 	std::string out;
 	out.reserve(value.size() + 1 + mac.size());
 	out.append(value.data(), value.size());
@@ -65,15 +69,17 @@ std::string sign_cookie_unchecked(
 	return out;
 }
 std::expected<std::string, std::string> sign_cookie(
+	std::string_view name,
 	std::string_view value,
 	conflux::http::ResolvedSecretRotation const &secrets) {
 	if (auto valid = conflux::http::validate_secret_rotation(secrets, "cookie"); !valid) {
 		return std::unexpected{valid.error()};
 	}
-	return sign_cookie_unchecked(value, secrets.active);
+	return sign_cookie_unchecked(name, value, secrets.active);
 }
 // Verify a signed cookie. Returns the original value on success, std::nullopt on failure.
 std::optional<std::string> verify_cookie_unchecked(
+	std::string_view name,
 	std::string_view signed_value,
 	std::string_view secret) {
 	auto dot = signed_value.rfind('.');
@@ -82,18 +88,19 @@ std::optional<std::string> verify_cookie_unchecked(
 	}
 	auto value = signed_value.substr(0, dot);
 	auto sig = signed_value.substr(dot + 1);
-	if (!cookie_signing_detail::signed_value_matches(value, sig, secret)) {
+	if (!cookie_signing_detail::signed_value_matches(name, value, sig, secret)) {
 		return std::nullopt;
 	}
 	return std::string{value};
 }
 std::optional<std::string> verify_cookie(
+	std::string_view name,
 	std::string_view signed_value,
 	conflux::http::ResolvedSecretRotation const &secrets) {
 	if (auto valid = conflux::http::validate_secret_rotation(secrets, "cookie"); !valid) {
 		return std::nullopt;
 	}
-	return cookie_signing_detail::verify_cookie_with_validated_secrets(signed_value, secrets);
+	return cookie_signing_detail::verify_cookie_with_validated_secrets(name, signed_value, secrets);
 }
 struct CookieSigningOptions {
 	conflux::http::ResolvedSecretRotation secrets{};
@@ -138,24 +145,40 @@ Router::Middleware cookie_signing_middleware(
 	return [opts = std::move(opts)](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
-		auto modified = req.to_owned();
-		for (auto &[name, value]: modified.cookies) {
+		std::shared_ptr<HttpFields> cookies;
+		std::size_t index{};
+		for (auto const &[name, value]: req.cookies) {
+			std::optional<std::string> replacement;
 			bool const signature_required =
 				std::ranges::binary_search(opts.required_signed_cookies, std::string_view{name});
 			if (value.find('.') == std::string::npos) {
-				if (signature_required) {
-					value.clear();
+				if (signature_required && !value.empty()) {
+					replacement.emplace();
 				}
-				continue;
-			} // unsigned cookie
-			auto plain = cookie_signing_detail::verify_cookie_with_validated_secrets(value, opts.secrets);
-			if (plain) {
-				value = std::move(*plain);
-			} else if (opts.strip_invalid || signature_required) {
-				value.clear();
+			} else {
+				replacement = cookie_signing_detail::verify_cookie_with_validated_secrets(name, value, opts.secrets);
+				if (!replacement && (opts.strip_invalid || signature_required)) {
+					replacement.emplace();
+				}
 			}
+			if (replacement && *replacement != value) {
+				if (!cookies) {
+					cookies = std::make_shared<HttpFields>(req.cookies.to_owned());
+				}
+				std::next(cookies->begin(), static_cast<std::ptrdiff_t>(index))->second = std::move(*replacement);
+			}
+			++index;
 		}
-		return next(modified);
+		if (!cookies) {
+			return next(req);
+		}
+		auto modified = req;
+		modified.cookies = HttpFieldsView{*cookies};
+		auto response = next(modified);
+		if (auto const &deferred = response.deferred_response_ptr()) {
+			deferred->keep_alive(cookies);
+		}
+		return response;
 	};
 }
 

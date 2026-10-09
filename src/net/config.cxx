@@ -29,6 +29,7 @@ struct ParserLimits {
 	std::size_t max_headers = kConfigDefaultMaxHeaders;
 	std::size_t max_header_block_size = kConfigDefaultMaxHeaderBlockSize;
 	std::size_t max_chunks = kConfigDefaultMaxChunks;
+	std::size_t max_parameter_fields = 1024;
 };
 struct Http3Config {
 	bool enabled = false;
@@ -36,6 +37,7 @@ struct Http3Config {
 	std::size_t max_streams_bidi = 100;
 	std::size_t max_stream_data = std::size_t{1} * 1024 * 1024;
 	std::size_t max_conn_data = std::size_t{10} * 1024 * 1024;
+	std::size_t max_buffered_body_bytes = std::size_t{16} * 1024 * 1024;
 	// Alt-Svc max-age advertised on h1/h2 responses when h3 is enabled.
 	std::uint32_t alt_svc_max_age_sec = 86400;
 	// Per-request body cap; matches H1 max_body_size semantics.
@@ -241,6 +243,7 @@ struct Config {
 	unsigned rings = 0; // 0 = hardware_concurrency
 	unsigned ring_entries = kConfigDefaultRingEntries; // SQ/CQ depth per ring
 	std::size_t max_body_size = kConfigDefaultMaxBodySize; // std::max Content-Length before 413
+	std::size_t max_h2_buffered_body_bytes = std::size_t{16} * 1024 * 1024;
 	std::size_t upload_stream_queue_capacity = 16;
 	std::uint32_t request_timeout_ms = kConfigDefaultRequestTimeoutMs; // 0 = disabled
 	std::uint32_t tls_sniff_timeout_ms = kConfigDefaultTlsSniffTimeoutMs; // 0 = disabled
@@ -572,9 +575,10 @@ bool apply_server_key(
 	if (apply_config_member_table(cfg, key, val, kUint32Keys, parse_uint<std::uint32_t>)) {
 		return true;
 	}
-	static constexpr std::array<std::pair<std::string_view, std::size_t Config::*>, 7> kSizeKeys{
+	static constexpr std::array<std::pair<std::string_view, std::size_t Config::*>, 8> kSizeKeys{
 		{
          {"max_body_size", &Config::max_body_size},
+         {"max_h2_buffered_body_bytes", &Config::max_h2_buffered_body_bytes},
          {"upload_stream_queue_capacity", &Config::upload_stream_queue_capacity},
          {"fixed_buffer_slabs", &Config::fixed_buffer_slabs},
          {"fixed_buffer_bytes", &Config::fixed_buffer_bytes},
@@ -609,6 +613,8 @@ bool apply_server_key(
 		cfg.parser_limits.max_headers = parse_uint<std::size_t>(val, key);
 	} else if (key == "max_header_block_size") {
 		cfg.parser_limits.max_header_block_size = parse_uint<std::size_t>(val, key);
+	} else if (key == "max_parameter_fields") {
+		cfg.parser_limits.max_parameter_fields = parse_uint<std::size_t>(val, key);
 	} else if (key == "max_chunks") {
 		cfg.parser_limits.max_chunks = parse_uint<std::size_t>(val, key);
 	} else if (key == "slow_handler_diagnostics") {
@@ -654,6 +660,8 @@ bool apply_http3_key(
 		cfg.http3.max_streams_bidi = parse_uint<std::size_t>(val, key);
 	} else if (key == "max_stream_data") {
 		cfg.http3.max_stream_data = parse_uint<std::size_t>(val, key);
+	} else if (key == "max_buffered_body_bytes") {
+		cfg.http3.max_buffered_body_bytes = parse_uint<std::size_t>(val, key);
 	} else if (key == "max_conn_data") {
 		cfg.http3.max_conn_data = parse_uint<std::size_t>(val, key);
 	} else if (key == "alt_svc_max_age_sec") {
@@ -1012,6 +1020,7 @@ export namespace conflux::http {
 	};
 	if (cfg.parser_limits.max_request_line_size == 0
 		|| cfg.parser_limits.max_header_line_size == 0
+		|| cfg.parser_limits.max_parameter_fields == 0
 		|| cfg.parser_limits.max_headers == 0
 		|| cfg.parser_limits.max_header_block_size == 0) {
 		add(ConfigIssueCode::invalid_value, "server", "parser_limits", "HTTP parser limits must be greater than zero");

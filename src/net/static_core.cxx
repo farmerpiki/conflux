@@ -10,49 +10,71 @@ export namespace conflux::http::detail {
 
 struct StaticRequest {
 	std::string_view file_param;
+	std::string_view request_path;
+	std::string_view query;
 	std::string_view method;
 	std::string_view accept_encoding;
+	std::string_view if_match;
+	std::string_view if_unmodified_since;
 	std::string_view if_none_match;
 	std::string_view if_modified_since;
 	std::string_view range;
 	std::string_view if_range;
 	bool tls{};
+	bool query_present{};
+
+	[[nodiscard]] bool has_query() const noexcept { return query_present || !query.empty(); }
 };
 
 struct StaticRequestStorage {
 	std::string file_param;
+	std::string request_path;
+	std::string query;
 	std::string method;
 	std::string accept_encoding;
+	std::string if_match;
+	std::string if_unmodified_since;
 	std::string if_none_match;
 	std::string if_modified_since;
 	std::string range;
 	std::string if_range;
 	bool tls{};
+	bool query_present{};
 
 	[[nodiscard]] static StaticRequestStorage from(
 		StaticRequest const &request) {
 		return StaticRequestStorage{
 			.file_param = std::string{request.file_param},
+			.request_path = std::string{request.request_path},
+			.query = std::string{request.query},
 			.method = std::string{request.method},
 			.accept_encoding = std::string{request.accept_encoding},
+			.if_match = std::string{request.if_match},
+			.if_unmodified_since = std::string{request.if_unmodified_since},
 			.if_none_match = std::string{request.if_none_match},
 			.if_modified_since = std::string{request.if_modified_since},
 			.range = std::string{request.range},
 			.if_range = std::string{request.if_range},
 			.tls = request.tls,
+			.query_present = request.has_query(),
 		};
 	}
 
 	[[nodiscard]] StaticRequest view() const noexcept {
 		return StaticRequest{
 			.file_param = file_param,
+			.request_path = request_path,
+			.query = query,
 			.method = method,
 			.accept_encoding = accept_encoding,
+			.if_match = if_match,
+			.if_unmodified_since = if_unmodified_since,
 			.if_none_match = if_none_match,
 			.if_modified_since = if_modified_since,
 			.range = range,
 			.if_range = if_range,
 			.tls = tls,
+			.query_present = query_present,
 		};
 	}
 };
@@ -65,9 +87,13 @@ struct StaticCacheEntry {
 	std::string content_encoding;
 	off_t size{};
 	time_t mtime{};
+	long mtime_nsec{};
+	time_t ctime{};
+	long ctime_nsec{};
 	dev_t dev{};
 	ino_t ino{};
 	std::uint64_t tick{};
+	std::size_t accounted_bytes{};
 };
 
 struct StaticCacheKey {
@@ -131,8 +157,14 @@ struct StaticCacheStore {
 			return std::optional<Result>{};
 		}
 		auto &e = it->second;
-		if (e.size != st.st_size || e.mtime != st.st_mtime || e.dev != st.st_dev || e.ino != st.st_ino) {
-			total_bytes -= e.body.size();
+		if (e.size != st.st_size
+			|| e.mtime != st.st_mtime
+			|| e.mtime_nsec != st.st_mtim.tv_nsec
+			|| e.ctime != st.st_ctime
+			|| e.ctime_nsec != st.st_ctim.tv_nsec
+			|| e.dev != st.st_dev
+			|| e.ino != st.st_ino) {
+			total_bytes -= e.accounted_bytes;
 			entries.erase(it);
 			return std::optional<Result>{};
 		}
@@ -151,26 +183,54 @@ struct StaticCacheStore {
 		StaticCacheEntry entry,
 		std::size_t max_total_bytes) {
 		std::scoped_lock const lk{mtx};
-		if (entry.body.size() > max_total_bytes) {
+		auto cost = sizeof(StaticCacheEntry) + sizeof(StaticCacheKey) + sizeof(void *) * 4;
+		if (cost > max_total_bytes) {
 			return;
 		}
+		for (auto const bytes:
+			 {path.capacity(),
+			  content_encoding.capacity(),
+			  entry.etag.capacity(),
+			  entry.body.capacity(),
+			  entry.mime.capacity(),
+			  entry.last_modified.capacity(),
+			  entry.content_encoding.capacity()}) {
+			if (bytes > max_total_bytes - cost) {
+				return;
+			}
+			cost += bytes;
+		}
+		entry.accounted_bytes = cost;
 		if (auto it = entries.find(StaticCacheKeyView{path, content_encoding}); it != entries.end()) {
-			total_bytes -= it->second.body.size();
+			total_bytes -= it->second.accounted_bytes;
 			entries.erase(it);
 		}
-		while (total_bytes + entry.body.size() > max_total_bytes && !entries.empty()) {
-			auto victim = entries.begin();
-			for (auto it = std::next(entries.begin()); it != entries.end(); ++it) {
-				if (it->second.tick < victim->second.tick) {
-					victim = it;
+		auto const needs_space = [&] { return total_bytes > max_total_bytes || cost > max_total_bytes - total_bytes; };
+		if (needs_space() && !entries.empty()) {
+			auto victim = std::ranges::min_element(entries, {}, [](auto const &item) { return item.second.tick; });
+			total_bytes -= victim->second.accounted_bytes;
+			entries.erase(victim);
+			if (needs_space() && !entries.empty()) {
+				std::vector<decltype(entries)::iterator> victims;
+				victims.reserve(entries.size());
+				for (auto it = entries.begin(); it != entries.end(); ++it) {
+					victims.push_back(it);
+				}
+				auto const oldest_first = [](auto const &left, auto const &right) {
+					return left->second.tick > right->second.tick;
+				};
+				std::ranges::make_heap(victims, oldest_first);
+				while (needs_space() && !victims.empty()) {
+					std::ranges::pop_heap(victims, oldest_first);
+					auto const it = victims.back();
+					victims.pop_back();
+					total_bytes -= it->second.accounted_bytes;
+					entries.erase(it);
 				}
 			}
-			auto const victim_size = victim->second.body.size();
-			total_bytes -= victim_size;
-			entries.erase(victim);
 		}
 		entry.tick = ++tick;
-		total_bytes += entry.body.size();
+		total_bytes += cost;
 		entries.emplace(StaticCacheKey{std::move(path), std::move(content_encoding)}, std::move(entry));
 	}
 	void evict(
@@ -178,7 +238,7 @@ struct StaticCacheStore {
 		std::string_view content_encoding) {
 		std::scoped_lock const lk{mtx};
 		if (auto it = entries.find(StaticCacheKeyView{path, content_encoding}); it != entries.end()) {
-			total_bytes -= it->second.body.size();
+			total_bytes -= it->second.accounted_bytes;
 			entries.erase(it);
 		}
 	}

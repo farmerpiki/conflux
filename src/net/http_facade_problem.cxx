@@ -1,6 +1,7 @@
 export module conflux.http:problem;
 
 import std;
+import conflux.net.http.types;
 import conflux.net.http.response;
 import conflux.net.app.types;
 import conflux.utils;
@@ -12,13 +13,7 @@ export namespace conflux::http::problem {
 	std::string_view status_text,
 	std::string_view code,
 	std::string_view detail) {
-	auto response = Response::problem_json({}, status, std::string{status_text});
-	auto problem = Problem{
-		.response = std::move(response),
-		.code = std::string{code},
-		.title = std::string{status_text},
-		.detail = std::string{detail}};
-	return std::move(problem.rebuild());
+	return Problem{status, status_text, code, detail};
 }
 
 [[nodiscard]] Problem bad_request(
@@ -44,9 +39,13 @@ export namespace conflux::http::problem {
 }
 
 [[nodiscard]] Problem unauthorized(
+	std::string_view www_authenticate,
 	std::string_view code,
 	std::string_view detail) {
-	return make(kHttpUnauthorized, "Unauthorized", code, detail);
+	if (!is_valid_header_value(www_authenticate) || conflux::utils::trim(www_authenticate).empty()) {
+		throw std::invalid_argument{"WWW-Authenticate challenge must be a nonempty valid field value"};
+	}
+	return make(kHttpUnauthorized, "Unauthorized", code, detail).header("WWW-Authenticate", www_authenticate);
 }
 
 [[nodiscard]] Problem forbidden(

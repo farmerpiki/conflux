@@ -31,6 +31,7 @@ public:
 	[[nodiscard]] conflux::http::HttpFields const &headers() const noexcept { return headers_; }
 	[[nodiscard]] std::string const &body() const noexcept { return body_; }
 	[[nodiscard]] HttpTimeouts timeouts() const noexcept { return timeouts_; }
+	[[nodiscard]] bool has_timeouts() const noexcept { return has_timeouts_; }
 	[[nodiscard]] bool verify_peer() const noexcept { return verify_peer_; }
 	[[nodiscard]] std::string_view server_name() const noexcept { return server_name_; }
 	[[nodiscard]] int max_redirects() const noexcept { return max_redirects_; }
@@ -44,6 +45,7 @@ private:
 	conflux::http::HttpFields headers_{true}; // case-insensitive
 	std::string body_{};
 	HttpTimeouts timeouts_{};
+	bool has_timeouts_{false};
 	bool verify_peer_{true};
 	std::string server_name_{};
 	int max_redirects_{0};
@@ -82,6 +84,7 @@ public:
 		std::string_view method_str,
 		Url url) {
 		req_.method_ = std::string{method_str};
+		conflux::utils::ascii_lower_inplace(url.scheme);
 		req_.url_ = std::move(url);
 	}
 	// Implicit conversion: Builder&& → ClientRequest (no-copy).
@@ -113,6 +116,7 @@ public:
 	auto &&url(
 		this auto &&self,
 		Url u) {
+		conflux::utils::ascii_lower_inplace(u.scheme);
 		self.req_.url_ = std::move(u);
 		return std::forward<decltype(self)>(self);
 	}
@@ -146,7 +150,10 @@ public:
 		this auto &&self,
 		conflux::http::HttpFields const &h) {
 		for (auto const &[k, v]: h) {
-			self.req_.headers_.set(k, v);
+			self.req_.headers_.erase(k);
+		}
+		for (auto const &[k, v]: h) {
+			self.req_.headers_.append(k, v);
 		}
 		return std::forward<decltype(self)>(self);
 	}
@@ -260,6 +267,7 @@ public:
 		this auto &&self,
 		HttpTimeouts t) {
 		self.req_.timeouts_ = t;
+		self.req_.has_timeouts_ = true;
 		return std::forward<decltype(self)>(self);
 	}
 	auto &&follow_redirects(

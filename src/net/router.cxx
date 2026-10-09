@@ -561,11 +561,12 @@ private:
 			} else if constexpr (std::same_as<Ret, conflux::work::root::Task<Response>>) {
 				return Handler{
 					[wrapped = Fn(std::forward<F>(fn))](conflux::http::RequestView const &req) mutable -> Response {
-						auto invoke_view = [](Fn &handler,
-											  conflux::http::RequestView view) -> conflux::work::root::Task<Response> {
+						auto invoke_view =
+							[](Fn &handler, conflux::http::OwnedRequest owned) -> conflux::work::root::Task<Response> {
+							conflux::http::RequestView const view{owned};
 							co_return co_await std::invoke(handler, view);
 						};
-						return defer_http_task(invoke_view(wrapped, conflux::http::RequestView{req}));
+						return defer_http_task(invoke_view(wrapped, req.to_owned()));
 					}};
 			} else {
 				static_assert(

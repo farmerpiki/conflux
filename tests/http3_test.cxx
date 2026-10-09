@@ -42,7 +42,7 @@ TEST_CASE(
 	cfg.enabled = true;
 	conflux::net_tls::UniqueSslCtx const ctx{SSL_CTX_new(TLS_server_method())};
 	REQUIRE(ctx);
-	conflux::http::detail::Http3Listener listener(&router, cfg, 0, ctx.get());
+	conflux::http::detail::Http3Listener listener(&router, cfg, 16, 0, ctx.get());
 	listener.start();
 	std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	listener.stop();

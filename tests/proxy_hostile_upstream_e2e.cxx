@@ -12,6 +12,7 @@ import conflux.net.http.client;
 import conflux.net.proxy;
 import conflux.net.router;
 import conflux.tests.support;
+import conflux.work;
 
 using namespace conflux::tests;
 namespace {
@@ -35,6 +36,7 @@ enum class HostileMode : std::uint8_t {
 	malformed_content_length,
 	conflicting_content_length,
 	content_length_overread,
+	proxy_connection,
 };
 
 class HostileUpstream {
@@ -81,6 +83,9 @@ public:
 	HostileUpstream &operator =(HostileUpstream const &) = delete;
 
 	[[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+	[[nodiscard]] bool received_tls_handshake() const noexcept {
+		return received_tls_handshake_.load(std::memory_order_acquire);
+	}
 
 private:
 	void run(
@@ -104,7 +109,7 @@ private:
 		client_fd_.store(-1, std::memory_order_release);
 	}
 
-	static void drain_request(
+	void drain_request(
 		int fd,
 		std::stop_token st) noexcept {
 		::timeval tv{.tv_sec = 0, .tv_usec = 20000};
@@ -114,6 +119,11 @@ private:
 		while (!st.stop_requested() && req.find("\r\n\r\n") == std::string::npos) {
 			auto const n = ::recv(fd, buf.data(), buf.size(), 0);
 			if (n > 0) {
+				if (req.empty()) {
+					received_tls_handshake_.store(
+						static_cast<unsigned char>(buf.front()) == 0x16U,
+						std::memory_order_release);
+				}
 				req.append(buf.data(), static_cast<std::size_t>(n));
 				continue;
 			}
@@ -167,6 +177,12 @@ private:
 		case HostileMode::content_length_overread:
 			write_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhelloextra");
 			return;
+		case HostileMode::proxy_connection:
+			write_all(
+				fd,
+				"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nProxy-Connection: keep-alive\r\n"
+				"pRoXy-CoNnEcTiOn: close\r\nX-End: retained\r\nConnection: close\r\n\r\nhello");
+			return;
 		}
 	}
 
@@ -187,6 +203,7 @@ private:
 	int listen_fd_{-1};
 	std::uint16_t port_{0};
 	std::atomic<int> client_fd_{-1};
+	std::atomic<bool> received_tls_handshake_{};
 	std::jthread thread_{};
 };
 
@@ -206,9 +223,10 @@ ScopedTestServer proxy_server_for(
 }
 
 std::string proxy_get_close(
-	std::uint16_t front_port) {
+	std::uint16_t front_port,
+	std::chrono::seconds recv_timeout = std::chrono::seconds{4}) {
 	LocalTcpClient client{front_port};
-	client.set_recv_timeout(std::chrono::seconds{4});
+	client.set_recv_timeout(recv_timeout);
 	std::string_view const req = "GET /proxy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 	REQUIRE(client.send(req, MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
 	return client.read_until_close();
@@ -270,6 +288,53 @@ TEST_CASE(
 	check_bad_gateway_for(HostileMode::slow_response, 1);
 }
 
+#if CONFLUX_HAS_TLS
+TEST_CASE(
+	"proxy e2e: every transport applies the proxy TLS handshake timeout",
+	"[proxy][e2e][hostile][tls][slow]") {
+	for (std::string_view const transport: {"blocking", "persistent", "async"}) {
+		CAPTURE(transport);
+		HostileUpstream upstream{HostileMode::slow_response};
+		auto const options = conflux::http::ProxyOptions{
+			.upstream_host = "127.0.0.1",
+			.upstream_port = upstream.port(),
+			.upstream_tls = true,
+			.timeout_sec = 1,
+		};
+		conflux::http::Router front;
+		if (transport == "async") {
+			front.add_context(
+				"GET",
+				"/proxy",
+				[options](conflux::http::RequestView const &req, conflux::http::RequestContext const &ctx)
+					-> conflux::work::root::Task<conflux::http::Response> {
+					co_return co_await conflux::http::async_proxy(req, options, ctx.ring);
+				});
+		} else if (transport == "persistent") {
+			conflux::http::HttpClientOptions client_options{};
+			client_options.default_timeouts.tls = std::chrono::seconds{8};
+			auto client = std::make_shared<conflux::http::HttpClient>(std::move(client_options));
+			front.get("/proxy", [options, client](conflux::http::RequestView const &req) {
+				return conflux::http::blocking_proxy(req, options, *client);
+			});
+		} else {
+			front.get("/proxy", [options](conflux::http::RequestView const &req) {
+				return conflux::http::blocking_proxy(req, options);
+			});
+		}
+		ScopedTestServer server{mw_config(), std::move(front)};
+		auto const started = std::chrono::steady_clock::now();
+		auto const response = proxy_get_close(server.port(), std::chrono::seconds{8});
+		auto const elapsed = std::chrono::steady_clock::now() - started;
+		REQUIRE(response.starts_with("HTTP/1.1 502 Bad Gateway"));
+		CHECK(extract_body(response) == "Bad Gateway");
+		CHECK(upstream.received_tls_handshake());
+		CHECK(elapsed >= std::chrono::milliseconds{500});
+		CHECK(elapsed < std::chrono::seconds{3});
+	}
+}
+#endif
+
 TEST_CASE(
 	"proxy e2e: upstream redirect loop is passed through, not followed",
 	"[proxy][e2e][hostile]") {
@@ -309,4 +374,27 @@ TEST_CASE(
 	REQUIRE(response);
 	CHECK(response->head.status == 200);
 	CHECK(response->body == "hello");
+}
+
+TEST_CASE(
+	"proxy e2e: client and proxy discard upstream Proxy-Connection fields",
+	"[proxy][client][e2e][hostile]") {
+	{
+		HostileUpstream upstream{HostileMode::proxy_connection};
+		auto const response = client_get_from(upstream);
+		REQUIRE(response);
+		CHECK(response->head.status == 200);
+		CHECK(response->body == "hello");
+		CHECK(response->head.headers.header_count("proxy-connection") == 0);
+		CHECK(response->head.headers["x-end"] == "retained");
+	}
+	{
+		HostileUpstream upstream{HostileMode::proxy_connection};
+		auto front = proxy_server_for(upstream);
+		auto const response = proxy_get_close(front.port());
+		CHECK(response.starts_with("HTTP/1.1 200 OK\r\n"));
+		CHECK(extract_body(response) == "hello");
+		CHECK(response.find("\r\nX-End: retained\r\n") != std::string::npos);
+		CHECK(conflux::http::ascii_lower(response).find("\r\nproxy-connection:") == std::string::npos);
+	}
 }

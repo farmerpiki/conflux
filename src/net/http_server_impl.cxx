@@ -145,6 +145,7 @@ void add_metrics(
 }
 
 struct HttpServer::Impl {
+	static_assert(std::atomic_bool::is_always_lock_free);
 	conflux::http::Config cfg{};
 	unsigned rings{};
 	std::uint32_t uring_flags{};
@@ -152,12 +153,13 @@ struct HttpServer::Impl {
 	conflux::http::VHostRouter vhost_router;
 	bool use_vhost = false;
 	std::vector<std::unique_ptr<Ring>> ring_vec;
-	std::vector<int> shutdown_efds;
+	std::vector<conflux::file_io_sync::UniqueFd> shutdown_efds;
 	conflux::http::HttpServerObservabilityHooks observability_hooks{};
 	std::atomic<std::uint16_t> bound_port_;
 	std::mutex startup_error_mu;
 	std::exception_ptr startup_error{};
 	std::atomic_bool startup_failed{false};
+	std::atomic_bool shutdown_requested{false};
 	std::atomic<std::uint8_t> run_status_{static_cast<std::uint8_t>(conflux::http::RunStatus::stopped_normally)};
 	Ring::DrainControl drain_control{};
 	std::mutex lifecycle_mu;
@@ -214,6 +216,7 @@ void configure_ring_from_server(
 	r.shutdown_efd = shutdown_efd;
 	r.drain_control = drain_control;
 	r.max_body_size = cfg.max_body_size;
+	r.max_h2_buffered_body_bytes = cfg.max_h2_buffered_body_bytes;
 	r.upload_stream_queue_capacity = cfg.upload_stream_queue_capacity;
 	r.request_timeout_ms = cfg.request_timeout_ms;
 	r.tls_sniff_timeout_ms = cfg.tls_sniff_timeout_ms;
@@ -352,7 +355,7 @@ template<typename Impl>
 				impl.use_vhost ? nullptr : &impl.router,
 				impl.use_vhost ? &impl.vhost_router : nullptr,
 				impl.observability_hooks,
-				impl.shutdown_efds[ring_index],
+				impl.shutdown_efds[ring_index].fd(),
 				&impl.drain_control
 #if CONFLUX_HAS_TLS
 				,
@@ -362,6 +365,15 @@ template<typename Impl>
 			if (ring_index == 0) {
 				r.port_signal = &impl.bound_port_;
 			}
+			auto listen_port = impl.cfg.port;
+			if (listen_port == 0 && ring_index > 0) {
+				impl.bound_port_.wait(0, std::memory_order_acquire);
+				listen_port = impl.bound_port_.load(std::memory_order_acquire);
+				if (impl.startup_failed.load(std::memory_order_acquire)
+					|| impl.shutdown_requested.load(std::memory_order_acquire)) {
+					return;
+				}
+			}
 			int parent = -1;
 			if (impl.cfg.attach_wq && ring_index > 0) {
 				impl.wq_ring_fd_.wait(-2, std::memory_order_acquire);
@@ -370,7 +382,7 @@ template<typename Impl>
 			std::uint32_t const wq_fd = conflux::http::detail::wq_fd_for_ring(impl.cfg, ring_index, parent);
 			r.use_recv_incremental_buf = impl.cfg.recv_incremental_buf && CONFLUX_ENABLE_RECV_INCREMENTAL_BUF;
 			r.use_recv_bundle = !r.use_recv_incremental_buf && impl.cfg.recv_bundle && CONFLUX_ENABLE_RECV_BUNDLE;
-			r.init(impl.cfg.port, entries, impl.uring_flags, wq_fd, impl.cfg.no_mmap);
+			r.init(listen_port, entries, impl.uring_flags, wq_fd, impl.cfg.no_mmap);
 			configure_ring_after_init(r, impl.cfg, ring_index);
 			configure_ring_send_zc(r, impl.cfg);
 			if (impl.cfg.attach_wq && ring_index == 0) {
@@ -430,7 +442,9 @@ void start_http3_listener(
 		impl.cfg.http3,
 		impl.cfg.upload_stream_queue_capacity,
 		h3_port,
-		impl.http3_tls_ctx->native_handle());
+		impl.http3_tls_ctx->native_handle(),
+		impl.cfg.parser_limits,
+		impl.cfg.request_timeout_ms);
 	listener->start();
 	{
 		std::scoped_lock const lk{impl.http3_mu};
@@ -523,19 +537,22 @@ void HttpServer::initialize(
 	impl_->shutdown_efds.reserve(impl_->rings);
 	for (unsigned i = 0; i < impl_->rings; ++i) {
 		impl_->ring_vec.emplace_back(std::make_unique<Ring>());
-		int efd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-		if (efd < 0) {
-			throw std::system_error{errno, std::system_category(), "eventfd (shutdown)"};
+		auto efd = conflux::file_io_sync::UniqueFd{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+		if (!efd) {
+			int const error = errno;
+			conflux::utils::eprintln(std::format("eventfd (shutdown) failed errno={}", error));
+			throw std::system_error{error, std::system_category(), "eventfd (shutdown)"};
 		}
-		if (efd <= 2) {
-			int const dup = ::fcntl(efd, F_DUPFD_CLOEXEC, 3);
-			::close(efd);
+		if (efd.fd() <= 2) {
+			int const dup = ::fcntl(efd.fd(), F_DUPFD_CLOEXEC, 3);
 			if (dup < 0) {
-				throw std::system_error{errno, std::system_category(), "eventfd dup above stdio"};
+				int const error = errno;
+				conflux::utils::eprintln(std::format("eventfd dup above stdio failed errno={}", error));
+				throw std::system_error{error, std::system_category(), "eventfd dup above stdio"};
 			}
-			efd = dup;
+			efd = conflux::file_io_sync::UniqueFd{dup};
 		}
-		impl_->shutdown_efds.push_back(efd);
+		impl_->shutdown_efds.push_back(std::move(efd));
 	}
 }
 
@@ -543,26 +560,27 @@ HttpServer::HttpServer(
 	conflux::http::Config const &cfg,
 	conflux::http::Router &&router)
 	: impl_(new Impl{}) {
+	std::unique_ptr<Impl> construction_guard{impl_};
 	impl_->router = std::move(router);
 	initialize(cfg);
+	auto _ = construction_guard.release();
 }
 
 HttpServer::HttpServer(
 	conflux::http::Config const &cfg,
 	conflux::http::VHostRouter &&vhost_router)
 	: impl_(new Impl{}) {
+	std::unique_ptr<Impl> construction_guard{impl_};
 	impl_->use_vhost = true;
 	impl_->vhost_router = std::move(vhost_router);
 	initialize(cfg);
+	auto _ = construction_guard.release();
 }
 
 HttpServer::~HttpServer() {
 	if (impl_) {
 		request_shutdown();
 		wait_for_run_exit(*impl_);
-		for (int const efd: impl_->shutdown_efds) {
-			::close(efd);
-		}
 		delete impl_;
 	}
 }
@@ -594,11 +612,12 @@ std::expected<std::unique_ptr<HttpServer>, std::string> HttpServer::try_create(
 }
 
 void HttpServer::request_shutdown() noexcept {
+	impl_->shutdown_requested.store(true, std::memory_order_release);
 	std::uint64_t const v = 1;
-	for (int const efd: impl_->shutdown_efds) {
+	for (auto const &efd: impl_->shutdown_efds) {
 		ssize_t n = 0;
 		do {
-			n = ::write(efd, &v, sizeof(v));
+			n = ::write(efd.fd(), &v, sizeof(v));
 		} while (n < 0 && errno == EINTR);
 	}
 }
@@ -627,7 +646,7 @@ void HttpServer::shutdown() {
 	}
 	auto &control = impl_->drain_control;
 	control.options = options;
-	control.deadline = std::chrono::steady_clock::now() + options.deadline;
+	control.deadline = conflux::http::detail::http_deadline_after(options.deadline);
 	control.deadline_hit.store(false, std::memory_order_release);
 	control.accepted_before_stop.store(0, std::memory_order_release);
 	control.idle_closed.store(0, std::memory_order_release);
@@ -667,15 +686,19 @@ void HttpServer::shutdown() {
 			for (unsigned i = 0; i < impl_->rings; ++i) {
 				threads.emplace_back(start_ring_thread(this, *impl_, i, entries));
 			}
+#if CONFLUX_HAS_HTTP3
+			if (impl_->cfg.http3.enabled) {
+				start_http3_listener(*impl_, port());
+			}
+#endif
 		} catch (...) {
 			request_shutdown();
 			join_ring_threads(threads);
+#if CONFLUX_HAS_HTTP3
+			stop_http3_listener(*impl_);
+#endif
 			throw;
 		}
-
-#if CONFLUX_HAS_HTTP3
-		start_http3_listener(*impl_, port());
-#endif
 
 		join_ring_threads(threads);
 #if CONFLUX_HAS_HTTP3

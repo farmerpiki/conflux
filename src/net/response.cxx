@@ -39,6 +39,24 @@ namespace {
 
 namespace conflux::http {
 
+void validate_cookie_name_value(
+	std::string_view name,
+	std::string_view value) {
+	if (!is_valid_header_name(name)) {
+		throw std::invalid_argument{"invalid cookie name"};
+	}
+	if (!is_valid_cookie_value(value)) {
+		throw std::invalid_argument{"invalid cookie value"};
+	}
+}
+
+void validate_cookie_attribute_value(
+	std::string_view value) {
+	if (std::ranges::any_of(value, [](unsigned char c) { return c < 0x20U || c > 0x7eU || c == ';'; })) {
+		throw std::invalid_argument{"invalid cookie attribute value"};
+	}
+}
+
 [[nodiscard]] std::string response_html_error_body(
 	int status,
 	std::string_view status_text,
@@ -135,7 +153,9 @@ struct CookieBuilder {
 		std::string_view cookie_name,
 		std::string_view cookie_value)
 		: name(cookie_name)
-		, value(cookie_value) {}
+		, value(cookie_value) {
+		validate_cookie_name_value(name, value);
+	}
 
 	template<class Self>
 	[[nodiscard]] static decltype(auto) builder_result(
@@ -163,12 +183,14 @@ struct CookieBuilder {
 	[[nodiscard]] decltype(auto) path(
 		this auto &&self,
 		std::string_view path_value) {
+		validate_cookie_attribute_value(path_value);
 		return std::forward<decltype(self)>(self).attribute(std::format("Path={}", path_value));
 	}
 
 	[[nodiscard]] decltype(auto) domain(
 		this auto &&self,
 		std::string_view domain_value) {
+		validate_cookie_attribute_value(domain_value);
 		return std::forward<decltype(self)>(self).attribute(std::format("Domain={}", domain_value));
 	}
 
@@ -199,6 +221,7 @@ struct CookieBuilder {
 	[[nodiscard]] decltype(auto) expires(
 		this auto &&self,
 		std::string_view http_date) {
+		validate_cookie_attribute_value(http_date);
 		return std::forward<decltype(self)>(self).attribute(std::format("Expires={}", http_date));
 	}
 };
@@ -381,12 +404,7 @@ struct Response {
 		}
 		return std::move(get<std::shared_ptr<conflux::http::StreamedFile>>(body_payload));
 	}
-	[[nodiscard]] std::shared_ptr<DeferredResponse> take_deferred_response() {
-		if (!holds_alternative<std::shared_ptr<DeferredResponse>>(body_payload)) {
-			return {};
-		}
-		return std::move(get<std::shared_ptr<DeferredResponse>>(body_payload));
-	}
+	[[nodiscard]] std::shared_ptr<DeferredResponse> take_deferred_response();
 	void set_text_body(
 		std::string text) {
 		body_kind = BodyKind::text;
@@ -570,11 +588,12 @@ struct Response {
 		return html(response_html_error_body(kHttpBadRequest, "Bad Request", detail), kHttpBadRequest);
 	}
 	[[nodiscard]] static Response unauthorized(
-		std::string_view www_authenticate = {}) {
-		auto r = html(response_html_error_body(kHttpUnauthorized, "Unauthorized"), kHttpUnauthorized);
-		if (!www_authenticate.empty()) {
-			r.headers["WWW-Authenticate"] = std::string{www_authenticate};
+		std::string_view www_authenticate) {
+		if (!is_valid_header_value(www_authenticate) || conflux::utils::trim(www_authenticate).empty()) {
+			throw std::invalid_argument{"WWW-Authenticate challenge must be a nonempty valid field value"};
 		}
+		auto r = html(response_html_error_body(kHttpUnauthorized, "Unauthorized"), kHttpUnauthorized);
+		r.headers["WWW-Authenticate"] = std::string{www_authenticate};
 		return r;
 	}
 	[[nodiscard]] static Response forbidden(
@@ -584,9 +603,7 @@ struct Response {
 	[[nodiscard]] static Response method_not_allowed(
 		std::initializer_list<std::string_view> allowed = {}) {
 		auto r = html(response_html_error_body(kHttpMethodNotAllowed, "Method Not Allowed"), kHttpMethodNotAllowed);
-		if (allowed.size() > 0) {
-			r.headers["Allow"] = conflux::http::join_header_tokens(allowed);
-		}
+		r.headers["Allow"] = conflux::http::join_header_tokens(allowed);
 		return r;
 	}
 	[[nodiscard]] static Response unprocessable_entity(
@@ -653,6 +670,7 @@ struct Response {
 		std::string_view name,
 		std::string_view cookie_value,
 		std::string_view attributes = {}) {
+		validate_cookie_name_value(name, cookie_value);
 		if (attributes.empty()) {
 			set_cookies.push_back(std::format("{}={}", name, cookie_value));
 		} else {
@@ -666,22 +684,52 @@ struct Response {
 	}
 	void append_vary(
 		std::string_view token) {
-		auto const current = std::string_view{headers["Vary"]};
-		if (current.empty()) {
-			headers["Vary"] = std::string{token};
+		auto const current = headers.header_value("Vary");
+		auto const count = headers.header_count("Vary");
+		auto const added = conflux::utils::trim(token);
+		if (count == 1
+			&& (conflux::utils::trim(current) == "*"
+				|| (!added.empty()
+					&& !added.contains(',')
+					&& !header_token_contains(current, "*")
+					&& header_token_contains(current, added)))) {
 			return;
 		}
-		if (conflux::utils::trim(current) == "*") {
+		std::string merged;
+		auto append_tokens = [&merged](std::string_view value) {
+			if (merged == "*") {
+				return;
+			}
+			for (auto const part: header_tokens(value)) {
+				if (part.empty()) {
+					continue;
+				}
+				if (part == "*") {
+					merged = "*";
+					return;
+				}
+				if (header_token_contains(merged, part)) {
+					continue;
+				}
+				if (!merged.empty()) {
+					merged += ", ";
+				}
+				merged += part;
+			}
+		};
+		for (auto const &[name, value]: headers) {
+			if (ascii_iequals(name, "Vary")) {
+				append_tokens(value);
+			}
+		}
+		append_tokens(token);
+		if (count == 1 && merged == current) {
 			return;
 		}
-		bool const already_present =
-			std::ranges::any_of(conflux::http::header_tokens(current), [&](std::string_view part) {
-				return conflux::http::ascii_iequals(part, token);
-			});
-		if (already_present) {
-			return;
+		headers.erase_header("Vary");
+		if (!merged.empty()) {
+			headers.append("Vary", std::move(merged));
 		}
-		headers["Vary"] = std::format("{}, {}", current, token);
 	}
 };
 
@@ -706,14 +754,29 @@ struct Response {
 }
 
 class DeferredResponse {
+	friend struct Response;
 	int efd_{-1};
 	mutable std::mutex mtx_{};
-	std::unique_ptr<Response> ready_{};
+	std::shared_ptr<Response> ready_{};
+	bool completed_{};
+	bool publishing_{};
+	std::shared_ptr<DeferredResponse> nested_response_{};
+	std::shared_ptr<DeferredResponse> cancellation_parent_{};
+	[[nodiscard]] Response completion_snapshot(Response response) const;
+	[[nodiscard]] static Response transform_deferred(Response response, std::function<Response(Response)> mapper);
 	std::vector<std::function<void(Response const &)>> completion_callbacks_{};
-	void notify_completed(Response const &response);
+	void publish_completed(
+		std::shared_ptr<Response> response,
+		std::vector<std::function<void(Response const &)>> callbacks);
 	std::chrono::steady_clock::time_point deadline_{};
+	std::vector<std::weak_ptr<DeferredResponse>> deadline_dependents_{};
+	void register_deadline_dependent(std::shared_ptr<DeferredResponse> const &target);
+	void update_deadline(std::chrono::steady_clock::time_point deadline, bool shorten_only);
 	conflux::work::root::TaskControl cancel_ctl_{};
 	std::vector<std::shared_ptr<void const>> keep_alive_{};
+	HttpFields metadata_headers_{true};
+	std::vector<std::string> metadata_cookies_{};
+	bool metadata_head_only_{};
 
 public:
 	static constexpr std::chrono::milliseconds kDefaultTimeout{30000};
@@ -727,7 +790,16 @@ public:
 
 	[[nodiscard]] int eventfd_fd() const noexcept;
 	void complete(Response response);
-	void on_complete(std::function<void(Response const &)> callback);
+	template<typename Mapper>
+	[[nodiscard]] static Response transform(
+		Response response,
+		Mapper &&mapper) {
+		if (!response.is_deferred()) {
+			return std::invoke(std::forward<Mapper>(mapper), std::move(response));
+		}
+		return transform_deferred(std::move(response), std::forward<Mapper>(mapper));
+	}
+	[[nodiscard]] bool on_complete(std::function<void(Response const &)> callback);
 	[[nodiscard]] bool is_ready() const;
 	[[nodiscard]] std::optional<Response> take_ready();
 	[[nodiscard]] std::chrono::steady_clock::time_point deadline() const;
@@ -743,10 +815,32 @@ public:
 	// the ready signal to fire).
 	bool expire_if_past_deadline(std::chrono::steady_clock::time_point now);
 };
+std::shared_ptr<DeferredResponse> Response::take_deferred_response() {
+	if (!holds_alternative<std::shared_ptr<DeferredResponse>>(body_payload)) {
+		return {};
+	}
+	auto deferred = std::move(get<std::shared_ptr<DeferredResponse>>(body_payload));
+	if (deferred && (!headers.empty() || !set_cookies.empty() || head_only)) {
+		std::scoped_lock lock{deferred->mtx_};
+		for (auto const &field: headers) {
+			if (!ascii_iequals(field.first, "vary")) {
+				deferred->metadata_headers_.erase(field.first);
+			}
+		}
+		for (auto &[name, value]: headers) {
+			deferred->metadata_headers_.append(std::move(name), std::move(value));
+		}
+		headers.clear();
+		deferred->metadata_cookies_.append_range(std::move(set_cookies) | std::views::as_rvalue);
+		set_cookies.clear();
+		deferred->metadata_head_only_ = deferred->metadata_head_only_ || head_only;
+	}
+	return deferred;
+}
 DeferredResponse::DeferredResponse(
 	std::chrono::milliseconds timeout)
 	: efd_{::eventfd(0, EFD_CLOEXEC)}
-	, deadline_{std::chrono::steady_clock::now() + timeout} {
+	, deadline_{detail::http_deadline_after(timeout)} {
 	if (efd_ < 0) {
 		throw std::system_error{errno, std::system_category(), "eventfd"};
 	}
@@ -761,47 +855,184 @@ int DeferredResponse::eventfd_fd() const noexcept {
 }
 void DeferredResponse::complete(
 	Response response) {
+	conflux::work::root::TaskControl to_cancel;
+	std::shared_ptr<DeferredResponse> parent;
+	std::shared_ptr<Response> ready;
+	std::vector<std::function<void(Response const &)>> callbacks;
+	std::shared_ptr<DeferredResponse> nested;
+	std::vector<std::weak_ptr<DeferredResponse>> dependents;
 	{
 		std::scoped_lock const lk{mtx_};
-		if (ready_) {
+		if (completed_) {
 			return;
 		}
-		notify_completed(response);
-		ready_ = std::make_unique<Response>(std::move(response));
+		if (std::chrono::steady_clock::now() >= deadline_) {
+			response = Response::gateway_timeout();
+			to_cancel = std::move(cancel_ctl_);
+			parent = cancellation_parent_;
+		}
+		if (response.is_deferred() && response.deferred_response_ptr().get() == this) {
+			response = Response::internal_error("deferred response cannot complete with itself");
+		}
+		nested_response_ = response.is_deferred() ? response.take_deferred_response() : nullptr;
+		if (nested_response_) {
+			response.body_payload = nested_response_;
+			nested = nested_response_;
+			std::erase_if(deadline_dependents_, [](auto const &dependent) { return dependent.expired(); });
+			dependents = deadline_dependents_;
+		}
+		ready_ = std::make_shared<Response>(std::move(response));
+		completed_ = true;
+		publishing_ = true;
+		ready = ready_;
+		callbacks = std::exchange(completion_callbacks_, {});
+	}
+	for (auto const &dependent: dependents) {
+		if (auto target = dependent.lock()) {
+			nested->register_deadline_dependent(target);
+		}
+	}
+	publish_completed(std::move(ready), std::move(callbacks));
+	auto const _ = to_cancel.request_cancel(conflux::work::root::CancelReason::deadline);
+	if (parent) {
+		parent->cancel_deadline();
 	}
 	std::uint64_t wake = 1;
 	if (::write(efd_, &wake, sizeof(wake)) < 0 && errno != EAGAIN) {
 		conflux::utils::eprintln(std::format("DeferredResponse::complete: eventfd write: {}", strerror(errno)));
 	}
 }
-void DeferredResponse::notify_completed(
-	Response const &response) {
-	for (auto const &callback: completion_callbacks_) {
-		try {
-			callback(response);
-		} catch (...) { conflux::utils::eprintln("DeferredResponse completion callback failed"); }
+void DeferredResponse::publish_completed(
+	std::shared_ptr<Response> response,
+	std::vector<std::function<void(Response const &)>> callbacks) {
+	for (;;) {
+		for (auto const &callback: callbacks) {
+			try {
+				if (response->is_deferred()) {
+					auto _ = response->deferred_response_ptr()->on_complete(callback);
+				} else {
+					callback(*response);
+				}
+			} catch (...) { conflux::utils::eprintln("DeferredResponse completion callback failed"); }
+		}
+		std::scoped_lock const lock{mtx_};
+		if (completion_callbacks_.empty()) {
+			response.reset();
+			publishing_ = false;
+			return;
+		}
+		callbacks = std::exchange(completion_callbacks_, {});
 	}
-	completion_callbacks_.clear();
 }
-void DeferredResponse::on_complete(
+bool DeferredResponse::on_complete(
 	std::function<void(Response const &)> callback) {
-	std::scoped_lock const lock{mtx_};
-	completion_callbacks_.push_back(std::move(callback));
-	if (ready_) {
-		notify_completed(*ready_);
+	std::shared_ptr<Response> ready;
+	std::shared_ptr<DeferredResponse> nested;
+	{
+		std::scoped_lock const lock{mtx_};
+		if (nested_response_ && !publishing_) {
+			nested = nested_response_;
+		} else {
+			if (completed_ && !ready_) {
+				return false;
+			}
+			if (!ready_ || publishing_) {
+				completion_callbacks_.push_back(std::move(callback));
+				return true;
+			}
+			ready = ready_;
+		}
 	}
+	if (nested) {
+		return nested->on_complete(std::move(callback));
+	}
+	try {
+		callback(*ready);
+	} catch (...) { conflux::utils::eprintln("DeferredResponse completion callback failed"); }
+	return true;
+}
+Response DeferredResponse::completion_snapshot(
+	Response response) const {
+	std::scoped_lock const lock{mtx_};
+	if (nested_response_) {
+		response = nested_response_->completion_snapshot(std::move(response));
+	}
+	for (auto const &[name, value]: metadata_headers_) {
+		if (ascii_iequals(name, "vary")) {
+			response.append_vary(value);
+		} else {
+			response.headers.erase_header(name);
+		}
+	}
+	for (auto const &[name, value]: metadata_headers_) {
+		if (!ascii_iequals(name, "vary")) {
+			response.headers.append(name, value);
+		}
+	}
+	response.set_cookies.append_range(metadata_cookies_);
+	response.head_only = response.head_only || metadata_head_only_;
+	return response;
+}
+Response DeferredResponse::transform_deferred(
+	Response response,
+	std::function<Response(Response)> mapper) {
+	auto source = response.take_deferred_response();
+	auto target = std::make_shared<DeferredResponse>();
+	target->cancellation_parent_ = source;
+	target->deadline_ = source->deadline();
+	source->register_deadline_dependent(target);
+	bool const observed = source->on_complete([weak = std::weak_ptr{target},
+											   weak_source = std::weak_ptr{source},
+											   mapper = std::move(mapper)](Response const &ready) {
+		if (auto pending = weak.lock()) {
+			try {
+				auto origin = weak_source.lock();
+				pending->complete(mapper(origin->completion_snapshot(ready)));
+			} catch (...) { pending->complete(Response::internal_error()); }
+		}
+	});
+	if (!observed) {
+		target->complete(Response::internal_error("deferred response was already consumed"));
+	}
+	return Response::deferred(std::move(target));
 }
 bool DeferredResponse::is_ready() const {
 	std::scoped_lock const lk{mtx_};
-	return ready_ != nullptr;
+	return ready_ != nullptr && !publishing_;
 }
 std::optional<Response> DeferredResponse::take_ready() {
-	std::scoped_lock const lk{mtx_};
-	if (!ready_) {
+	std::unique_lock lk{mtx_};
+	if (!ready_ || publishing_) {
 		return std::nullopt;
 	}
-	auto response = std::move(*ready_);
+	auto response = ready_.use_count() == 1 ? std::move(*ready_) : *ready_;
 	ready_.reset();
+	for (auto const &[name, value]: metadata_headers_) {
+		if (ascii_iequals(name, "vary")) {
+			response.append_vary(value);
+		} else {
+			response.headers.erase_header(name);
+		}
+	}
+	for (auto &[name, value]: metadata_headers_) {
+		if (!ascii_iequals(name, "vary")) {
+			response.headers.append(std::move(name), std::move(value));
+		}
+	}
+	metadata_headers_.clear();
+	response.set_cookies.append_range(std::move(metadata_cookies_) | std::views::as_rvalue);
+	metadata_cookies_.clear();
+	response.head_only = response.head_only || std::exchange(metadata_head_only_, false);
+	if (response.is_deferred()) {
+		auto nested = response.deferred_response_ptr();
+		auto storage = keep_alive_;
+		auto const outer_deadline = deadline_;
+		lk.unlock();
+		nested->set_deadline(std::min(nested->deadline(), outer_deadline));
+		for (auto &owner: storage) {
+			nested->keep_alive(std::move(owner));
+		}
+	}
 	return response;
 }
 std::chrono::steady_clock::time_point DeferredResponse::deadline() const {
@@ -810,8 +1041,52 @@ std::chrono::steady_clock::time_point DeferredResponse::deadline() const {
 }
 void DeferredResponse::set_deadline(
 	std::chrono::steady_clock::time_point deadline) {
-	std::scoped_lock const lk{mtx_};
-	deadline_ = deadline;
+	update_deadline(deadline, false);
+}
+void DeferredResponse::register_deadline_dependent(
+	std::shared_ptr<DeferredResponse> const &target) {
+	std::chrono::steady_clock::time_point inherited_deadline{};
+	std::shared_ptr<DeferredResponse> nested;
+	{
+		std::scoped_lock const lk{mtx_};
+		std::erase_if(deadline_dependents_, [](auto const &dependent) { return dependent.expired(); });
+		deadline_dependents_.push_back(target);
+		inherited_deadline = deadline_;
+		nested = nested_response_;
+	}
+	target->update_deadline(inherited_deadline, true);
+	if (nested) {
+		nested->register_deadline_dependent(target);
+	}
+}
+void DeferredResponse::update_deadline(
+	std::chrono::steady_clock::time_point deadline,
+	bool shorten_only) {
+	bool wake = false;
+	std::vector<std::weak_ptr<DeferredResponse>> dependents;
+	{
+		std::scoped_lock const lk{mtx_};
+		if (shorten_only && deadline >= deadline_) {
+			return;
+		}
+		if (deadline < deadline_) {
+			wake = !completed_;
+			std::erase_if(deadline_dependents_, [](auto const &dependent) { return dependent.expired(); });
+			dependents = deadline_dependents_;
+		}
+		deadline_ = deadline;
+	}
+	if (wake) {
+		std::uint64_t notification = 1;
+		if (::write(efd_, &notification, sizeof(notification)) < 0 && errno != EAGAIN) {
+			conflux::utils::eprintln(std::format("DeferredResponse::set_deadline: eventfd write: {}", strerror(errno)));
+		}
+	}
+	for (auto const &dependent: dependents) {
+		if (auto target = dependent.lock()) {
+			target->update_deadline(deadline, true);
+		}
+	}
 }
 void DeferredResponse::attach_cancel(
 	conflux::work::root::TaskControl ctl) noexcept {
@@ -821,11 +1096,21 @@ void DeferredResponse::attach_cancel(
 void DeferredResponse::cancel(
 	conflux::work::root::CancelReason reason) noexcept {
 	conflux::work::root::TaskControl to_cancel;
+	std::shared_ptr<DeferredResponse> nested;
+	std::shared_ptr<DeferredResponse> parent;
 	{
 		std::scoped_lock const lk{mtx_};
 		to_cancel = cancel_ctl_;
+		nested = nested_response_;
+		parent = cancellation_parent_;
 	}
-	(void)to_cancel.request_cancel(reason);
+	auto _ = to_cancel.request_cancel(reason);
+	if (nested) {
+		nested->cancel(reason);
+	}
+	if (parent) {
+		parent->cancel(reason);
+	}
 }
 void DeferredResponse::cancel_deadline() noexcept {
 	cancel(conflux::work::root::CancelReason::deadline);
@@ -847,19 +1132,30 @@ void DeferredResponse::keep_alive(
 bool DeferredResponse::expire_if_past_deadline(
 	std::chrono::steady_clock::time_point now) {
 	conflux::work::root::TaskControl to_cancel;
+	std::shared_ptr<DeferredResponse> parent;
+	std::shared_ptr<Response> ready;
+	std::vector<std::function<void(Response const &)>> callbacks;
 	{
 		std::scoped_lock const lk{mtx_};
-		if (ready_) {
+		if (completed_) {
 			return false;
 		}
 		if (now < deadline_) {
 			return false;
 		}
-		ready_ = std::make_unique<Response>(Response::gateway_timeout());
-		notify_completed(*ready_);
+		ready_ = std::make_shared<Response>(Response::gateway_timeout());
+		completed_ = true;
+		publishing_ = true;
+		ready = ready_;
+		callbacks = std::exchange(completion_callbacks_, {});
 		to_cancel = std::move(cancel_ctl_);
+		parent = cancellation_parent_;
 	}
+	publish_completed(std::move(ready), std::move(callbacks));
 	auto _ = to_cancel.request_cancel(conflux::work::root::CancelReason::deadline);
+	if (parent) {
+		parent->cancel_deadline();
+	}
 	std::uint64_t wake = 1;
 	if (::write(efd_, &wake, sizeof(wake)) < 0 && errno != EAGAIN) {
 		conflux::utils::eprintln(

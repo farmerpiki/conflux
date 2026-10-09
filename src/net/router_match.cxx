@@ -80,6 +80,10 @@ export [[nodiscard]] ParsedRoutePattern parse_route_pattern(
 			if (auto colon = name.find(':'); colon != std::string_view::npos) {
 				type = name.substr(colon + 1);
 				name = name.substr(0, colon);
+				if (name.empty()) {
+					info.error = "invalid route pattern: path parameter name is empty";
+					return info;
+				}
 				if (type.empty()) {
 					info.error = "invalid route pattern: path parameter type is empty";
 					return info;
@@ -88,6 +92,10 @@ export [[nodiscard]] ParsedRoutePattern parse_route_pattern(
 					info.error = std::format("invalid route pattern: unknown path parameter type '{}'", type);
 					return info;
 				}
+			}
+			if (std::ranges::contains(info.params, name)) {
+				info.error = std::format("invalid route pattern: duplicate path parameter name '{}'", name);
+				return info;
 			}
 			info.shape += wildcard ? "{*}" : "{}";
 			info.segments.push_back({std::string{name}, !wildcard, wildcard});

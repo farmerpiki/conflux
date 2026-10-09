@@ -105,3 +105,41 @@ TEST_CASE(
 	REQUIRE(resp.find("X-Trace-ID:") != std::string::npos);
 	REQUIRE(extract_body(resp).size() == 36);
 }
+
+TEST_CASE(
+	"request_id: ambiguous incoming IDs become one generated identifier") {
+	for (bool const trust_incoming: {false, true}) {
+		CAPTURE(trust_incoming);
+		conflux::http::Router router;
+		router.use(conflux::http::request_id_middleware({.trust_incoming = trust_incoming}));
+		router.get("/", [](conflux::http::RequestView const &request) {
+			if (request.headers.header_count("x-request-id") != 1 || request.headers.header_count("x-unrelated") != 2) {
+				return conflux::http::Response::text("ambiguous");
+			}
+			auto response = conflux::http::Response::text(std::string{request.headers.header_value("x-request-id")});
+			response.headers = {
+				{"x-request-id", "stale-one"},
+				{"X-Request-ID", "stale-two"},
+				{ "X-Unrelated",       "one"},
+				{ "x-unrelated",       "two"}
+            };
+			return response;
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		auto const response = http_get_on(
+			server.port(),
+			"/",
+			"X-Request-ID: first-client-id\r\nx-request-id: second-client-id\r\n"
+			"X-Unrelated: one\r\nx-unrelated: two\r\n");
+		REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+		auto const identifier = extract_body(response);
+		REQUIRE(identifier.size() == 36);
+		CHECK(identifier != "first-client-id");
+		CHECK(identifier != "second-client-id");
+		CHECK(response.find("\r\nX-Request-ID: " + identifier + "\r\n") != std::string::npos);
+		CHECK(response.find("stale-one") == std::string::npos);
+		CHECK(response.find("stale-two") == std::string::npos);
+		CHECK(response.find("\r\nX-Unrelated: one\r\n") != std::string::npos);
+		CHECK(response.find("\r\nx-unrelated: two\r\n") != std::string::npos);
+	}
+}

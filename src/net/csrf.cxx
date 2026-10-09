@@ -25,12 +25,11 @@ std::string generate_token() {
 } // namespace csrf_detail
 struct CsrfOptions {
 	// Name of the cookie that stores the CSRF token.
-	std::string cookie_name{"csrf_token"};
+	std::string cookie_name{"__Host-csrf_token"};
 	// conflux::http::OwnedRequest header the client must echo the token in.
 	std::string header_name{"X-CSRF-Token"};
 	// Form field the client may echo the token in (checked if header absent).
 	std::string form_field{"csrf_token"};
-	// Cookie attributes. Includes Secure by default; remove for plain-HTTP dev environments.
 	std::string cookie_attrs{"Path=/; Secure; SameSite=Strict"};
 	// HTTP methods that require a valid CSRF token.
 	std::vector<std::string> protected_methods{"POST", "PUT", "PATCH", "DELETE"};
@@ -41,29 +40,33 @@ struct CsrfOptions {
 // when the submitted token does not match the cookie.
 Router::Middleware csrf_middleware(
 	CsrfOptions opts = {}) {
-	std::string lower_cookie = ascii_lower(opts.cookie_name);
 	std::string lower_header = ascii_lower(opts.header_name);
-	std::string lower_field = ascii_lower(opts.form_field);
 
-	return [opts = std::move(opts),
-			lower_cookie = std::move(lower_cookie),
-			lower_header = std::move(lower_header),
-			lower_field = std::move(lower_field)](
+	return [opts = std::move(opts), lower_header = std::move(lower_header)](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		auto is_protected =
 			std::ranges::any_of(opts.protected_methods, [&](std::string const &m) { return m == req.method; });
+		auto const cookie_token = req.cookies[opts.cookie_name];
+		bool const cookie_token_valid = !cookie_token.empty() && is_valid_cookie_value(cookie_token);
 
 		if (is_protected) {
-			// Read cookie token.
-			auto cookie_token = std::string{req.cookies[lower_cookie]};
-			if (cookie_token.empty()) {
+			if (cookie_token.empty() || req.cookies.count(opts.cookie_name) != 1) {
 				return conflux::http::Response::text("CSRF token missing", kHttpForbidden);
 			}
+			if (!cookie_token_valid) {
+				return conflux::http::Response::text("CSRF token invalid", kHttpForbidden);
+			}
 			// Read submitted token (header takes precedence over form field).
-			std::string submitted{req.headers[lower_header]};
+			if (req.headers.header_count(lower_header) > 1) {
+				return conflux::http::Response::text("CSRF token ambiguous", kHttpForbidden);
+			}
+			std::string submitted{req.headers.header_value(lower_header)};
 			if (submitted.empty()) {
-				submitted = std::string{req.form[lower_field]};
+				if (req.form.count(opts.form_field) > 1) {
+					return conflux::http::Response::text("CSRF token ambiguous", kHttpForbidden);
+				}
+				submitted = std::string{req.form[opts.form_field]};
 			}
 			if (!conflux::crypto::constant_time_eq(cookie_token, submitted)) {
 				return conflux::http::Response::text("CSRF token invalid", kHttpForbidden);
@@ -73,10 +76,7 @@ Router::Middleware csrf_middleware(
 		auto resp = next(req);
 
 		// Refresh/set the CSRF cookie on every response.
-		std::string token{req.cookies[lower_cookie]};
-		if (token.empty()) {
-			token = csrf_detail::generate_token();
-		}
+		std::string token = cookie_token_valid ? std::string{cookie_token} : csrf_detail::generate_token();
 		resp.set_cookie(opts.cookie_name, token, opts.cookie_attrs);
 		// Expose the token in a response header for SPA JavaScript.
 		resp.headers[opts.header_name] = token;

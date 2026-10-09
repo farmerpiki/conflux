@@ -8,6 +8,7 @@ import conflux.net.jwt;
 import conflux.net.router;
 import conflux.tests.support;
 
+using namespace std::string_view_literals;
 using conflux::http::Config;
 using conflux::http::single_secret_rotation;
 using namespace conflux::tests;
@@ -277,5 +278,96 @@ TEST_CASE(
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
 	REQUIRE(result.error().find("HS256") != std::string::npos);
+}
+
+TEST_CASE(
+	"jwt: duplicate Authorization fields are rejected regardless of order") {
+	ensure_jwt_server();
+	auto const now =
+		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	auto const valid =
+		std::format("Bearer {}", make_jwt(std::format(R"({{"sub":"user42","iat":{},"exp":{}}})", now, now + 600)));
+	CHECK(http_get_on(g_jwt_port, "/api/protected", std::format("Authorization: {}\r\n", valid))
+			  .starts_with("HTTP/1.1 200"));
+	for (bool const valid_first: {false, true}) {
+		auto const headers = std::format(
+			"Authorization: {}\r\naUtHoRiZaTiOn: {}\r\n",
+			valid_first ? std::string_view{valid} : "Bearer invalid",
+			valid_first ? "Bearer invalid" : std::string_view{valid});
+		CHECK(http_get_on(g_jwt_port, "/api/protected", headers).starts_with("HTTP/1.1 401"));
+	}
+}
+
+TEST_CASE(
+	"jwt_middleware: epoch expiration is present and obeys verify_exp") {
+	for (bool const verify_exp: {true, false}) {
+		DYNAMIC_SECTION("verify_exp=" << verify_exp) {
+			auto opts = compatibility_jwt_options(g_jwt_secret);
+			opts.verify_exp = verify_exp;
+			conflux::http::Router router;
+			router.use(conflux::http::jwt_middleware(std::move(opts)));
+			router.get("/protected", [](conflux::http::OwnedRequest const &req) {
+				return conflux::http::Response::text(std::string{req.params["jwt_sub"]});
+			});
+			ScopedTestServer server{mw_config(), std::move(router)};
+			auto const cases = std::array{
+				std::pair{						  R"({"sub":"user"})"sv,        true},
+				std::pair{                  R"({"sub":"user","exp":0})"sv, !verify_exp},
+				std::pair{                  R"({"sub":"user","exp":1})"sv, !verify_exp},
+				std::pair{               R"({"sub":"user","exp":null})"sv,       false},
+				std::pair{               R"({"sub":"user","iat":null})"sv,       false},
+				std::pair{               R"({"sub":"user","nbf":null})"sv,       false},
+				std::pair{                  R"({"sub":"user","nbf":0})"sv,        true},
+				std::pair{  R"({"sub":"user","exp":0,"iat":0,"nbf":0})"sv, !verify_exp},
+				std::pair{R"({"sub":"user","nbf":9223372036854775807})"sv,       false},
+				std::pair{R"({"sub":"user","exp":9223372036854775807})"sv,        true},
+			};
+			for (auto const &[payload, accepted]: cases) {
+				CAPTURE(payload);
+				auto const response = http_get_on(
+					server.port(),
+					"/protected",
+					std::format("Authorization: Bearer {}\r\n", make_jwt(payload)));
+				CHECK(response.starts_with(accepted ? "HTTP/1.1 200 OK" : "HTTP/1.1 401"));
+			}
+		}
+	}
+}
+
+TEST_CASE(
+	"jwt_middleware: required epoch dates retain presence and bounded lifetime arithmetic") {
+	for (bool const bounded_lifetime: {true, false}) {
+		DYNAMIC_SECTION("bounded_lifetime=" << bounded_lifetime) {
+			auto opts = compatibility_jwt_options(g_jwt_secret);
+			opts.verify_exp = false;
+			opts.require_exp = !bounded_lifetime;
+			opts.require_iat = !bounded_lifetime;
+			opts.max_token_lifetime = bounded_lifetime ? std::chrono::seconds{60} : std::chrono::seconds{};
+			conflux::http::Router router;
+			router.use(conflux::http::jwt_middleware(std::move(opts)));
+			router.get("/protected", [](conflux::http::OwnedRequest const &req) {
+				return conflux::http::Response::text(std::string{req.params["jwt_sub"]});
+			});
+			ScopedTestServer server{mw_config(), std::move(router)};
+			auto const cases = std::array{
+				std::pair{											R"({"sub":"user","iat":0})"sv,             false},
+				std::pair{											R"({"sub":"user","exp":0})"sv,             false},
+				std::pair{							R"({"sub":"user","exp":0,"iat":0,"nbf":0})"sv,              true},
+				std::pair{								   R"({"sub":"user","exp":60,"iat":0})"sv,              true},
+				std::pair{								   R"({"sub":"user","exp":61,"iat":0})"sv, !bounded_lifetime},
+				std::pair{									R"({"sub":"user","exp":0,"iat":1})"sv, !bounded_lifetime},
+				std::pair{                  R"({"sub":"user","exp":9223372036854775807,"iat":0})"sv, !bounded_lifetime},
+				std::pair{R"({"sub":"user","exp":9223372036854775807,"iat":9223372036854775806})"sv,              true},
+			};
+			for (auto const &[payload, accepted]: cases) {
+				CAPTURE(payload);
+				auto const response = http_get_on(
+					server.port(),
+					"/protected",
+					std::format("Authorization: Bearer {}\r\n", make_jwt(payload)));
+				CHECK(response.starts_with(accepted ? "HTTP/1.1 200 OK" : "HTTP/1.1 401"));
+			}
+		}
+	}
 }
 #endif

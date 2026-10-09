@@ -8,6 +8,7 @@ import conflux.net.ip_filter;
 import conflux.net.router;
 import conflux.net.trailing_slash;
 import conflux.tests.support;
+import conflux.work;
 
 using conflux::http::Config;
 using namespace conflux::tests;
@@ -446,6 +447,15 @@ TEST_CASE(
 	REQUIRE(resp.starts_with("HTTP/1.1 301"));
 	REQUIRE(resp.find("Location: /foo\r\n") != std::string::npos);
 }
+
+TEST_CASE(
+	"trailing_slash: authority-like paths cannot redirect off origin") {
+	ensure_ts_remove_server();
+	for (std::string_view const path: {"//example.test/", "/\\example.test/"}) {
+		auto const response = http_get_on(g_ts_remove_port, path);
+		CHECK(response.find("Location:") == std::string::npos);
+	}
+}
 TEST_CASE(
 	"trailing_slash: /foo without slash passes through") {
 	ensure_ts_remove_server();
@@ -511,4 +521,84 @@ TEST_CASE(
 	REQUIRE(resp.starts_with("HTTP/1.1 301"));
 	auto loc = extract_header(resp, "Location");
 	REQUIRE(loc.find("name=hello%20world") != std::string::npos);
+}
+
+TEST_CASE(
+	"trailing_slash: both modes preserve raw query bytes",
+	"[http][policy]") {
+	ensure_ts_remove_server();
+	ensure_ts_add_server();
+	for (auto const &[port, path, destination]:
+		 std::array<std::tuple<std::uint16_t, std::string_view, std::string_view>, 2>{
+			 {{g_ts_remove_port, "/foo/", "/foo"}, {g_ts_add_port, "/bar", "/bar/"}}
+    }) {
+		for (std::string_view const query:
+			 {"", "flag", "x=1&x=2", "x=%2f&y=%2F&name=hello+world&plus=%2b", "&&", "&flag&&x=1&x=2&"}) {
+			INFO(path);
+			INFO(query);
+			auto const response = http_get_on(port, std::format("{}?{}", path, query));
+			REQUIRE(response.starts_with("HTTP/1.1 301"));
+			CHECK(extract_header(response, "Location") == std::format("{}?{}", destination, query));
+		}
+	}
+}
+
+TEST_CASE(
+	"forwarded: repeated fields preserve proxy hop order and are all stripped for untrusted peers") {
+	ensure_forwarded_server();
+	auto const trusted =
+		http_get_on(g_fwd_port, "/addr", "X-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 203.0.113.5\r\n");
+	CHECK(extract_body(trusted) == "203.0.113.5");
+	conflux::http::Router router;
+	router.use(conflux::http::forwarded_middleware({}));
+	router.get("/fields", [](conflux::http::RequestView const &req) {
+		return conflux::http::Response::text(
+			std::format("{}|{}", req.headers.count("x-forwarded-for"), req.headers.count("x-real-ip")));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const stripped = http_get_on(
+		server.port(),
+		"/fields",
+		"X-Forwarded-For: first\r\nX-Forwarded-For: second\r\nX-Real-IP: first\r\nX-Real-IP: second\r\n");
+	CHECK(extract_body(stripped) == "0|0");
+}
+
+TEST_CASE(
+	"cache_control: policy uses terminal responses and explicit content types") {
+	auto pool = std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1});
+	conflux::http::Router router;
+	router.use(
+		conflux::http::cache_control_middleware({
+			.rules = {{.mime_prefix = "application/json", .directive = "private, max-age=30"}},
+			.default_directive = "public, max-age=3600",
+		}));
+	router.get("/policy", [pool](conflux::http::RequestView const &request) {
+		auto response = conflux::http::Response::text("{}");
+		response.headers["Content-Type"] = "APPLICATION/JSON; charset=utf-8";
+		if (request.query["explicit"] == "yes") {
+			response.headers["Cache-Control"] = "no-store";
+		}
+		if (request.query["deferred"] != "yes") {
+			return response;
+		}
+		auto pending = std::make_shared<conflux::http::DeferredResponse>();
+		if (!pool->enqueue([pending, response = std::move(response)]() mutable {
+				std::this_thread::sleep_for(std::chrono::milliseconds{20});
+				pending->complete(std::move(response));
+			})) {
+			return conflux::http::Response::internal_error();
+		}
+		return conflux::http::Response::deferred(std::move(pending));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (std::string_view deferred: {"no", "yes"}) {
+		for (std::string_view explicit_policy: {"no", "yes"}) {
+			auto const response =
+				http_get_on(server.port(), std::format("/policy?deferred={}&explicit={}", deferred, explicit_policy));
+			REQUIRE(response.starts_with("HTTP/1.1 200"));
+			CHECK(
+				extract_header(response, "Cache-Control")
+				== (explicit_policy == "yes" ? "no-store" : "private, max-age=30"));
+		}
+	}
 }

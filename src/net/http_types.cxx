@@ -1,7 +1,9 @@
 module;
 #include <arpa/inet.h>
 #include <cctype>
+#include <cerrno>
 #include <ctime>
+#include <locale.h>
 
 export module conflux.net.http.types;
 import std;
@@ -9,6 +11,26 @@ import conflux.types;
 import conflux.utils;
 
 namespace conflux::http {
+
+struct HttpTimeLocale {
+	locale_t value{::newlocale(LC_TIME_MASK, "C", nullptr)};
+	HttpTimeLocale() {
+		if (value == nullptr) {
+			conflux::utils::eprintln(std::format("HTTP date locale initialization failed: errno={}", errno));
+		}
+	}
+	HttpTimeLocale(HttpTimeLocale const &) = delete;
+	HttpTimeLocale &operator =(HttpTimeLocale const &) = delete;
+	~HttpTimeLocale() {
+		if (value != nullptr) {
+			::freelocale(value);
+		}
+	}
+};
+[[nodiscard]] locale_t http_time_locale() {
+	static HttpTimeLocale const locale;
+	return locale.value;
+}
 
 [[nodiscard]] constexpr unsigned char ascii_ci_fold(
 	unsigned char c) noexcept {
@@ -31,6 +53,56 @@ using conflux::utils::ascii_lower;
 using conflux::utils::url_percent_encoded_size;
 
 namespace detail {
+
+[[nodiscard]] constexpr bool is_registered_host_char(
+	char c) noexcept {
+	return (c >= 'a' && c <= 'z')
+		|| (c >= 'A' && c <= 'Z')
+		|| (c >= '0' && c <= '9')
+		|| std::string_view{"-._~!$&'()*+,;="}.find(c) != std::string_view::npos;
+}
+
+[[nodiscard]] bool is_valid_ip_literal(
+	std::string_view literal) noexcept {
+	if (literal.starts_with('v') || literal.starts_with('V')) {
+		auto const dot = literal.find('.');
+		return dot != std::string_view::npos
+			&& dot > 1
+			&& dot + 1 < literal.size()
+			&& std::ranges::all_of(
+				   literal.substr(1, dot - 1),
+				   [](char c) { return conflux::utils::hex_char_to_int(c) >= 0; })
+			&& std::ranges::all_of(literal.substr(dot + 1), [](char c) {
+				   return is_registered_host_char(c) || c == ':';
+			   });
+	}
+	std::array<char, INET6_ADDRSTRLEN> text{};
+	if (literal.empty() || literal.size() >= text.size()) {
+		return false;
+	}
+	std::ranges::copy(literal, text.data());
+	in6_addr address{};
+	return ::inet_pton(AF_INET6, text.data(), &address) == 1;
+}
+
+template<typename Duration>
+	requires(std::same_as<Duration, std::chrono::milliseconds> || std::same_as<Duration, std::chrono::seconds>)
+[[nodiscard]] std::chrono::steady_clock::time_point http_deadline_after(
+	Duration timeout,
+	std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now()) noexcept {
+	using TP = std::chrono::steady_clock::time_point;
+	auto const upper = std::chrono::duration_cast<Duration>(TP::max().time_since_epoch())
+					 - std::chrono::ceil<Duration>(started.time_since_epoch());
+	auto const lower = std::chrono::duration_cast<Duration>(TP::min().time_since_epoch())
+					 - std::chrono::floor<Duration>(started.time_since_epoch());
+	if (timeout >= upper) {
+		return TP::max();
+	}
+	if (timeout <= lower) {
+		return TP::min();
+	}
+	return started + timeout;
+}
 
 template<typename T>
 void append_decimal(
@@ -153,6 +225,29 @@ public:
 	[[nodiscard]] bool case_insensitive(
 		this Self const &self) noexcept {
 		return self.case_insensitive_;
+	}
+	template<typename Self>
+	[[nodiscard]] std::string_view header_value(
+		this Self const &self,
+		std::string_view name) noexcept {
+		for (auto const &[key, value]: self.data_) {
+			if (ascii_ci_equal(key, name)) {
+				return value;
+			}
+		}
+		return {};
+	}
+	template<typename Self>
+	[[nodiscard]] std::size_t header_count(
+		this Self const &self,
+		std::string_view name) noexcept {
+		std::size_t count{};
+		for (auto const &field: self.data_) {
+			if (ascii_ci_equal(field.first, name)) {
+				++count;
+			}
+		}
+		return count;
 	}
 	// NOLINTNEXTLINE(fuchsia-overloaded-operator)
 	template<typename Self>
@@ -312,13 +407,37 @@ public:
 		}
 		data_.resize(write);
 	}
+
+private:
+	std::size_t erase_matching(
+		std::string_view key,
+		bool case_insensitive) {
+		std::optional<std::string> owned_key;
+		if (!key.empty() && std::ranges::any_of(data_, [&](auto const &field) {
+				auto const aliases = [&](std::string const &text) {
+					auto const less = std::less<char const *>{};
+					return !text.empty()
+						&& !less(key.data(), text.data())
+						&& less(key.data(), text.data() + text.size());
+				};
+				return aliases(field.first) || aliases(field.second);
+			})) {
+			owned_key.emplace(key);
+			key = *owned_key;
+		}
+		return std::erase_if(data_, [&](auto const &field) {
+			return case_insensitive ? ascii_ci_equal(field.first, key) : field.first == key;
+		});
+	}
+
+public:
 	std::size_t erase(
 		std::string_view key) {
-		std::size_t cursor = 0;
-		return erase_if(data_, [&](auto const &pair) {
-			++cursor;
-			return key_eq(std::string_view{pair.first}, key);
-		});
+		return erase_matching(key, case_insensitive_);
+	}
+	std::size_t erase_header(
+		std::string_view name) {
+		return erase_matching(name, true);
 	}
 	void clear() noexcept { data_.clear(); }
 };
@@ -343,6 +462,8 @@ class HttpFieldsView : public HttpFieldsLookupAccessors {
 			delete storage;
 		}
 	}
+
+public:
 	[[nodiscard]] std::string_view store_owned(
 		std::string owned_value) {
 		if (owned_storage_ == nullptr) {
@@ -352,7 +473,6 @@ class HttpFieldsView : public HttpFieldsLookupAccessors {
 		return owned_storage_->values.back();
 	}
 
-public:
 	HttpFieldsView(
 		bool case_insensitive = false)
 		: case_insensitive_(case_insensitive) {}
@@ -382,9 +502,9 @@ public:
 		if (this == &other) {
 			return *this;
 		}
+		data_ = other.data_;
 		retain(other.owned_storage_);
 		release(owned_storage_);
-		data_ = other.data_;
 		owned_storage_ = other.owned_storage_;
 		case_insensitive_ = other.case_insensitive_;
 		return *this;
@@ -409,6 +529,11 @@ public:
 		std::string k,
 		std::string v) {
 		data_.emplace_back(store_owned(std::move(k)), store_owned(std::move(v)));
+	}
+	void emplace_back_owned_name(
+		std::string k,
+		std::string_view v) {
+		data_.emplace_back(store_owned(std::move(k)), v);
 	}
 	void emplace_back_owned_value(
 		std::string_view k,
@@ -451,6 +576,117 @@ template<class Fields, class Pred>
 	return fields.any_value(key, std::forward<Pred>(pred));
 }
 
+[[nodiscard]] bool is_valid_header_name(
+	std::string_view name) noexcept {
+	if (name.empty()) {
+		return false;
+	}
+	for (auto c: name) {
+		auto const u = static_cast<unsigned char>(c);
+		if (u >= 0x80U) {
+			return false;
+		}
+		bool const ok = (c >= '0' && c <= '9')
+					 || (c >= 'a' && c <= 'z')
+					 || (c >= 'A' && c <= 'Z')
+					 || c == '!'
+					 || c == '#'
+					 || c == '$'
+					 || c == '%'
+					 || c == '&'
+					 || c == '\''
+					 || c == '*'
+					 || c == '+'
+					 || c == '-'
+					 || c == '.'
+					 || c == '^'
+					 || c == '_'
+					 || c == '`'
+					 || c == '|'
+					 || c == '~';
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
+[[nodiscard]] bool is_valid_header_value(
+	std::string_view value) noexcept {
+	for (auto c: value) {
+		auto const u = static_cast<unsigned char>(c);
+		if (u < 0x20 && u != '\t') {
+			return false;
+		}
+		if (u == 0x7F) {
+			return false;
+		}
+	}
+	return true;
+}
+
+[[nodiscard]] inline constexpr bool is_valid_cookie_value(
+	std::string_view value) noexcept {
+	if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+		value.remove_prefix(1);
+		value.remove_suffix(1);
+	}
+	for (char const c: value) {
+		auto const byte = static_cast<unsigned char>(c);
+		if (byte < 0x21U || byte > 0x7eU || c == '"' || c == ',' || c == ';' || c == '\\') {
+			return false;
+		}
+	}
+	return true;
+}
+
+[[nodiscard]] std::optional<time_t> parse_http_date(
+	std::string_view value) {
+	if (value.empty() || value.size() >= 64) {
+		return {};
+	}
+	auto const locale = http_time_locale();
+	if (locale == nullptr) {
+		return {};
+	}
+	std::array<char, 64> text{};
+	std::ranges::copy(value, text.data());
+	for (auto const format: {"%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"}) {
+		tm parsed{};
+		auto const end = ::strptime_l(text.data(), format, &parsed, locale);
+		if (end != nullptr && *end == '\0') {
+			if (std::string_view{format}.contains("%y")) {
+				auto const now = ::time(nullptr);
+				tm current{};
+				if (::gmtime_r(&now, &current) == nullptr) {
+					return {};
+				}
+				constexpr int kRfc850FutureYears = 50;
+				auto year = (current.tm_year + kRfc850FutureYears) / 100 * 100 + parsed.tm_year % 100;
+				if (std::tuple{year, parsed.tm_mon, parsed.tm_mday, parsed.tm_hour, parsed.tm_min, parsed.tm_sec}
+					> std::tuple{
+						current.tm_year + kRfc850FutureYears,
+						current.tm_mon,
+						current.tm_mday,
+						current.tm_hour,
+						current.tm_min,
+						current.tm_sec}) {
+					year -= 100;
+				}
+				parsed.tm_year = year;
+			}
+			auto const calendar = std::chrono::year{parsed.tm_year + 1900}
+								/ std::chrono::month{static_cast<unsigned>(parsed.tm_mon + 1)}
+								/ std::chrono::day{static_cast<unsigned>(parsed.tm_mday)};
+			if (!calendar.ok()) {
+				return {};
+			}
+			return ::timegm(&parsed);
+		}
+	}
+	return {};
+}
+
 [[nodiscard]] std::string http_date(
 	time_t epoch) {
 	tm gmt{};
@@ -458,7 +694,9 @@ template<class Fields, class Pred>
 		return "Thu, 01 Jan 1970 00:00:00 GMT";
 	}
 	std::array<char, 32> buf{};
-	std::size_t const n = ::strftime(buf.data(), buf.size(), "%a, %d %b %Y %H:%M:%S GMT", &gmt);
+	auto const locale = http_time_locale();
+	std::size_t const n =
+		locale == nullptr ? 0 : ::strftime_l(buf.data(), buf.size(), "%a, %d %b %Y %H:%M:%S GMT", &gmt, locale);
 	return n != 0 ? std::string{buf.data(), n} : std::string{"Thu, 01 Jan 1970 00:00:00 GMT"};
 }
 
@@ -563,20 +801,23 @@ public:
 	return HeaderTokenView{header_value};
 }
 
-template<std::ranges::input_range Range>
+template<class Range>
+	requires std::ranges::input_range<Range const>
 [[nodiscard]] std::string join_header_tokens(
 	Range const &tokens) {
-	std::size_t total = 0;
-	std::size_t count = 0;
-	for (auto const &token: tokens) {
-		total += std::string_view{token}.size();
-		++count;
-	}
-	if (count > 1) {
-		total += (count - 1) * 2;
-	}
 	std::string out;
-	out.reserve(total);
+	if constexpr (std::ranges::forward_range<Range const>) {
+		std::size_t total = 0;
+		std::size_t count = 0;
+		for (auto const &token: tokens) {
+			total += std::string_view{token}.size();
+			++count;
+		}
+		if (count > 1) {
+			total += (count - 1) * 2;
+		}
+		out.reserve(total);
+	}
 	for (auto const &token: tokens) {
 		if (!out.empty()) {
 			out += ", ";
@@ -716,6 +957,149 @@ public:
 	return HeaderParamView{params};
 }
 
+[[nodiscard]] std::optional<std::string_view> extract_param(
+	std::string_view header,
+	std::string_view name,
+	std::string &decoded_value) {
+	decoded_value.clear();
+	for (auto const parameter: header_params(header)) {
+		if (!parameter.has_value || !ascii_ci_equal(parameter.name, name)) {
+			continue;
+		}
+		auto value = parameter.value;
+		if (!value.starts_with('"')) {
+			return value;
+		}
+		value.remove_prefix(1);
+		for (std::size_t i = 0; i < value.size(); ++i) {
+			if (value[i] == '\\') {
+				if (++i == value.size()) {
+					return {};
+				}
+			} else if (value[i] == '"') {
+				if (i + 1 != value.size()) {
+					return {};
+				}
+				value = value.substr(0, i);
+				if (value.find('\\') == std::string_view::npos) {
+					return value;
+				}
+				decoded_value.reserve(value.size());
+				for (std::size_t j = 0; j < value.size(); ++j) {
+					if (value[j] == '\\') {
+						++j;
+					}
+					decoded_value += value[j];
+				}
+				return decoded_value;
+			}
+		}
+		return {};
+	}
+	return {};
+}
+
+namespace detail {
+
+[[nodiscard]] bool valid_multipart_boundary(
+	std::string_view boundary) noexcept {
+	return !boundary.empty()
+		&& boundary.size() <= 70
+		&& boundary.back() != ' '
+		&& std::ranges::all_of(boundary, [](char c) {
+			   return (c >= 'a' && c <= 'z')
+				   || (c >= 'A' && c <= 'Z')
+				   || (c >= '0' && c <= '9')
+				   || std::string_view{"'()+_,-./:=? "}.find(c) != std::string_view::npos;
+		   });
+}
+
+struct MultipartBoundarySuffix {
+	std::size_t consumed{};
+	bool final{};
+};
+inline constexpr std::size_t kMaxMultipartBoundaryPadding = 1024;
+[[nodiscard]] std::optional<MultipartBoundarySuffix> parse_multipart_boundary_suffix(
+	std::string_view suffix,
+	bool eof,
+	bool &incomplete,
+	bool &excessive_padding,
+	bool allow_lf = false) noexcept {
+	incomplete = false;
+	excessive_padding = false;
+	bool const final = suffix.starts_with("--");
+	if (!final && suffix.starts_with('-') && suffix.size() == 1 && !eof) {
+		incomplete = true;
+		return {};
+	}
+	std::size_t pos = final ? 2 : 0;
+	auto const padding_start = pos;
+	while (pos < suffix.size() && (suffix[pos] == ' ' || suffix[pos] == '\t')) {
+		if (pos - padding_start == kMaxMultipartBoundaryPadding) {
+			excessive_padding = true;
+			return {};
+		}
+		++pos;
+	}
+	if (pos == suffix.size()) {
+		if (final && eof) {
+			return MultipartBoundarySuffix{.consumed = pos, .final = true};
+		}
+		incomplete = !eof;
+		return {};
+	}
+	if (suffix.substr(pos, 2) == "\r\n") {
+		return MultipartBoundarySuffix{.consumed = pos + 2, .final = final};
+	}
+	if (allow_lf && suffix[pos] == '\n') {
+		return MultipartBoundarySuffix{.consumed = pos + 1, .final = final};
+	}
+	incomplete = !eof && suffix[pos] == '\r' && pos + 1 == suffix.size();
+	return {};
+}
+[[nodiscard]] bool valid_form_data_disposition(
+	std::string_view disposition) noexcept {
+	auto const semi = disposition.find(';');
+	if (semi == std::string_view::npos
+		|| !ascii_ci_equal(conflux::utils::trim(disposition.substr(0, semi)), "form-data")) {
+		return false;
+	}
+	std::size_t names{};
+	std::size_t filenames{};
+	for (auto const parameter: header_params(disposition.substr(semi + 1))) {
+		if (!is_valid_header_name(parameter.name) || !parameter.has_value || parameter.value.empty()) {
+			return false;
+		}
+		if (parameter.value.starts_with('"')) {
+			bool closed{};
+			for (std::size_t i = 1; i < parameter.value.size(); ++i) {
+				if (parameter.value[i] == '\\') {
+					if (++i == parameter.value.size()) {
+						return false;
+					}
+				} else if (parameter.value[i] == '"') {
+					closed = i + 1 == parameter.value.size();
+					break;
+				}
+			}
+			if (!closed) {
+				return false;
+			}
+		} else if (!is_valid_header_name(parameter.value)) {
+			return false;
+		}
+		if (ascii_ci_equal(parameter.name, "name") && ++names != 1) {
+			return false;
+		}
+		if (ascii_ci_equal(parameter.name, "filename") && ++filenames != 1) {
+			return false;
+		}
+	}
+	return names == 1;
+}
+
+} // namespace detail
+
 struct HeaderItem {
 	std::string_view name{};
 	std::string_view value{};
@@ -727,16 +1111,21 @@ class HeaderItemView {
 	std::string_view header_{};
 
 	class Iterator {
-		HeaderTokenView::Iterator it_{};
-		HeaderTokenView::Iterator end_{};
+		std::string_view header_{};
+		std::size_t pos_{};
+		std::size_t next_comma_{std::string_view::npos};
 		HeaderItem item_{};
+		bool done_{true};
 
 		constexpr void read_current() noexcept {
-			if (it_ == end_) {
+			if (done_) {
 				item_ = {};
 				return;
 			}
-			auto const token = *it_;
+			next_comma_ = find_unquoted_header_delim(header_, ',', pos_);
+			auto const token = conflux::utils::trim(
+				next_comma_ == std::string_view::npos ? header_.substr(pos_) :
+														header_.substr(pos_, next_comma_ - pos_));
 			auto const semi = find_unquoted_header_delim(token, ';');
 			auto const first = conflux::utils::trim(semi == std::string_view::npos ? token : token.substr(0, semi));
 			auto const eq = find_unquoted_header_delim(first, '=');
@@ -764,17 +1153,22 @@ class HeaderItemView {
 		constexpr Iterator() = default;
 		explicit constexpr Iterator(
 			std::string_view header)
-			: it_{header_tokens(header).begin()}
-			, end_{header_tokens(header).end()} {
+			: header_{header}
+			, done_{false} {
 			read_current();
 		}
 
 		[[nodiscard]] constexpr HeaderItem operator *() const noexcept { return item_; }
 		constexpr Iterator &operator ++() noexcept {
-			if (it_ != end_) {
-				++it_;
-				read_current();
+			if (done_) {
+				return *this;
 			}
+			if (next_comma_ == std::string_view::npos) {
+				done_ = true;
+			} else {
+				pos_ = next_comma_ + 1;
+			}
+			read_current();
 			return *this;
 		}
 		constexpr void operator ++(
@@ -784,7 +1178,11 @@ class HeaderItemView {
 		[[nodiscard]] friend constexpr bool operator ==(
 			Iterator const &lhs,
 			Iterator const &rhs) noexcept {
-			return lhs.it_ == rhs.it_;
+			return lhs.done_ == rhs.done_
+				&& (lhs.done_
+					|| (lhs.header_.data() == rhs.header_.data()
+						&& lhs.header_.size() == rhs.header_.size()
+						&& lhs.pos_ == rhs.pos_));
 		}
 	};
 
@@ -804,12 +1202,26 @@ public:
 
 [[nodiscard]] inline std::optional<float> parse_http_q(
 	HeaderParamView params) noexcept {
+	constexpr std::size_t kMaxFractionDigits = 3;
 	for (auto const param: params) {
 		if (!param.has_value || !ascii_ci_equal(param.name, "q")) {
 			continue;
 		}
 		float q = 1.0F;
 		auto const value = conflux::utils::trim(param.value);
+		if (value.empty() || value.size() > 2 + kMaxFractionDigits || (value.front() != '0' && value.front() != '1')) {
+			return std::nullopt;
+		}
+		if (value.size() > 1) {
+			if (value[1] != '.') {
+				return std::nullopt;
+			}
+			for (char const c: value.substr(2)) {
+				if (c < '0' || c > '9' || (value.front() == '1' && c != '0')) {
+					return std::nullopt;
+				}
+			}
+		}
 		auto const [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), q);
 		if (ec == std::errc{} && ptr == value.data() + value.size()) {
 			return q;
@@ -829,6 +1241,7 @@ struct AcceptEncodingQs {
 	float gzip{-1.0F};
 	float zstd{-1.0F};
 	float wildcard{-1.0F};
+	float identity{-1.0F};
 };
 
 [[nodiscard]] constexpr float merged_accept_encoding_q(
@@ -849,9 +1262,20 @@ struct AcceptEncodingQs {
 	AcceptEncodingMerge merge = AcceptEncodingMerge::max) noexcept {
 	AcceptEncodingQs qs{};
 	for (auto const item: header_items(header)) {
-		float const q = parse_http_q(item.params).value_or(1.0F);
+		float q = 1.0F;
+		for (auto const param: item.params) {
+			if (ascii_ci_equal(param.name, "q")) {
+				q = parse_http_q(item.params).value_or(0.0F);
+				if (!std::isfinite(q) || q < 0.0F || q > 1.0F) {
+					q = 0.0F;
+				}
+				break;
+			}
+		}
 		if (item.name == "*") {
 			qs.wildcard = merged_accept_encoding_q(qs.wildcard, q, merge);
+		} else if (ascii_ci_equal(item.name, "identity")) {
+			qs.identity = merged_accept_encoding_q(qs.identity, q, merge);
 		} else if (ascii_ci_equal(item.name, "br")) {
 			qs.br = merged_accept_encoding_q(qs.br, q, merge);
 		} else if (ascii_ci_equal(item.name, "gzip")) {
@@ -930,24 +1354,6 @@ struct HttpTimeouts {
 	std::chrono::milliseconds between_bytes{30000};
 };
 
-namespace detail {
-
-[[nodiscard]] constexpr HttpTimeouts effective_http_timeouts(
-	HttpTimeouts request,
-	HttpTimeouts defaults) noexcept {
-	constexpr HttpTimeouts built_in{};
-	return HttpTimeouts{
-		.resolve = request.resolve != built_in.resolve ? request.resolve : defaults.resolve,
-		.connect = request.connect != built_in.connect ? request.connect : defaults.connect,
-		.tls = request.tls != built_in.tls ? request.tls : defaults.tls,
-		.write = request.write != built_in.write ? request.write : defaults.write,
-		.first_byte = request.first_byte != built_in.first_byte ? request.first_byte : defaults.first_byte,
-		.between_bytes =
-			request.between_bytes != built_in.between_bytes ? request.between_bytes : defaults.between_bytes,
-	};
-}
-
-} // namespace detail
 // ─── telemetry ───────────────────────────────────────────────────────────────
 
 struct HttpTelemetry {
@@ -974,6 +1380,7 @@ struct PathQueryView {
 	std::string_view path{}; // without '?' and query
 	std::string_view query{}; // without leading '?'
 	std::string_view query_suffix{}; // including leading '?', empty when absent
+	[[nodiscard]] constexpr bool has_query() const noexcept { return !query_suffix.empty() || !query.empty(); }
 };
 
 [[nodiscard]] constexpr PathQueryView split_path_query(
@@ -992,11 +1399,11 @@ struct PathQueryView {
 
 [[nodiscard]] constexpr std::string_view origin_form_path_from_target(
 	std::string_view target_without_query) noexcept {
-	if (target_without_query.starts_with("https://")) {
+	if (ascii_ci_equal(target_without_query.substr(0, 8), "https://")) {
 		auto const slash = target_without_query.find('/', 8);
 		return (slash != std::string_view::npos) ? target_without_query.substr(slash) : std::string_view{"/"};
 	}
-	if (target_without_query.starts_with("http://")) {
+	if (ascii_ci_equal(target_without_query.substr(0, 7), "http://")) {
 		auto const slash = target_without_query.find('/', 7);
 		return (slash != std::string_view::npos) ? target_without_query.substr(slash) : std::string_view{"/"};
 	}
@@ -1088,14 +1495,16 @@ struct Url {
 	std::uint16_t port{80};
 	std::string path{"/"};
 	std::string query{}; // raw, without leading '?'
+	bool query_present{false};
 
 	[[nodiscard]] static std::expected<Url, UrlError> parse(std::string_view input);
+	[[nodiscard]] bool has_query() const noexcept { return query_present || !query.empty(); }
 	[[nodiscard]] bool uses_default_port() const noexcept {
 		return (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
 	}
 	[[nodiscard]] std::size_t origin_form_target_size() const noexcept {
 		std::size_t n = path.empty() ? 1 : path.size();
-		if (!query.empty()) {
+		if (has_query()) {
 			n += 1 + query.size();
 		}
 		return n;
@@ -1107,7 +1516,7 @@ struct Url {
 		} else {
 			out += path;
 		}
-		if (!query.empty()) {
+		if (has_query()) {
 			out += '?';
 			out += query;
 		}
@@ -1161,7 +1570,7 @@ struct Url {
 			out += '/';
 		}
 		out += path;
-		if (!query.empty()) {
+		if (has_query()) {
 			out += '?';
 			out += query;
 		}
@@ -1202,6 +1611,7 @@ struct Url {
 		append_url_percent_encoded(query, name);
 		query += '=';
 		append_url_percent_encoded(query, value);
+		query_present = true;
 	}
 };
 std::expected<Url, UrlError> Url::parse(
@@ -1243,13 +1653,55 @@ std::expected<Url, UrlError> Url::parse(
 
 	auto const authority_parts = split_authority_host_port(authority);
 	if (authority_parts.invalid_bracket) {
-		return std::unexpected(UrlError{UrlErrorKind::missing_host, "unterminated IPv6 literal"});
+		return std::unexpected(UrlError{UrlErrorKind::invalid_host, "unterminated IP literal"});
 	}
 	if (authority_parts.invalid_suffix) {
 		return std::unexpected(UrlError{UrlErrorKind::invalid_port, "std::unexpected character after ']'"});
 	}
 	url.host = std::string{authority_parts.host};
-	if (authority_parts.has_port) {
+	if (url.host.empty()) {
+		return std::unexpected(UrlError{UrlErrorKind::missing_host, "empty host"});
+	}
+	if (authority_parts.bracketed_ipv6) {
+		if (!detail::is_valid_ip_literal(std::string_view{url.host}.substr(1, url.host.size() - 2))) {
+			return std::unexpected(UrlError{UrlErrorKind::invalid_host, "invalid IP literal"});
+		}
+	} else {
+		std::size_t host_size = 0;
+		for (std::size_t i = 0; i < url.host.size(); ++i) {
+			auto c = static_cast<unsigned char>(url.host[i]);
+			if (c == '%') {
+				if (i + 2 >= url.host.size()) {
+					return std::unexpected(UrlError{UrlErrorKind::invalid_host, "invalid encoded host"});
+				}
+				auto const hi = conflux::utils::hex_char_to_int(url.host[i + 1]);
+				auto const lo = conflux::utils::hex_char_to_int(url.host[i + 2]);
+				if (hi < 0 || lo < 0) {
+					return std::unexpected(UrlError{UrlErrorKind::invalid_host, "invalid host escape"});
+				}
+				c = static_cast<unsigned char>(hi * 16 + lo);
+				i += 2;
+			}
+			if (c >= 0x80U) {
+				return std::unexpected(
+					UrlError{UrlErrorKind::invalid_host, "non-ASCII host unsupported; use an ASCII ACE name"});
+			}
+			if (c <= 0x20U || c == 0x7FU) {
+				return std::unexpected(UrlError{UrlErrorKind::invalid_host, "host contains control or space bytes"});
+			}
+			if (!detail::is_registered_host_char(static_cast<char>(c))) {
+				return std::unexpected(UrlError{UrlErrorKind::invalid_host, "invalid registered host name"});
+			}
+			if (host_size != i) {
+				url.host[host_size] = static_cast<char>(c);
+			}
+			++host_size;
+		}
+		if (host_size != url.host.size()) {
+			url.host.resize(host_size);
+		}
+	}
+	if (authority_parts.has_port && !authority_parts.port.empty()) {
 		auto const port_sv = authority_parts.port;
 		std::uint16_t p = 0;
 		auto const [ptr, ec] = std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), p);
@@ -1257,17 +1709,6 @@ std::expected<Url, UrlError> Url::parse(
 			return std::unexpected(UrlError{UrlErrorKind::invalid_port, std::format("invalid port '{}'", port_sv)});
 		}
 		url.port = p;
-	}
-
-	if (url.host.empty()) {
-		return std::unexpected(UrlError{UrlErrorKind::missing_host, "empty host"});
-	}
-	auto const has_host_control = std::ranges::any_of(url.host, [](char c) noexcept {
-		auto const uc = static_cast<unsigned char>(c);
-		return uc <= 0x20U || uc == 0x7FU;
-	});
-	if (has_host_control) {
-		return std::unexpected(UrlError{UrlErrorKind::invalid_host, "host contains control or space bytes"});
 	}
 
 	if (authority_end == std::string_view::npos) {
@@ -1279,6 +1720,7 @@ std::expected<Url, UrlError> Url::parse(
 			url.path = "/";
 		}
 		url.query = std::string{path_query.query};
+		url.query_present = path_query.has_query();
 	}
 	auto const bad_target_byte = [](char c) noexcept {
 		auto const uc = static_cast<unsigned char>(c);
@@ -1296,9 +1738,10 @@ std::expected<Url, UrlError> Url::parse(
 	std::string_view rhs) noexcept {
 	return ascii_ci_equal(lhs, rhs);
 }
-constexpr std::array<std::string_view, 9> kHopByHopHeaders{
+constexpr std::array<std::string_view, 10> kHopByHopHeaders{
 	"connection",
 	"keep-alive",
+	"proxy-connection",
 	"proxy-authenticate",
 	"proxy-authorization",
 	"te",
@@ -1335,36 +1778,14 @@ constexpr std::array<std::string_view, 9> kHopByHopHeaders{
 [[nodiscard]] bool is_valid_authority(
 	std::string_view authority) noexcept {
 	auto const parts = split_authority_host_port(authority);
-	if (parts.invalid_bracket || parts.invalid_suffix || !std::ranges::all_of(parts.port, [](char c) {
-			return c >= '0' && c <= '9';
-		})) {
+	if (parts.host.empty()
+		|| parts.invalid_bracket
+		|| parts.invalid_suffix
+		|| !std::ranges::all_of(parts.port, [](char c) { return c >= '0' && c <= '9'; })) {
 		return false;
 	}
-	auto valid_name_char = [](char c) noexcept {
-		return (c >= 'a' && c <= 'z')
-			|| (c >= 'A' && c <= 'Z')
-			|| (c >= '0' && c <= '9')
-			|| std::string_view{"-._~!$&'()*+,;="}.find(c) != std::string_view::npos;
-	};
 	if (parts.bracketed_ipv6) {
-		auto const literal = parts.host.substr(1, parts.host.size() - 2);
-		if (literal.starts_with('v') || literal.starts_with('V')) {
-			auto const dot = literal.find('.');
-			return dot != std::string_view::npos
-				&& dot > 1
-				&& dot + 1 < literal.size()
-				&& std::ranges::all_of(
-					   literal.substr(1, dot - 1),
-					   [](char c) { return conflux::utils::hex_char_to_int(c) >= 0; })
-				&& std::ranges::all_of(literal.substr(dot + 1), [&](char c) { return valid_name_char(c) || c == ':'; });
-		}
-		std::array<char, INET6_ADDRSTRLEN> text{};
-		if (literal.empty() || literal.size() >= text.size()) {
-			return false;
-		}
-		std::ranges::copy(literal, text.data());
-		in6_addr address{};
-		return ::inet_pton(AF_INET6, text.data(), &address) == 1;
+		return detail::is_valid_ip_literal(parts.host.substr(1, parts.host.size() - 2));
 	}
 	for (std::size_t i = 0; i < parts.host.size(); ++i) {
 		auto const c = parts.host[i];
@@ -1373,13 +1794,153 @@ constexpr std::array<std::string_view, 9> kHopByHopHeaders{
 			&& conflux::utils::hex_char_to_int(parts.host[i + 1]) >= 0
 			&& conflux::utils::hex_char_to_int(parts.host[i + 2]) >= 0) {
 			i += 2;
-		} else if (!valid_name_char(c)) {
+		} else if (!detail::is_registered_host_char(c)) {
 			return false;
 		}
 	}
 	return true;
 }
 
+namespace detail {
+
+[[nodiscard]] std::string remove_url_dot_segments(
+	std::string_view path) {
+	std::string out;
+	out.reserve(path.size());
+	while (!path.empty()) {
+		if (path.starts_with("../")) {
+			path.remove_prefix(3);
+		} else if (path.starts_with("./")) {
+			path.remove_prefix(2);
+		} else if (path.starts_with("/./")) {
+			path.remove_prefix(2);
+		} else if (path == "/.") {
+			path = "/";
+		} else if (path.starts_with("/../") || path == "/..") {
+			path = path == "/.." ? std::string_view{"/"} : path.substr(3);
+			auto const slash = out.rfind('/');
+			out.resize(slash == std::string::npos ? 0 : slash);
+		} else if (path == "." || path == "..") {
+			path = {};
+		} else {
+			auto const end = path.find('/', path.front() == '/' ? 1 : 0);
+			out += path.substr(0, end);
+			path = end == std::string_view::npos ? std::string_view{} : path.substr(end);
+		}
+	}
+	return out;
+}
+
+}
+
+[[nodiscard]] std::optional<Url> resolve_url_reference(
+	Url const &base,
+	std::string_view location) {
+	if (location.empty() || std::ranges::any_of(location, [](unsigned char ch) { return ch <= 0x20 || ch == 0x7f; })) {
+		return std::nullopt;
+	}
+	std::string loc{location};
+	auto const frag = loc.find('#');
+	if (frag != std::string::npos) {
+		loc.erase(frag);
+	}
+	if (loc.empty()) {
+		return base;
+	}
+	if (loc.starts_with("//")) {
+		std::string abs_url;
+		abs_url.reserve(base.scheme.size() + 1 + loc.size());
+		abs_url += base.scheme;
+		abs_url += ':';
+		abs_url += loc;
+		auto abs = Url::parse(abs_url);
+		if (abs) {
+			abs->path = detail::remove_url_dot_segments(abs->path);
+		}
+		return abs ? std::optional<Url>{std::move(*abs)} : std::nullopt;
+	}
+	auto const colon = loc.find(':');
+	auto const first_separator = loc.find_first_of("/?");
+	if (colon != std::string::npos && (first_separator == std::string::npos || colon < first_separator)) {
+		auto abs = Url::parse(loc);
+		if (abs) {
+			abs->path = detail::remove_url_dot_segments(abs->path);
+		}
+		return abs ? std::optional<Url>{std::move(*abs)} : std::nullopt;
+	}
+	Url next = base;
+	auto const q = loc.find('?');
+	if (q != std::string::npos) {
+		next.query = loc.substr(q + 1);
+		next.query_present = true;
+		loc.erase(q);
+		if (loc.empty()) {
+			return next;
+		}
+	} else {
+		next.query.clear();
+		next.query_present = false;
+	}
+	if (loc.starts_with('/')) {
+		next.path = detail::remove_url_dot_segments(loc);
+		return next;
+	}
+	std::string_view const base_path = next.path.empty() ? std::string_view{"/"} : std::string_view{next.path};
+	auto const slash = base_path.rfind('/');
+	if (slash == std::string_view::npos) {
+		next.path.clear();
+		next.path.reserve(1 + loc.size());
+		next.path.push_back('/');
+		next.path += loc;
+	} else {
+		std::string new_path;
+		new_path.reserve(slash + 1 + loc.size());
+		new_path.append(base_path.data(), slash + 1);
+		new_path += loc;
+		next.path = std::move(new_path);
+	}
+	next.path = detail::remove_url_dot_segments(next.path);
+	return next;
+}
+
+template<class Fields>
+[[nodiscard]] std::string_view combined_http_field(
+	Fields const &headers,
+	std::string_view name,
+	std::string &combined) {
+	combined.clear();
+	std::string_view first;
+	bool seen = false;
+	for (auto const &[key, value]: headers) {
+		if (!ascii_iequals(key, name)) {
+			continue;
+		}
+		if (!seen) {
+			first = value;
+			seen = true;
+		} else {
+			if (combined.empty()) {
+				combined = first;
+			}
+			combined += ',';
+			combined += value;
+		}
+	}
+	return combined.empty() ? first : std::string_view{combined};
+}
+
+bool cache_control_has_directive(
+	std::string_view cc,
+	std::string_view directive) {
+	return std::ranges::any_of(conflux::http::header_items(cc), [&](conflux::http::HeaderItem item) {
+		if (conflux::http::ascii_iequals(item.name, directive)) {
+			return true;
+		}
+		return std::ranges::any_of(item.params, [&](conflux::http::HeaderParam param) {
+			return conflux::http::ascii_iequals(param.name, directive);
+		});
+	});
+}
 [[nodiscard]] bool entity_tag_matches(
 	std::string_view condition,
 	std::string_view etag,
@@ -1387,6 +1948,9 @@ constexpr std::array<std::string_view, 9> kHopByHopHeaders{
 	condition = conflux::utils::trim(condition);
 	if (condition == "*") {
 		return true;
+	}
+	if (!weak && etag.starts_with("W/")) {
+		return false;
 	}
 	if (weak && etag.starts_with("W/")) {
 		etag.remove_prefix(2);
@@ -1427,8 +1991,8 @@ template<class Fields>
 	if (!multiple) {
 		return header_token_contains(connection, name);
 	}
-	return any_header_value(fields, "connection", [&](std::string_view options) {
-		return header_token_contains(options, name);
+	return std::ranges::any_of(fields, [&](auto const &field) {
+		return ascii_iequals(field.first, "connection") && header_token_contains(field.second, name);
 	});
 }
 

@@ -123,6 +123,158 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"SSE overflow policies retain queued events when rejecting oversized frames",
+	"[sse][http.pressure]") {
+	constexpr auto queued_frame = std::string_view{"data: old\n\n"};
+	constexpr auto replacement_frame = std::string_view{"data: new\n\n"};
+	constexpr auto oversized_frame = std::string_view{"data: oversized\n\n"};
+	struct Scenario {
+		conflux::http::SseOverflowPolicy policy;
+		std::string_view incoming_frame;
+		std::string_view expected_frame;
+		bool incoming_enqueued;
+		std::uint64_t dropped_newest;
+		std::uint64_t dropped_oldest;
+	};
+	constexpr std::array scenarios{
+		Scenario{
+				 .policy = conflux::http::SseOverflowPolicy::DropOldest,
+				 .incoming_frame = oversized_frame,
+				 .expected_frame = queued_frame,
+				 .incoming_enqueued = false,
+				 .dropped_newest = 1,
+				 .dropped_oldest = 0},
+		Scenario{
+				 .policy = conflux::http::SseOverflowPolicy::DropNewest,
+				 .incoming_frame = oversized_frame,
+				 .expected_frame = queued_frame,
+				 .incoming_enqueued = false,
+				 .dropped_newest = 1,
+				 .dropped_oldest = 0},
+		Scenario{
+				 .policy = conflux::http::SseOverflowPolicy::DropOldest,
+				 .incoming_frame = replacement_frame,
+				 .expected_frame = replacement_frame,
+				 .incoming_enqueued = true,
+				 .dropped_newest = 0,
+				 .dropped_oldest = 1},
+		Scenario{
+				 .policy = conflux::http::SseOverflowPolicy::DropNewest,
+				 .incoming_frame = replacement_frame,
+				 .expected_frame = queued_frame,
+				 .incoming_enqueued = false,
+				 .dropped_newest = 1,
+				 .dropped_oldest = 0}
+    };
+	struct SendState {
+		std::atomic<bool> initial_enqueued{};
+		std::atomic<bool> incoming_enqueued{};
+	};
+	for (auto const &scenario: scenarios) {
+		CAPTURE(scenario.policy, scenario.incoming_frame);
+		auto channel = std::make_shared<conflux::http::SseChannel>(queued_frame.size(), scenario.policy);
+		auto state = std::make_shared<SendState>();
+		auto cfg = mw_config();
+		cfg.request_timeout_ms = 0;
+		cfg.tls_sniff_timeout_ms = 0;
+		conflux::http::Router router;
+		router.get("/events", [channel, state, queued_frame, scenario](conflux::http::RequestView const &) {
+			state->initial_enqueued.store(channel->send_view(queued_frame));
+			state->incoming_enqueued.store(channel->send_view(scenario.incoming_frame));
+			channel->close();
+			return conflux::http::Response::sse(channel);
+		});
+		ScopedTestServer server{cfg, std::move(router)};
+		LocalTcpClient client{server.port()};
+		client.set_recv_timeout(std::chrono::seconds{5});
+		REQUIRE(client.send("GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n") > 0);
+		auto const response = read_until_close_with_state(client.fd());
+		REQUIRE(response.end == SocketReadEnd::eof);
+		REQUIRE(response.bytes.starts_with("HTTP/1.1 200 OK\r\n"));
+		CHECK(response.bytes.find("Content-Type: text/event-stream\r\n") != std::string::npos);
+		CHECK(
+			response_body(response.bytes)
+			== std::format("{:x}\r\n{}\r\n0\r\n\r\n", scenario.expected_frame.size(), scenario.expected_frame));
+		CHECK(state->initial_enqueued.load());
+		CHECK(state->incoming_enqueued.load() == scenario.incoming_enqueued);
+		CHECK(channel->dropped_count() == 1);
+		auto const metrics = channel->pressure_metrics();
+		CHECK(metrics.dropped_newest == scenario.dropped_newest);
+		CHECK(metrics.dropped_oldest == scenario.dropped_oldest);
+		CHECK(metrics.disconnected_for_pressure == 0);
+	}
+}
+
+TEST_CASE(
+	"throwing SSE handlers close their streams and report the original exception",
+	"[sse][http.lifecycle]") {
+	struct FailureState {
+		std::atomic<unsigned> closes{};
+		std::atomic<unsigned> exceptions{};
+		std::atomic<bool> original_exception{};
+		std::atomic<bool> event_enqueued{};
+	};
+	for (bool const emit_event: {false, true}) {
+		CAPTURE(emit_event);
+		auto state = std::make_shared<FailureState>();
+		WorkPoolOptions pool_options{.threads = 1};
+		pool_options.raw_exception_sink = [state](std::exception_ptr error) {
+			try {
+				std::rethrow_exception(error);
+			} catch (std::runtime_error const &exception) {
+				state->original_exception.store(std::string_view{exception.what()} == "SSE handler failure");
+			} catch (...) { state->original_exception.store(false); }
+			state->exceptions.fetch_add(1);
+		};
+		auto pool = std::make_shared<WorkPool>(std::move(pool_options));
+		auto cfg = mw_config();
+		cfg.request_timeout_ms = 0;
+		cfg.tls_sniff_timeout_ms = 0;
+		conflux::http::Router router;
+		router.set_work_pool(pool);
+		router.sse(
+			"/events",
+			[state, emit_event](
+				conflux::http::RequestView const &,
+				std::shared_ptr<conflux::http::SseChannel> const &channel) {
+				channel->on_close([state] { state->closes.fetch_add(1); });
+				if (emit_event) {
+					state->event_enqueued.store(channel->send_event("message", "before failure"));
+				}
+				throw std::runtime_error{"SSE handler failure"};
+			});
+		router.get("/healthy", [](conflux::http::RequestView const &) {
+			return conflux::http::Response::text("healthy");
+		});
+		ScopedTestServer server{cfg, std::move(router)};
+		LocalTcpClient client{server.port()};
+		client.set_recv_timeout(std::chrono::seconds{5});
+		REQUIRE(client.send("GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n") > 0);
+		auto const response = read_until_close_with_state(client.fd());
+		REQUIRE(response.end == SocketReadEnd::eof);
+		REQUIRE(response.bytes.starts_with("HTTP/1.1 200 OK\r\n"));
+		CHECK(response.bytes.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
+		auto const body = response_body(response.bytes);
+		REQUIRE(body.ends_with("0\r\n\r\n"));
+		if (emit_event) {
+			CHECK(state->event_enqueued.load());
+			CHECK(body == "25\r\nevent: message\ndata: before failure\n\n\r\n0\r\n\r\n");
+		} else {
+			CHECK(body == "0\r\n\r\n");
+		}
+		REQUIRE(wait_until([&] { return state->exceptions.load() == 1; }));
+		CHECK(state->original_exception.load());
+		CHECK(state->closes.load() == 1);
+		auto const healthy = http_get_on(server.port(), "/healthy");
+		CHECK(healthy.starts_with("HTTP/1.1 200 OK\r\n"));
+		CHECK(response_body(healthy) == "healthy");
+		server.stop();
+		CHECK(state->closes.load() == 1);
+		CHECK(state->exceptions.load() == 1);
+	}
+}
+
+TEST_CASE(
 	"WebSocket upgrade performs handshake, echoes text frames, closes cleanly") {
 	auto cfg = mw_config();
 	cfg.defer_taskrun = true;

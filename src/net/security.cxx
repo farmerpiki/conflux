@@ -41,31 +41,35 @@ Router::Middleware security_headers_middleware(
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		auto resp = next(req);
+		auto set_header = [&resp](std::string_view name, auto &&value) {
+			auto const _ = resp.headers.erase_header(name);
+			resp.headers.append(std::string{name}, std::forward<decltype(value)>(value));
+		};
 
 		if (opts.hsts_max_age > 0 && (!opts.hsts_only_on_tls || req.is_tls)) {
 			auto hsts = std::format("max-age={}", opts.hsts_max_age);
 			if (opts.hsts_include_subdomains) {
 				hsts += "; includeSubDomains";
 			}
-			resp.headers["Strict-Transport-Security"] = std::move(hsts);
+			set_header("Strict-Transport-Security", std::move(hsts));
 		}
 		if (!opts.frame_options.empty()) {
-			resp.headers["X-Frame-Options"] = opts.frame_options;
+			set_header("X-Frame-Options", opts.frame_options);
 		}
 		if (opts.nosniff) {
-			resp.headers["X-Content-Type-Options"] = "nosniff";
+			set_header("X-Content-Type-Options", "nosniff");
 		}
 		if (!opts.xss_protection.empty()) {
-			resp.headers["X-XSS-Protection"] = opts.xss_protection;
+			set_header("X-XSS-Protection", opts.xss_protection);
 		}
 		if (!opts.referrer_policy.empty()) {
-			resp.headers["Referrer-Policy"] = opts.referrer_policy;
+			set_header("Referrer-Policy", opts.referrer_policy);
 		}
 		if (!opts.permissions_policy.empty()) {
-			resp.headers["Permissions-Policy"] = opts.permissions_policy;
+			set_header("Permissions-Policy", opts.permissions_policy);
 		}
 		if (!opts.csp.empty()) {
-			resp.headers["Content-Security-Policy"] = opts.csp;
+			set_header("Content-Security-Policy", opts.csp);
 		}
 		return resp;
 	};

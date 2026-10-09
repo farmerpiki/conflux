@@ -2,6 +2,7 @@
 
 import std;
 import conflux.http;
+import conflux.net.router;
 import conflux.json;
 import conflux.json.boundary;
 import conflux.work;
@@ -578,7 +579,7 @@ TEST_CASE(
 
 	auto missing = http::router(app).dispatch(req);
 	CHECK(missing.status == kHttpUnauthorized);
-	CHECK(missing.headers["WWW-Authenticate"] == "Basic");
+	CHECK(missing.headers["WWW-Authenticate"] == "Basic realm=\"Restricted\"");
 
 	req.headers["authorization"] = "Basic YWxpY2U6czNjcmV0";
 	auto ok = http::router(app).dispatch(req);
@@ -1412,4 +1413,53 @@ TEST_CASE(
 	REQUIRE(routes.size() == 1);
 	REQUIRE(routes[0].extractors.size() == 1);
 	CHECK(routes[0].extractors[0] == "Multipart");
+}
+
+TEST_CASE(
+	"http facade: multipart header byte limits exclude fragmented terminating delimiters",
+	"[http.facade][multipart]") {
+	constexpr std::string_view kHeaders = "Content-Disposition: form-data; name=\"x\"";
+	constexpr std::string_view kTerminator = "\r\n\r\n";
+	for (auto const limit:
+		 std::array<std::size_t, 4>{0, kHeaders.size() - 1, kHeaders.size(), std::numeric_limits<std::size_t>::max()}) {
+		for (std::size_t split = 0; split <= kTerminator.size(); ++split) {
+			CAPTURE(limit, split);
+			http::Router router;
+			router.add_upload_context_with_timeout(
+				"POST",
+				"/multipart",
+				nullptr,
+				[limit](http::RequestView request, http::RequestContext const &context)
+					-> conflux::work::Task<http::Response> {
+					http::MultipartUpload upload{
+						context.upload_body,
+						request.headers["content-type"],
+						{.max_part_header_bytes = limit}};
+					auto discarded = co_await upload.discard();
+					co_return discarded ? http::Response::text("done") : http::upload_error_response(discarded.error());
+				});
+			auto first = std::string{"--b\r\n"} + std::string{kHeaders} + std::string{kTerminator.substr(0, split)};
+			auto last = std::string{kTerminator.substr(split)} + "body\r\n--b--\r\n";
+			auto input = std::make_shared<http::detail::UploadBodyState>(first.size() + last.size());
+			REQUIRE(input->push(std::move(first)));
+			REQUIRE(input->push(std::move(last)));
+			input->finish();
+			http::OwnedRequest request;
+			request.method = "POST";
+			request.path = "/multipart";
+			request.headers.set("content-type", "multipart/form-data; boundary=b");
+			auto response = router.dispatch_context(request, http::RequestContext{.upload_body = std::move(input)});
+			REQUIRE(response);
+			REQUIRE(response->is_deferred());
+			auto ready = response->deferred_response_ptr()->take_ready();
+			REQUIRE(ready);
+			if (limit < kHeaders.size()) {
+				CHECK(ready->status == http::kHttpBadRequest);
+				CHECK(ready->text_body().contains("multipart part headers exceed byte limit"));
+			} else {
+				CHECK(ready->status == http::kHttpOk);
+				CHECK(ready->text_body() == "done");
+			}
+		}
+	}
 }

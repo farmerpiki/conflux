@@ -92,11 +92,15 @@ std::expected<std::optional<std::int64_t>, std::string> jwt_numeric_date_claim(
 	conflux::json::ObjectView const &obj,
 	std::string_view key,
 	std::string_view error) {
-	auto value = obj.optional<std::int64_t>(key);
-	if (!value || (*value && **value < 0)) {
+	auto member = obj.find_member(key);
+	if (!member) {
+		return std::optional<std::int64_t>{};
+	}
+	auto value = member->as<std::int64_t>();
+	if (!value || *value < 0) {
 		return std::unexpected{std::string{error}};
 	}
-	return *value;
+	return std::optional{*value};
 }
 bool json_array_contains_string(
 	conflux::json::ObjectView const &obj,
@@ -122,7 +126,7 @@ bool json_array_contains_string(
 	std::int64_t exp,
 	std::int64_t now,
 	std::int64_t skew) noexcept {
-	if (skew >= now) {
+	if (skew > now) {
 		return false;
 	}
 	return exp <= now - skew;
@@ -210,6 +214,9 @@ struct JwtSegments {
 		return std::unexpected{header_doc.error()};
 	}
 	auto header_obj = header_doc->root().as_object();
+	if (header_obj->find_member("crit")) {
+		return std::unexpected{"unsupported critical header extensions"};
+	}
 	if (jwt_string_claim(*header_obj, "alg") != "HS256") {
 		return std::unexpected{"unsupported algorithm (only HS256 supported)"};
 	}
@@ -238,11 +245,19 @@ struct JwtSegments {
 	return payload;
 }
 
-[[nodiscard]] std::expected<conflux::http::JwtClaims, std::string> extract_registered_jwt_claims(
+struct RegisteredJwtClaims {
+	conflux::http::JwtClaims claims{};
+	bool has_exp{};
+	bool has_nbf{};
+	bool has_iat{};
+};
+
+[[nodiscard]] std::expected<RegisteredJwtClaims, std::string> extract_registered_jwt_claims(
 	std::string_view payload,
 	conflux::json::Document const &payload_doc) {
 	auto payload_obj = payload_doc.root().as_object();
-	conflux::http::JwtClaims claims{};
+	RegisteredJwtClaims registered{};
+	auto &claims = registered.claims;
 	claims.raw = payload;
 	claims.sub = jwt_string_claim(*payload_obj, "sub");
 	claims.iss = jwt_string_claim(*payload_obj, "iss");
@@ -262,44 +277,48 @@ struct JwtSegments {
 	claims.exp = exp->value_or(0);
 	claims.nbf = nbf->value_or(0);
 	claims.iat = iat->value_or(0);
-	return claims;
+	registered.has_exp = exp->has_value();
+	registered.has_nbf = nbf->has_value();
+	registered.has_iat = iat->has_value();
+	return registered;
 }
 
 [[nodiscard]] std::expected<void, std::string> validate_jwt_required_claims(
-	conflux::http::JwtClaims const &claims,
+	RegisteredJwtClaims const &registered,
 	conflux::http::JwtOptions const &opts) {
-	if (opts.require_exp && claims.exp == 0) {
+	if (opts.require_exp && !registered.has_exp) {
 		return std::unexpected{"missing exp claim"};
 	}
-	if (opts.require_iat && claims.iat == 0) {
+	if (opts.require_iat && !registered.has_iat) {
 		return std::unexpected{"missing iat claim"};
 	}
-	if (opts.require_jti && claims.jti.empty()) {
+	if (opts.require_jti && registered.claims.jti.empty()) {
 		return std::unexpected{"missing jti claim"};
 	}
 	return {};
 }
 
 [[nodiscard]] std::expected<void, std::string> validate_jwt_temporal_claims(
-	conflux::http::JwtClaims const &claims,
+	RegisteredJwtClaims const &registered,
 	conflux::http::JwtOptions const &opts) {
+	auto const &claims = registered.claims;
 	auto const now =
 		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 	auto const skew =
 		std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(opts.clock_skew).count());
 	auto const max_lifetime = std::chrono::duration_cast<std::chrono::seconds>(opts.max_token_lifetime).count();
 
-	if (opts.verify_exp && claims.exp != 0 && token_expired(claims.exp, now, skew)) {
+	if (opts.verify_exp && registered.has_exp && token_expired(claims.exp, now, skew)) {
 		return std::unexpected{"token expired"};
 	}
-	if (opts.verify_nbf && claims.nbf != 0 && token_not_yet_valid(claims.nbf, now, skew)) {
+	if (opts.verify_nbf && registered.has_nbf && token_not_yet_valid(claims.nbf, now, skew)) {
 		return std::unexpected{"token not yet valid"};
 	}
 	if (max_lifetime > 0) {
-		if (claims.exp == 0) {
+		if (!registered.has_exp) {
 			return std::unexpected{"missing exp claim"};
 		}
-		if (claims.iat == 0) {
+		if (!registered.has_iat) {
 			return std::unexpected{"missing iat claim"};
 		}
 		if (claims.exp < claims.iat) {
@@ -353,10 +372,10 @@ struct JwtSegments {
 	if (auto temporal = validate_jwt_temporal_claims(*claims, opts); !temporal) {
 		return std::unexpected{temporal.error()};
 	}
-	if (auto subject = validate_jwt_subject_claims(*claims, *payload_doc, opts); !subject) {
+	if (auto subject = validate_jwt_subject_claims(claims->claims, *payload_doc, opts); !subject) {
 		return std::unexpected{subject.error()};
 	}
-	return *claims;
+	return std::move(claims->claims);
 }
 
 } // namespace jwt_detail
@@ -496,7 +515,10 @@ conflux::http::Router::Middleware jwt_middleware(
 			return r;
 		};
 
-		auto auth = req.headers["authorization"];
+		if (req.headers.header_count("authorization") != 1) {
+			return unauthorized("Bearer");
+		}
+		auto auth = req.headers.header_value("authorization");
 		auto token = conflux::http::credentials_for_auth_scheme(auth, "Bearer");
 		if (!token) {
 			return unauthorized("Bearer");
@@ -506,13 +528,18 @@ conflux::http::Router::Middleware jwt_middleware(
 			return unauthorized(R"(Bearer error="invalid_token")");
 		}
 		auto const &claims = *result;
-		// Copy request, inject claims as params so handlers can read them.
-		auto modified = req.to_owned();
-		modified.params.set("__conflux_jwt_claims_authoritative", "1");
-		modified.params.set("jwt_sub", claims.sub);
-		modified.params.set("jwt_iss", claims.iss);
-		modified.params.set("jwt_payload", claims.raw);
-		return next(modified);
+		auto params = std::make_shared<HttpFields>(req.params.to_owned());
+		params->set("__conflux_jwt_claims_authoritative", "1");
+		params->set("jwt_sub", claims.sub);
+		params->set("jwt_iss", claims.iss);
+		params->set("jwt_payload", claims.raw);
+		auto modified = req;
+		modified.params = HttpFieldsView{*params};
+		auto response = next(modified);
+		if (auto const &deferred = response.deferred_response_ptr()) {
+			deferred->keep_alive(params);
+		}
+		return response;
 	};
 }
 

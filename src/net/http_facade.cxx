@@ -108,7 +108,7 @@ using Result = std::expected<T, Problem>;
 }
 
 [[nodiscard]] Response unauthorized(
-	std::string_view www_authenticate = {}) {
+	std::string_view www_authenticate) {
 	return Response::unauthorized(www_authenticate);
 }
 

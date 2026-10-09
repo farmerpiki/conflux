@@ -115,6 +115,7 @@ target_sources(conflux_http_static_async
 )
 target_link_libraries(conflux_http_static_async
     PRIVATE conflux_options
+	PRIVATE conflux_http_parse_helpers
     PUBLIC  conflux_types
     PUBLIC  conflux_work
     PUBLIC  conflux_file_io
@@ -124,6 +125,7 @@ target_link_libraries(conflux_http_static_async
     PUBLIC  conflux_http_response
     PUBLIC  conflux_http_static_core
     PUBLIC  conflux_utils
+    PUBLIC  conflux_file_io_sync
 )
 
 add_library(conflux_http_router STATIC)
@@ -179,6 +181,7 @@ target_link_libraries(conflux_http_router_static
     PRIVATE conflux_options
     PRIVATE conflux_http_static_async
     PRIVATE conflux_file_io_sync
+    PRIVATE conflux_utils
     PUBLIC  conflux_types
     PUBLIC  conflux_http_core
     PUBLIC  conflux_http_response

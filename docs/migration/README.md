@@ -15,6 +15,11 @@ ergonomy collapse (Phase 1, E1.0–E1.4).
 | file_io | [file_io.md](file_io.md) | done — comment cleanup complete |
 | db | [db.md](db.md) | done — no legacy usage |
 
+The [HTTP response and Problem guide](http-response-problem.md) covers explicit
+401 challenges, mandatory Allow fields, and tracked Problem metadata access.
+The [cookie signing guide](cookie-name-binding.md) covers required cookie names
+and invalidation of signatures created before name binding.
+
 ---
 
 ## Migration timeline

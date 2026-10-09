@@ -27,38 +27,38 @@ constexpr std::string_view kOtherCookieSecret = "other-secret-16-bytes";
 
 TEST_CASE(
 	"cookie_signing: sign then verify returns original value") {
-	auto signed_val = conflux::http::sign_cookie_unchecked("hello", "my-secret");
+	auto signed_val = conflux::http::sign_cookie_unchecked("session", "hello", "my-secret");
 	REQUIRE(signed_val.starts_with("hello."));
-	auto result = conflux::http::verify_cookie_unchecked(signed_val, "my-secret");
+	auto result = conflux::http::verify_cookie_unchecked("session", signed_val, "my-secret");
 	REQUIRE(result.has_value());
 	REQUIRE(*result == "hello");
 }
 
 TEST_CASE(
 	"cookie_signing: verify with wrong secret returns std::nullopt") {
-	auto signed_val = conflux::http::sign_cookie_unchecked("hello", "my-secret");
-	auto result = conflux::http::verify_cookie_unchecked(signed_val, "wrong-secret");
+	auto signed_val = conflux::http::sign_cookie_unchecked("session", "hello", "my-secret");
+	auto result = conflux::http::verify_cookie_unchecked("session", signed_val, "wrong-secret");
 	REQUIRE(!result.has_value());
 }
 
 TEST_CASE(
 	"cookie_signing: tampered signature returns std::nullopt") {
-	auto signed_val = conflux::http::sign_cookie_unchecked("hello", "my-secret");
+	auto signed_val = conflux::http::sign_cookie_unchecked("session", "hello", "my-secret");
 	signed_val.back() = (signed_val.back() == 'A') ? 'B' : 'A';
-	auto result = conflux::http::verify_cookie_unchecked(signed_val, "my-secret");
+	auto result = conflux::http::verify_cookie_unchecked("session", signed_val, "my-secret");
 	REQUIRE(!result.has_value());
 }
 
 TEST_CASE(
 	"cookie_signing: value without dot returns std::nullopt") {
-	auto result = conflux::http::verify_cookie_unchecked("nodot", "any-secret");
+	auto result = conflux::http::verify_cookie_unchecked("session", "nodot", "any-secret");
 	REQUIRE(!result.has_value());
 }
 
 TEST_CASE(
 	"cookie_signing: value with dots round-trips correctly") {
-	auto signed_val = conflux::http::sign_cookie_unchecked("user.name@host.example", "my-secret");
-	auto result = conflux::http::verify_cookie_unchecked(signed_val, "my-secret");
+	auto signed_val = conflux::http::sign_cookie_unchecked("session", "user.name@host.example", "my-secret");
+	auto result = conflux::http::verify_cookie_unchecked("session", signed_val, "my-secret");
 	REQUIRE(result.has_value());
 	REQUIRE(*result == "user.name@host.example");
 }
@@ -76,11 +76,11 @@ TEST_CASE(
 		.active = std::string{kCookieMiddlewareSecret},
 		.previous = {std::string{}},
 		.min_secret_bytes = 16};
-	auto forged_with_empty_previous = conflux::http::sign_cookie_unchecked("role=admin", "");
+	auto forged_with_empty_previous = conflux::http::sign_cookie_unchecked("session", "role=admin", "");
 
-	CHECK_FALSE(conflux::http::verify_cookie(forged_with_empty_previous, secrets).has_value());
+	CHECK_FALSE(conflux::http::verify_cookie("session", forged_with_empty_previous, secrets).has_value());
 
-	auto signed_result = conflux::http::sign_cookie("user42", secrets);
+	auto signed_result = conflux::http::sign_cookie("session", "user42", secrets);
 	REQUIRE_FALSE(signed_result.has_value());
 	CHECK(signed_result.error() == "auth secret 'cookie.previous[0]': resolved secret is empty");
 
@@ -101,7 +101,7 @@ TEST_CASE(
 		});
 		port = start_mw_server(mw_config(), std::move(router));
 	});
-	auto signed_val = conflux::http::sign_cookie_unchecked("user42", kCookieMiddlewareSecret);
+	auto signed_val = conflux::http::sign_cookie_unchecked("session", "user42", kCookieMiddlewareSecret);
 	auto resp = http_get_on(port, "/echo", std::format("Cookie: session={}\r\n", signed_val));
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(extract_body(resp) == "user42");
@@ -121,7 +121,7 @@ TEST_CASE(
 		});
 		port = start_mw_server(mw_config(), std::move(router));
 	});
-	auto bad_val = conflux::http::sign_cookie_unchecked("attacker", kOtherCookieSecret);
+	auto bad_val = conflux::http::sign_cookie_unchecked("session", "attacker", kOtherCookieSecret);
 	auto resp = http_get_on(port, "/echo", std::format("Cookie: session={}\r\n", bad_val));
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(extract_body(resp).empty());
@@ -162,8 +162,85 @@ TEST_CASE(
 		});
 		port = start_mw_server(mw_config(), std::move(router));
 	});
-	auto bad_val = conflux::http::sign_cookie_unchecked("user", "wrong-secret-key-1234");
+	auto bad_val = conflux::http::sign_cookie_unchecked("session", "user", "wrong-secret-key-1234");
 	auto resp = http_get_on(port, "/echo", std::format("Cookie: session={}\r\n", bad_val));
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	REQUIRE(extract_body(resp) == bad_val);
+}
+
+TEST_CASE(
+	"cookie_signing_middleware: cookie names remain bound across secret rotation and required-cookie policies") {
+	for (bool const strip_invalid: {true, false}) {
+		DYNAMIC_SECTION("strip_invalid=" << strip_invalid) {
+			auto const secrets = conflux::http::ResolvedSecretRotation{
+				.active = std::string{kCookieMiddlewareSecret},
+				.previous = {std::string{kOtherCookieSecret}},
+				.min_secret_bytes = 16};
+			conflux::http::Router router;
+			router.use(
+				conflux::http::cookie_signing_middleware({
+					.secrets = secrets,
+					.strip_invalid = strip_invalid,
+					.required_signed_cookies = {"session"},
+				}));
+			router.get("/echo", [](conflux::http::OwnedRequest const &req) {
+				return conflux::http::Response::text(
+					std::format("{}|{}|{}", req.cookies["session"], req.cookies["preference"], req.cookies["plain"]));
+			});
+			ScopedTestServer server{mw_config(), std::move(router)};
+			for (auto const secret: {kCookieMiddlewareSecret, kOtherCookieSecret}) {
+				DYNAMIC_SECTION("secret=" << secret) {
+					auto const signing_secrets = single_secret_rotation(std::string{secret});
+					auto const preference = conflux::http::sign_cookie("preference", "user42", signing_secrets);
+					auto const session = conflux::http::sign_cookie("session", "user42", signing_secrets);
+					REQUIRE(preference.has_value());
+					REQUIRE(session.has_value());
+
+					auto const valid = http_get_on(
+						server.port(),
+						"/echo",
+						std::format("Cookie: session={}; preference={}; plain=nodot\r\n", *session, *preference));
+					REQUIRE(valid.starts_with("HTTP/1.1 200 OK"));
+					CHECK(extract_body(valid) == "user42|user42|nodot");
+
+					auto const replay = http_get_on(
+						server.port(),
+						"/echo",
+						std::format("Cookie: session={}; preference={}; plain=nodot\r\n", *preference, *preference));
+					REQUIRE(replay.starts_with("HTTP/1.1 200 OK"));
+					CHECK(extract_body(replay) == "|user42|nodot");
+
+					auto const case_replay = http_get_on(
+						server.port(),
+						"/echo",
+						std::format(
+							"Cookie: session={}; plain=nodot\r\n",
+							conflux::http::sign_cookie_unchecked("Session", "user42", secret)));
+					REQUIRE(case_replay.starts_with("HTTP/1.1 200 OK"));
+					CHECK(extract_body(case_replay) == "||nodot");
+				}
+			}
+		}
+	}
+}
+
+TEST_CASE(
+	"cookie_signing_middleware: authenticated name and value boundaries cannot be shifted") {
+	auto const secrets = single_secret_rotation(std::string{kCookieMiddlewareSecret});
+	conflux::http::Router router;
+	router.use(
+		conflux::http::cookie_signing_middleware({
+			.secrets = secrets,
+			.required_signed_cookies = {"a"},
+		}));
+	router.get("/echo", [](conflux::http::OwnedRequest const &req) {
+		return conflux::http::Response::text(std::format("{}|{}", req.cookies["a"], req.cookies["ab"]));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const signed_value = conflux::http::sign_cookie_unchecked("ab", "c", kCookieMiddlewareSecret);
+	auto const shifted_value = "b" + signed_value;
+	auto const response =
+		http_get_on(server.port(), "/echo", std::format("Cookie: a={}; ab={}\r\n", shifted_value, signed_value));
+	REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+	CHECK(extract_body(response) == "|c");
 }

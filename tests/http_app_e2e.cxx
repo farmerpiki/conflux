@@ -4,6 +4,8 @@
 import std;
 import conflux.http.extended;
 import conflux.net.app;
+import conflux.net.observability;
+import conflux.json;
 import conflux.net.config;
 import conflux.net.http.realtime;
 import conflux.net.http.static_files;
@@ -939,6 +941,186 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"async middleware keeps its downstream synchronous route after router destruction") {
+	namespace root = conflux::work::root;
+
+	auto [gate, source] = root::make_task_source<int>();
+	auto gate_slot = std::make_shared<std::optional<root::Task<int>>>(std::move(gate));
+	auto marker = std::make_shared<std::string>("retained");
+	std::weak_ptr<std::string> const weak_marker{marker};
+	auto pool = std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1});
+	std::weak_ptr<conflux::work::WorkPool> const weak_pool{pool};
+	auto router = std::make_unique<chttp::Router>();
+	router->set_work_pool(std::move(pool));
+	router->use_async(
+		[gate_slot, marker](
+			chttp::RequestView const &req,
+			chttp::RequestContext const &ctx,
+			chttp::Router::ContextHandler const &next) -> conflux::work::Task<chttp::Response> {
+			auto pending = std::move(**gate_slot);
+			gate_slot->reset();
+			auto _ = co_await std::move(pending);
+			auto rewritten = req;
+			rewritten.path = "/retained";
+			auto response = co_await next(rewritten, ctx);
+			response.headers.set("x-marker", *marker);
+			co_return response;
+		});
+	router->use_async(
+		[](chttp::RequestView const &req,
+		   chttp::RequestContext const &ctx,
+		   chttp::Router::ContextHandler const &next) -> conflux::work::Task<chttp::Response> {
+			auto response = co_await next(req, ctx);
+			response.headers.set("x-downstream", "retained");
+			co_return response;
+		});
+	router->get("/retained", [](chttp::RequestView const &req) {
+		return chttp::Response::text(std::format("{}:{}", req.header("x-check"), req.body));
+	});
+	marker.reset();
+	chttp::OwnedRequest req;
+	req.method = "GET";
+	req.path = "/original";
+	req.headers.set("x-check", "alive");
+	req.body = "owned-body";
+	auto dispatched = router->dispatch_context(req, chttp::RequestContext{});
+	REQUIRE(dispatched.has_value());
+	REQUIRE(dispatched->is_deferred());
+	auto deferred = dispatched->deferred_response_ptr();
+	REQUIRE_FALSE(deferred->is_ready());
+	router.reset();
+	req = {};
+	CHECK_FALSE(weak_marker.expired());
+	CHECK(weak_pool.expired());
+	REQUIRE(source.try_set_value(root::Success<int>{0}));
+	REQUIRE(deferred->is_ready());
+	auto completed = deferred->take_ready();
+	REQUIRE(completed.has_value());
+	CHECK(completed->status == chttp::kHttpOk);
+	CHECK(completed->text_body() == "alive:owned-body");
+	CHECK(completed->headers.header_value("x-marker") == "retained");
+	CHECK(completed->headers.header_value("x-downstream") == "retained");
+	CHECK(weak_marker.expired());
+}
+
+TEST_CASE(
+	"async middleware keeps its downstream context route after router move assignment") {
+	namespace root = conflux::work::root;
+
+	auto [gate, source] = root::make_task_source<int>();
+	auto [route_gate, route_source] = root::make_task_source<int>();
+	auto route_gate_slot = std::make_shared<std::optional<root::Task<int>>>(std::move(route_gate));
+	auto route_started = std::make_shared<std::atomic_bool>(false);
+	auto gate_slot = std::make_shared<std::optional<root::Task<int>>>(std::move(gate));
+	auto marker = std::make_shared<std::string>("old-router");
+	std::weak_ptr<std::string> const weak_marker{marker};
+	chttp::Router router;
+	router.use([](chttp::RequestView const &req, chttp::Router::Handler const &next) {
+		auto enriched = req.to_owned();
+		enriched.headers.set("x-enriched", "alive");
+		return next(enriched);
+	});
+	router.use_async(
+		[gate_slot, marker](
+			chttp::RequestView const &req,
+			chttp::RequestContext const &ctx,
+			chttp::Router::ContextHandler const &next) -> conflux::work::Task<chttp::Response> {
+			auto pending = std::move(**gate_slot);
+			gate_slot->reset();
+			auto _ = co_await std::move(pending);
+			auto response = co_await next(req, ctx);
+			response.headers.set("x-marker", *marker);
+			co_return response;
+		});
+	router.get_context(
+		"/retained/{id}",
+		[route_gate_slot, route_started](chttp::RequestView const &req, chttp::RequestContext const &)
+			-> conflux::work::Task<chttp::Response> {
+			auto pending = std::move(**route_gate_slot);
+			route_gate_slot->reset();
+			route_started->store(true, std::memory_order_release);
+			auto _ = co_await std::move(pending);
+			co_return chttp::Response::text(std::format("{}:{}", req.params["id"], req.header("x-enriched")));
+		});
+	marker.reset();
+	chttp::OwnedRequest req;
+	req.method = "GET";
+	req.path = "/retained/42";
+	auto dispatched = router.dispatch_context(req, chttp::RequestContext{});
+	REQUIRE(dispatched.has_value());
+	REQUIRE(dispatched->is_deferred());
+	auto deferred = dispatched->deferred_response_ptr();
+	REQUIRE_FALSE(deferred->is_ready());
+	chttp::Router replacement;
+	replacement.get("/retained/{id}", [](chttp::RequestView const &) { return chttp::Response::text("replacement"); });
+	router = std::move(replacement);
+	CHECK(router.dispatch(req).text_body() == "replacement");
+	req = {};
+	CHECK_FALSE(weak_marker.expired());
+	conflux::work::WorkPool completion_pool{conflux::work::WorkPoolOptions{.threads = 1}};
+	REQUIRE(completion_pool.enqueue(
+		[source = std::move(source)]() mutable { auto _ = source.try_set_value(root::Success<int>{0}); }));
+	REQUIRE(
+		conflux::tests::wait_until(
+			[&] { return route_started->load(std::memory_order_acquire); },
+			std::chrono::milliseconds{500}));
+	completion_pool.drain_and_stop();
+	CHECK_FALSE(deferred->is_ready());
+	CHECK_FALSE(weak_marker.expired());
+	REQUIRE(route_source.try_set_value(root::Success<int>{0}));
+	REQUIRE(deferred->is_ready());
+	auto completed = deferred->take_ready();
+	REQUIRE(completed.has_value());
+	CHECK(completed->status == chttp::kHttpOk);
+	CHECK(completed->text_body() == "42:alive");
+	CHECK(completed->headers.header_value("x-marker") == "old-router");
+	CHECK(weak_marker.expired());
+}
+
+TEST_CASE(
+	"async middleware rejects SSE submission after router destruction") {
+	namespace root = conflux::work::root;
+
+	auto [gate, source] = root::make_task_source<int>();
+	auto gate_slot = std::make_shared<std::optional<root::Task<int>>>(std::move(gate));
+	auto invoked = std::make_shared<std::atomic_bool>(false);
+	auto pool = std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1});
+	auto router = std::make_unique<chttp::Router>();
+	router->set_work_pool(pool);
+	router->use_async(
+		[gate_slot](
+			chttp::RequestView const &req,
+			chttp::RequestContext const &ctx,
+			chttp::Router::ContextHandler const &next) -> conflux::work::Task<chttp::Response> {
+			auto pending = std::move(**gate_slot);
+			gate_slot->reset();
+			auto _ = co_await std::move(pending);
+			co_return co_await next(req, ctx);
+		});
+	router->sse("/events", [invoked](chttp::RequestView const &, std::shared_ptr<chttp::SseChannel> const &) {
+		invoked->store(true, std::memory_order_release);
+	});
+	chttp::OwnedRequest req;
+	req.method = "GET";
+	req.path = "/events";
+	auto dispatched = router->dispatch_context(req, chttp::RequestContext{});
+	REQUIRE(dispatched.has_value());
+	REQUIRE(dispatched->is_deferred());
+	auto deferred = dispatched->deferred_response_ptr();
+	REQUIRE_FALSE(deferred->is_ready());
+	router.reset();
+	REQUIRE(source.try_set_value(root::Success<int>{0}));
+	REQUIRE(deferred->is_ready());
+	auto completed = deferred->take_ready();
+	REQUIRE(completed.has_value());
+	REQUIRE(completed->is_sse());
+	REQUIRE(completed->sse_channel_ptr());
+	CHECK(completed->sse_channel_ptr()->is_closed());
+	pool->drain_and_stop();
+	CHECK_FALSE(invoked->load(std::memory_order_acquire));
+}
+
+TEST_CASE(
 	"sync middleware enriched request survives async route suspension") {
 	auto app = chttp::App::default_server();
 	app.config().rings = 1;
@@ -1156,4 +1338,465 @@ TEST_CASE(
 	}
 	(void)report;
 	REQUIRE(resp.starts_with("HTTP/1.1 401 Unauthorized"));
+}
+
+TEST_CASE(
+	"group sync middleware owns rewritten request and context across suspension") {
+	chttp::Router router;
+	router.group("/group", [](chttp::Router::Group &group) {
+		group.use([](chttp::RequestView const &request, chttp::Router::Handler const &next) {
+			auto owned = request.to_owned();
+			owned.headers["X-Rewritten"] = std::string(2048, 'r');
+			return next(chttp::RequestView{owned});
+		});
+		group.get_context(
+			"/context",
+			[](chttp::RequestView const &request,
+			   chttp::RequestContext const &ctx) -> conflux::work::Task<chttp::Response> {
+				co_await short_async_test_delay();
+				co_return chttp::Response::text(
+					std::format(
+						"{}|{}|{}",
+						request.header("x-rewritten"),
+						request.query["q"],
+						static_cast<bool>(ctx.ring)));
+			});
+	});
+	conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(router)};
+	auto const response = conflux::tests::http_get_on(server.port(), "/group/context?q=kept");
+	CHECK(response.starts_with("HTTP/1.1 200"));
+	CHECK(response.ends_with(std::string(2048, 'r') + "|kept|true"));
+}
+
+TEST_CASE(
+	"HTTP observability records terminal status latency bytes route and optional query") {
+	for (bool const include_query: {false, true}) {
+		std::mutex log_mutex;
+		std::vector<std::string> logs;
+		chttp::ObservabilityOptions options;
+		options.service_name = "review";
+		options.log_query_string = include_query;
+		options.access_log_sink = [&](std::string const &line) {
+			std::scoped_lock lock{log_mutex};
+			logs.push_back(line);
+		};
+		auto app = chttp::app();
+		app.use(chttp::observability(std::move(options)));
+		app.post("/observed/{id}", [](chttp::RequestView const &) -> conflux::work::Task<chttp::Response> {
+			co_await short_async_test_delay();
+			co_return chttp::Response::text("failed", 500);
+		});
+		conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+		auto const response =
+			conflux::tests::http_post_on(server.port(), "/observed/42?term=example", "text/plain", "payload");
+		CHECK(response.starts_with("HTTP/1.1 500"));
+		CHECK(response.find("__conflux-route-pattern") == std::string::npos);
+		std::string log;
+		{
+			std::scoped_lock lock{log_mutex};
+			REQUIRE(logs.size() == 1);
+			log = logs.front();
+		}
+		auto doc = conflux::json::parse_copy(log);
+		REQUIRE(doc.has_value());
+		auto object = doc->root().as_object();
+		REQUIRE(object.has_value());
+		CHECK(
+			object->required<std::string>("path").value()
+			== (include_query ? "/observed/42?term=example" : "/observed/42"));
+		CHECK(object->required<std::string>("route").value() == "/observed/{id}");
+		CHECK(object->required<std::int64_t>("status").value() == 500);
+		CHECK(object->required<std::int64_t>("bytes_in").value() == 7);
+		CHECK(object->required<std::int64_t>("bytes_out").value() == 6);
+		CHECK(object->required<double>("duration_ms").value() >= 5.0);
+		auto const metrics = conflux::tests::http_get_on(server.port(), "/metrics");
+		CHECK(metrics.contains(
+			R"(http_requests_total{service="review",route="/observed/{id}",method="POST",status_class="5xx",status="500"} 1)"));
+	}
+}
+
+TEST_CASE(
+	"app route maximal deadline permits deferred completion") {
+	auto pool = std::make_shared<conflux::work::WorkPool>(conflux::work::WorkPoolOptions{.threads = 1});
+	auto app = chttp::App::default_server();
+	app.route(
+		   "GET",
+		   "/huge",
+		   [pool] {
+			   auto pending = std::make_shared<chttp::DeferredResponse>();
+			   auto const accepted = pool->enqueue([pending] {
+				   std::this_thread::sleep_for(std::chrono::milliseconds{20});
+				   pending->complete(chttp::Response::text("finished"));
+			   });
+			   if (!accepted) {
+				   return chttp::Response::internal_error();
+			   }
+			   return chttp::Response::deferred(pending);
+		   })
+		.timeout(std::chrono::milliseconds::max());
+	conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+	auto const response = conflux::tests::http_get_on(server.port(), "/huge");
+	CHECK(response.starts_with("HTTP/1.1 200"));
+	CHECK(extract_body(response) == "finished");
+}
+
+TEST_CASE(
+	"app auth extractors reject ambiguous Authorization fields over HTTP") {
+	auto app = chttp::app();
+	app.group("/sync", [](auto &group) {
+		group.get("/required-bearer", [](chttp::RequiredBearerToken bearer) { return chttp::text(bearer.get()); });
+		group.get("/optional-bearer", [](chttp::OptionalBearerToken bearer) {
+			return chttp::text(bearer.get().value_or("none"));
+		});
+		group.get("/plain-bearer", [](chttp::BearerToken bearer) { return chttp::text(bearer.get()); });
+		group.get("/required-basic", [](chttp::RequiredBasicAuth auth) {
+			return chttp::text(std::format("{}:{}", auth->username, auth->password));
+		});
+		group.get("/optional-basic", [](chttp::OptionalBasicAuth auth) {
+			return chttp::text(auth.get() ? std::format("{}:{}", auth.get()->username, auth.get()->password) : "none");
+		});
+		group.get("/plain-basic", [](chttp::BasicAuth auth) {
+			return chttp::text(std::format("{}:{}", auth.username, auth.password));
+		});
+	});
+	app.group("/async", [](auto &group) {
+		group.get("/required-bearer", [](chttp::RequiredBearerToken bearer) -> conflux::work::Task<chttp::Response> {
+			co_await short_async_test_delay();
+			co_return chttp::text(bearer.get());
+		});
+		group.get("/optional-bearer", [](chttp::OptionalBearerToken bearer) -> conflux::work::Task<chttp::Response> {
+			co_await short_async_test_delay();
+			co_return chttp::text(bearer.get().value_or("none"));
+		});
+		group.get("/plain-bearer", [](chttp::BearerToken bearer) -> conflux::work::Task<chttp::Response> {
+			co_await short_async_test_delay();
+			co_return chttp::text(bearer.get());
+		});
+		group.get("/required-basic", [](chttp::RequiredBasicAuth auth) -> conflux::work::Task<chttp::Response> {
+			co_await short_async_test_delay();
+			co_return chttp::text(std::format("{}:{}", auth->username, auth->password));
+		});
+		group.get("/optional-basic", [](chttp::OptionalBasicAuth auth) -> conflux::work::Task<chttp::Response> {
+			co_await short_async_test_delay();
+			co_return chttp::text(
+				auth.get() ? std::format("{}:{}", auth.get()->username, auth.get()->password) : "none");
+		});
+		group.get("/plain-basic", [](chttp::BasicAuth auth) -> conflux::work::Task<chttp::Response> {
+			co_await short_async_test_delay();
+			co_return chttp::text(std::format("{}:{}", auth.username, auth.password));
+		});
+	});
+	conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+	struct AuthRoute {
+		std::string_view path;
+		std::string_view credential;
+		std::string_view different;
+		std::string_view other_scheme;
+		std::string_view present_body;
+		std::string_view absent_body;
+		std::string_view challenge;
+	};
+	constexpr std::array routes{
+		AuthRoute{
+				  .path = "/required-bearer",
+				  .credential = "bEaReR secret",
+				  .different = "Bearer other",
+				  .other_scheme = "Basic YWxpY2U6czNjcmV0",
+				  .present_body = "secret",
+				  .absent_body = "",
+				  .challenge = "Bearer"                    },
+		AuthRoute{
+				  .path = "/optional-bearer",
+				  .credential = "bEaReR secret",
+				  .different = "Bearer other",
+				  .other_scheme = "Basic YWxpY2U6czNjcmV0",
+				  .present_body = "secret",
+				  .absent_body = "none",
+				  .challenge = ""                          },
+		AuthRoute{
+				  .path = "/plain-bearer",
+				  .credential = "bEaReR secret",
+				  .different = "Bearer other",
+				  .other_scheme = "Basic YWxpY2U6czNjcmV0",
+				  .present_body = "secret",
+				  .absent_body = "",
+				  .challenge = ""                          },
+		AuthRoute{
+				  .path = "/required-basic",
+				  .credential = "bAsIc YWxpY2U6czNjcmV0",
+				  .different = "Basic Ym9iOnBhc3M=",
+				  .other_scheme = "Bearer other",
+				  .present_body = "alice:s3cret",
+				  .absent_body = "",
+				  .challenge = "Basic realm=\"Restricted\""},
+		AuthRoute{
+				  .path = "/optional-basic",
+				  .credential = "bAsIc YWxpY2U6czNjcmV0",
+				  .different = "Basic Ym9iOnBhc3M=",
+				  .other_scheme = "Bearer other",
+				  .present_body = "alice:s3cret",
+				  .absent_body = "none",
+				  .challenge = ""                          },
+		AuthRoute{
+				  .path = "/plain-basic",
+				  .credential = "bAsIc YWxpY2U6czNjcmV0",
+				  .different = "Basic Ym9iOnBhc3M=",
+				  .other_scheme = "Bearer other",
+				  .present_body = "alice:s3cret",
+				  .absent_body = ":",
+				  .challenge = ""                          }
+    };
+	for (auto const prefix: {"/sync", "/async"}) {
+		for (auto const &route: routes) {
+			auto const path = std::format("{}{}", prefix, route.path);
+			CAPTURE(path);
+			auto const singular = conflux::tests::http_get_on(
+				server.port(),
+				path,
+				std::format("aUtHoRiZaTiOn: {}\r\n", route.credential));
+			REQUIRE(singular.starts_with("HTTP/1.1 200"));
+			CHECK(extract_body(singular) == route.present_body);
+			std::array const ambiguous{
+				std::format("Authorization: {}\r\nAuthorization: {}\r\n", route.credential, route.credential),
+				std::format("Authorization: {}\r\nAuthorization: {}\r\n", route.credential, route.different),
+				std::format("Authorization: {}\r\naUtHoRiZaTiOn: {}\r\n", route.credential, route.credential),
+				std::format("Authorization: {}\r\nAUTHORIZATION: {}\r\n", route.credential, route.other_scheme),
+				std::format("Authorization: {}\r\nAuthorization: {}\r\n", route.other_scheme, route.credential),
+				std::string{}};
+			for (auto const &headers: ambiguous) {
+				CAPTURE(headers);
+				auto const response = conflux::tests::http_get_on(server.port(), path, headers);
+				if (route.challenge.empty()) {
+					REQUIRE(response.starts_with("HTTP/1.1 200"));
+					CHECK(extract_body(response) == route.absent_body);
+				} else {
+					REQUIRE(response.starts_with("HTTP/1.1 401"));
+					CHECK(response.contains(std::format("WWW-Authenticate: {}\r\n", route.challenge)));
+				}
+			}
+		}
+	}
+}
+
+TEST_CASE(
+	"app bearer policies reject ambiguous Authorization across route dispatch paths") {
+	auto app = chttp::app();
+	app.get("/sync", [] { return chttp::text("secret"); }).require_bearer_token("user");
+	app.get(
+		   "/async",
+		   [](chttp::RequestView const &) -> conflux::work::Task<chttp::Response> {
+			   co_await short_async_test_delay();
+			   co_return chttp::text("secret");
+		   })
+		.require_bearer_token("user");
+	app.get(
+		   "/context",
+		   [](chttp::RequestView const &, chttp::RequestContext const &) -> conflux::work::Task<chttp::Response> {
+			   co_await short_async_test_delay();
+			   co_return chttp::text("secret");
+		   })
+		.require_bearer_token("user");
+	app.group("/group", [](auto &group) {
+		group.require_bearer_token("user");
+		group.use([](chttp::RequestView const &request, auto const &next) { return next(request); });
+		group.get(
+			"/context",
+			[](chttp::RequestView const &, chttp::RequestContext const &) -> conflux::work::Task<chttp::Response> {
+				co_await short_async_test_delay();
+				co_return chttp::text("secret");
+			});
+	});
+	conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+	constexpr std::array<std::string_view, 6> ambiguous{
+		"Authorization: Bearer secret\r\nAuthorization: Bearer secret\r\n",
+		"Authorization: Bearer secret\r\nAuthorization: Bearer other\r\n",
+		"Authorization: Bearer secret\r\naUtHoRiZaTiOn: Bearer secret\r\n",
+		"Authorization: Bearer secret\r\nAuthorization: Basic YWxpY2U6czNjcmV0\r\n",
+		"Authorization: Basic YWxpY2U6czNjcmV0\r\nAuthorization: Bearer secret\r\n",
+		""};
+	for (auto const path: {"/sync", "/async", "/context", "/group/context"}) {
+		CAPTURE(path);
+		for (auto const headers: ambiguous) {
+			CAPTURE(headers);
+			auto const response = conflux::tests::http_get_on(server.port(), path, headers);
+			REQUIRE(response.starts_with("HTTP/1.1 401"));
+			CHECK(response.contains("WWW-Authenticate: Bearer\r\n"));
+		}
+		auto const singular = conflux::tests::http_get_on(server.port(), path, "aUtHoRiZaTiOn: bEaReR secret\r\n");
+		REQUIRE(singular.starts_with("HTTP/1.1 200"));
+		CHECK(extract_body(singular) == "secret");
+	}
+}
+
+TEST_CASE(
+	"app response helpers send mandatory authentication and Allow fields",
+	"[http][app]") {
+	auto app = chttp::app();
+	app.get("/response-unauthorized", [] { return chttp::Response::unauthorized("Bearer"); });
+	app.get("/facade-unauthorized", [] { return chttp::unauthorized(R"(Basic realm="example")"); });
+	app.get("/problem-unauthorized", [] {
+		return chttp::problem::unauthorized(R"(Bearer error="invalid_token")", "login_required", "sign in");
+	});
+	app.get("/response-methods", [] { return chttp::Response::method_not_allowed(); });
+	app.get("/facade-methods", [] { return chttp::method_not_allowed(); });
+	app.get("/allowed-methods", [] { return chttp::method_not_allowed({"GET", "HEAD"}); });
+	conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+	for (auto const &[path, challenge]: std::array<std::pair<std::string_view, std::string_view>, 3>{
+			 {{"/response-unauthorized", "Bearer"},
+			  {"/facade-unauthorized", R"(Basic realm="example")"},
+			  {"/problem-unauthorized", R"(Bearer error="invalid_token")"}}
+    }) {
+		auto const response = conflux::tests::http_get_on(server.port(), path);
+		REQUIRE(response.starts_with("HTTP/1.1 401 Unauthorized"));
+		CHECK(response.contains(std::format("\r\nWWW-Authenticate: {}\r\n", challenge)));
+		if (path == "/problem-unauthorized") {
+			CHECK(response.contains("\r\nContent-Type: application/problem+json\r\n"));
+			CHECK(
+				extract_body(response)
+				== R"({"type":"about:blank","title":"Unauthorized","status":401,"detail":"sign in","code":"login_required"})");
+		}
+	}
+	for (std::string_view const path: {"/response-methods", "/facade-methods"}) {
+		auto const response = conflux::tests::http_get_on(server.port(), path);
+		REQUIRE(response.starts_with("HTTP/1.1 405 Method Not Allowed"));
+		CHECK(response.contains("\r\nAllow: \r\n"));
+	}
+	auto const allowed = conflux::tests::http_get_on(server.port(), "/allowed-methods");
+	REQUIRE(allowed.starts_with("HTTP/1.1 405 Method Not Allowed"));
+	CHECK(allowed.contains("\r\nAllow: GET, HEAD\r\n"));
+}
+
+TEST_CASE(
+	"app problem setters preserve HTTP and JSON metadata through finalization",
+	"[http][app]") {
+	auto app = chttp::app();
+	app.get("/problem", [] {
+		return chttp::problem::bad_request("original", "original detail")
+			.status(chttp::kHttpUnprocessableEntity)
+			.code("invalid_item")
+			.type_uri("https://example.test/problems/invalid-item")
+			.title_text("Invalid item")
+			.detail_text("name is required")
+			.instance_uri("/items/42")
+			.extension("trace_id", "trace-42")
+			.field("name", "required")
+			.header("X-Problem", "changed");
+	});
+	app.get("/observed-problem", [] {
+		auto problem = chttp::problem::bad_request("original", "original detail");
+		auto const initial_body = std::string{problem.response().text_body()};
+		auto &changed = problem.status(chttp::kHttpForbidden)
+							.code("access_denied")
+							.title_text("Access denied")
+							.detail_text("access denied");
+		auto const observed_body = std::string{changed.response().text_body()};
+		auto &prepared =
+			changed.header("X-Original-Code", initial_body.contains("original") ? "original" : "missing")
+				.header("X-Observed-Code", observed_body.contains("access_denied") ? "access_denied" : "stale");
+		return std::move(prepared).take_response();
+	});
+	app.get("/custom-title", [] {
+		return chttp::Problem{chttp::kHttpForbidden, "Denied\nby policy", "access_denied", "access denied"};
+	});
+	conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+	auto const response = conflux::tests::http_get_on(server.port(), "/problem");
+	REQUIRE(response.starts_with("HTTP/1.1 422 Unprocessable Entity"));
+	CHECK(response.contains("\r\nContent-Type: application/problem+json\r\n"));
+	CHECK(response.contains("\r\nX-Problem: changed\r\n"));
+	CHECK(
+		extract_body(response)
+		== R"({"type":"https://example.test/problems/invalid-item","title":"Invalid item","status":422,"detail":"name is required","instance":"/items/42","code":"invalid_item","trace_id":"trace-42","fields":{"name":"required"}})");
+	auto const observed = conflux::tests::http_get_on(server.port(), "/observed-problem");
+	REQUIRE(observed.starts_with("HTTP/1.1 403 Forbidden"));
+	CHECK(observed.contains("\r\nX-Original-Code: original\r\n"));
+	CHECK(observed.contains("\r\nX-Observed-Code: access_denied\r\n"));
+	CHECK(
+		extract_body(observed)
+		== R"({"type":"about:blank","title":"Access denied","status":403,"detail":"access denied","code":"access_denied"})");
+	auto const custom_title = conflux::tests::http_get_on(server.port(), "/custom-title");
+	REQUIRE(custom_title.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+	CHECK(
+		extract_body(custom_title)
+		== R"({"type":"about:blank","title":"Denied\nby policy","status":403,"detail":"access denied","code":"access_denied"})");
+}
+
+TEST_CASE(
+	"synchronous upload rejection advertises closure before receiving the body",
+	"[http][app][upload]") {
+	auto called = std::make_shared<std::atomic_bool>(false);
+	auto app = chttp::app();
+	app.use([](chttp::RequestView const &request, auto const &next) {
+		return request.path == "/upload" ? chttp::Response::unauthorized("Bearer") : next(request);
+	});
+	app.post("/upload", [called](chttp::UploadBody) -> conflux::work::Task<chttp::Response> {
+		called->store(true, std::memory_order_release);
+		co_return chttp::text("unexpected");
+	});
+	conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+	for (std::string_view const framing: {"Content-Length: 100\r\n", "Transfer-Encoding: chunked\r\n"}) {
+		conflux::tests::LocalTcpClient client{server.port()};
+		client.set_recv_timeout(std::chrono::seconds{2});
+		auto const request = std::format(
+			"POST /upload HTTP/1.1\r\nHost: localhost\r\n{}Expect: 100-continue\r\nConnection: keep-alive\r\n\r\n",
+			framing);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		auto const result = conflux::tests::read_until_close_with_state(client.fd());
+		CHECK(result.end == conflux::tests::SocketReadEnd::eof);
+		CHECK(result.bytes.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+		CHECK(result.bytes.contains("\r\nConnection: close\r\n"));
+		CHECK_FALSE(result.bytes.contains("100 Continue"));
+	}
+	CHECK_FALSE(called->load(std::memory_order_acquire));
+	CHECK(server.metrics().uploads.canceled_by_handler == 2);
+}
+
+TEST_CASE(
+	"empty streaming uploads preserve persistence and following pipelined requests",
+	"[http][app][upload]") {
+	for (bool const reject: {false, true}) {
+		auto app = chttp::app();
+		app.use([reject](chttp::RequestView const &request, auto const &next) {
+			return reject && request.path == "/upload" ? chttp::Response::unauthorized("Bearer") : next(request);
+		});
+		app.post("/upload", [](chttp::UploadBody) -> conflux::work::Task<chttp::Response> {
+			co_return chttp::text("done");
+		});
+		app.get("/healthy", [] { return chttp::text("healthy"); });
+		conflux::tests::ScopedTestServer server{conflux::tests::mw_config(), std::move(chttp::router(app))};
+		for (std::string_view const framing:
+			 {"", "Content-Length: 0\r\n", "Content-Length: 0\r\nExpect: 100-continue\r\n"}) {
+			for (bool const pipeline: {false, true}) {
+				CAPTURE(reject, framing, pipeline);
+				conflux::tests::LocalTcpClient client{server.port()};
+				client.set_recv_timeout(std::chrono::seconds{2});
+				auto request = std::format(
+					"POST /upload HTTP/1.1\r\nHost: localhost\r\n{}Connection: keep-alive\r\n\r\n",
+					framing);
+				std::string_view const following =
+					"GET /healthy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+				if (pipeline) {
+					request += following;
+				}
+				REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+				std::string first;
+				if (!pipeline) {
+					first = client.read_one_response();
+					REQUIRE(client.send(following) == static_cast<ssize_t>(following.size()));
+				}
+				auto const result = conflux::tests::read_until_close_with_state(client.fd());
+				CHECK(result.end == conflux::tests::SocketReadEnd::eof);
+				auto const response = first + result.bytes;
+				CHECK(response.starts_with(reject ? "HTTP/1.1 401 Unauthorized\r\n" : "HTTP/1.1 200 OK\r\n"));
+				auto const header_end = response.find("\r\n\r\n");
+				REQUIRE(header_end != std::string::npos);
+				CHECK(response.substr(0, header_end).contains("\r\nConnection: keep-alive"));
+				CHECK_FALSE(response.contains("100 Continue"));
+				auto const next_response = response.find("HTTP/1.1 200 OK\r\n", header_end + 4);
+				REQUIRE(next_response != std::string::npos);
+				CHECK(response.substr(next_response).contains("\r\nConnection: close\r\n"));
+				CHECK(response.ends_with("healthy"));
+			}
+		}
+		CHECK(server.metrics().uploads.canceled_by_handler == 0);
+	}
 }

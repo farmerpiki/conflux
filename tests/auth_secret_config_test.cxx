@@ -133,8 +133,8 @@ session_min_secret_bytes = 16
 	REQUIRE(cookie_opts->secrets.previous.size() == 1);
 	CHECK(cookie_opts->secrets.previous[0] == "cookie-old-secret-16");
 
-	auto signed_old_cookie = conflux::http::sign_cookie_unchecked("user42", "cookie-old-secret-16");
-	auto verified_old_cookie = conflux::http::verify_cookie(signed_old_cookie, cookie_opts->secrets);
+	auto signed_old_cookie = conflux::http::sign_cookie_unchecked("session", "user42", "cookie-old-secret-16");
+	auto verified_old_cookie = conflux::http::verify_cookie("session", signed_old_cookie, cookie_opts->secrets);
 	REQUIRE(verified_old_cookie.has_value());
 	CHECK(*verified_old_cookie == "user42");
 

@@ -321,8 +321,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-	"multipart/form-data without boundary returns 404 (field not parsed)") {
+	"multipart/form-data without boundary returns 400") {
 	auto body = make_multipart_text("bnd", "field", "ignored");
 	auto resp = form_post("/api/multipart-field", "multipart/form-data", body);
-	REQUIRE(resp.starts_with("HTTP/1.1 404 Not Found"));
+	REQUIRE(resp.starts_with("HTTP/1.1 400 Bad Request"));
 }

@@ -116,3 +116,24 @@ TEST_CASE(
 	auto const metrics = srv.metrics();
 	CHECK(metrics.rejections.body_timeout >= 1);
 }
+
+TEST_CASE(
+	"HTTP/1 incomplete HEAD timeout rejections omit bodies",
+	"[http][e2e][timeout]") {
+	for (bool const body_timeout: {false, true}) {
+		auto cfg = Config::test();
+		cfg.request_timeout_ms = 300;
+		conflux::http::Router router;
+		router.get("/", [](chttp::RequestView const &) { return chttp::Response::text("ok"); });
+		ScopedTestServer srv{cfg, std::move(router)};
+		LocalTcpClient client{srv.port()};
+		client.set_recv_timeout(std::chrono::seconds{5});
+		auto const partial = body_timeout ? "HEAD / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nx" :
+											"HEAD / HTTP/1.1\r\nHost: localhost\r\n";
+		REQUIRE(client.send(partial, MSG_NOSIGNAL) == static_cast<ssize_t>(std::string_view{partial}.size()));
+		auto const response = client.read_one_response();
+		CHECK(response.starts_with("HTTP/1.1 408 Request Timeout"));
+		CHECK(response_body(response).empty());
+		CHECK(response.find("Content-Length: 0\r\n") == std::string::npos);
+	}
+}

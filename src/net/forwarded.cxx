@@ -44,8 +44,6 @@ namespace forwarded_detail {
 
 } // namespace forwarded_detail
 // Middleware factory: rewrite req.remote_addr from trusted proxy headers.
-// If the direct peer is in trusted_proxies (or trusted_proxies is empty),
-// the real client IP is extracted from X-Forwarded-For / X-Real-IP.
 // Headers from untrusted peers are stripped before passing downstream.
 Router::Middleware forwarded_middleware(
 	ForwardedOptions opts = {}) {
@@ -54,6 +52,9 @@ Router::Middleware forwarded_middleware(
 	return [opts = std::move(opts), cidrs = std::move(cidrs)](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
+		if (req.headers.header_count("x-forwarded-for") == 0 && req.headers.header_count("x-real-ip") == 0) {
+			return next(req);
+		}
 		bool const trusted = [&] {
 			auto const peer_ip = conflux::utils::parse_ip(req.remote_addr).value_or(conflux::utils::IpAddr{});
 			return std::ranges::any_of(cidrs, [&](conflux::utils::IpCidr const &c) {
@@ -62,25 +63,55 @@ Router::Middleware forwarded_middleware(
 		}();
 
 		if (!trusted) {
-			auto sanitized = req.to_owned();
-			sanitized.headers["x-forwarded-for"] = "";
-			sanitized.headers["x-real-ip"] = "";
-			return next(sanitized);
+			auto fields = std::make_shared<HttpFields>(req.headers.to_owned());
+			for (;;) {
+				auto const it = std::ranges::find_if(*fields, [](auto const &field) {
+					return ascii_iequals(field.first, "x-forwarded-for") || ascii_iequals(field.first, "x-real-ip");
+				});
+				if (it == fields->end()) {
+					break;
+				}
+				auto const key = it->first;
+				fields->erase(key);
+			}
+			auto sanitized = req;
+			sanitized.headers = HttpFieldsView{*fields};
+			auto response = next(sanitized);
+			if (auto const &deferred = response.deferred_response_ptr()) {
+				deferred->keep_alive(fields);
+			}
+			return response;
 		}
 
 		std::string real_ip;
 		bool xff_present = false;
 		if (opts.use_x_forwarded_for) {
-			auto xff = req.headers["x-forwarded-for"];
-			if (!xff.empty()) {
-				xff_present = true;
+			std::string combined;
+			std::string_view xff;
+			for (auto const &[name, value]: req.headers) {
+				if (!ascii_iequals(name, "x-forwarded-for")) {
+					continue;
+				}
+				if (!xff_present) {
+					xff = value;
+					xff_present = true;
+				} else {
+					if (combined.empty()) {
+						combined.assign(xff);
+					}
+					combined.append(",").append(value);
+					xff = combined;
+				}
+			}
+			if (xff_present) {
 				if (auto selected = forwarded_detail::xff_nearest_untrusted(xff, cidrs)) {
 					real_ip = std::move(*selected);
 				}
 			}
 		}
 		if (real_ip.empty() && !xff_present && opts.use_x_real_ip) {
-			auto xri = req.headers["x-real-ip"];
+			auto xri =
+				req.headers.header_count("x-real-ip") == 1 ? req.headers.header_value("x-real-ip") : std::string_view{};
 			if (!xri.empty()) {
 				real_ip = std::string{conflux::utils::trim(xri)};
 			}
@@ -98,9 +129,14 @@ Router::Middleware forwarded_middleware(
 		}
 		real_ip = conflux::utils::ip_to_string(*parsed);
 
-		auto enriched = req.to_owned();
-		enriched.remote_addr = std::move(real_ip);
-		return next(enriched);
+		auto address = std::make_shared<std::string>(std::move(real_ip));
+		auto enriched = req;
+		enriched.remote_addr = *address;
+		auto response = next(enriched);
+		if (auto const &deferred = response.deferred_response_ptr()) {
+			deferred->keep_alive(address);
+		}
+		return response;
 	};
 }
 

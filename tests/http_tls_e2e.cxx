@@ -10,6 +10,8 @@
 import std;
 import conflux.net.config;
 import conflux.net.http.client;
+import conflux.net.http.response;
+import conflux.net.http_server;
 import conflux.net.router;
 #if CONFLUX_HAS_TLS
 import conflux.net.tls;
@@ -26,11 +28,61 @@ static_assert(!std::is_move_constructible_v<conflux::net_tls::TlsServerContext>)
 static_assert(!std::is_move_assignable_v<conflux::net_tls::TlsServerContext>);
 #endif
 
+#if CONFLUX_HAS_TLS
+TEST_CASE(
+	"TLS: failed server construction releases captured handler resources") {
+	bool factory = false;
+	SECTION("throwing constructor") {}
+	SECTION("result factory") {
+		factory = true;
+	}
+	auto cfg = mw_config();
+	cfg.cert_pem = "invalid certificate";
+	cfg.key_pem = "invalid key";
+	auto owned = std::make_shared<int>(1);
+	std::weak_ptr<int> lifetime = owned;
+	conflux::http::Router router;
+	router.get("/ping", [owned](conflux::http::OwnedRequest const &) {
+		return conflux::http::Response::text(std::to_string(*owned));
+	});
+	owned.reset();
+	if (factory) {
+		auto result = conflux::http::HttpServer::try_create(cfg, std::move(router));
+		REQUIRE(!result);
+	} else {
+		CHECK_THROWS_AS(std::make_unique<conflux::http::HttpServer>(cfg, std::move(router)), std::exception);
+	}
+	CHECK(lifetime.expired());
+}
+#endif
+
 namespace {
 namespace chttp = conflux::http;
 
 #if CONFLUX_HAS_TLS
 std::uint16_t g_tls_port = 0;
+
+struct TlsSocketPair {
+	std::array<int, 2> sockets{-1, -1};
+	TlsSocketPair() {
+		if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+			throw std::system_error{errno, std::system_category(), "TLS test socketpair"};
+		}
+		timeval const timeout{.tv_sec = 3, .tv_usec = 0};
+		for (int const fd: sockets) {
+			if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+				throw std::system_error{errno, std::system_category(), "TLS test receive timeout"};
+			}
+		}
+	}
+	~TlsSocketPair() {
+		for (int const fd: sockets) {
+			auto _ = ::close(fd);
+		}
+	}
+	TlsSocketPair(TlsSocketPair const &) = delete;
+	TlsSocketPair &operator =(TlsSocketPair const &) = delete;
+};
 
 struct TlsStaticRoot {
 	std::string path;
@@ -191,6 +243,59 @@ std::string tls_post(
 } // namespace
 
 #if CONFLUX_HAS_TLS
+TEST_CASE(
+	"TLS: blocking handshake enforces its deadline against a stalled peer") {
+	conflux::net_tls::init_openssl_once();
+	TlsSocketPair pair;
+	std::jthread peer{[&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds{1500});
+		auto _ = ::shutdown(pair.sockets[1], SHUT_RDWR);
+	}};
+	conflux::net_tls::TlsContext context;
+	context.disable_verify();
+	conflux::net_tls::TlsStream stream{context, pair.sockets[0]};
+	auto const connected = stream.handshake_connect(1);
+	auto const failure = errno;
+	CHECK(!connected);
+	CHECK(failure == ETIMEDOUT);
+}
+
+TEST_CASE(
+	"TLS: blocking reads consume buffered plaintext before polling") {
+	conflux::net_tls::init_openssl_once();
+	auto const &[cert, key] = cached_test_cert();
+	conflux::net_tls::TlsServerContext server_context{
+		{.cert_pem = cert, .key_pem = key}
+    };
+	REQUIRE(SSL_CTX_set_max_proto_version(server_context.native_handle(), TLS1_2_VERSION) == 1);
+	TlsSocketPair pair;
+	std::atomic<bool> sent{false};
+	std::jthread peer{[&](std::stop_token stop) {
+		conflux::net_tls::UniqueSsl ssl{SSL_new(server_context.native_handle())};
+		if (!ssl || SSL_set_fd(ssl.get(), pair.sockets[1]) != 1 || SSL_accept(ssl.get()) != 1) {
+			return;
+		}
+		std::string const body(8192, 'T');
+		sent.store(SSL_write(ssl.get(), body.data(), static_cast<int>(body.size())) == 8192, std::memory_order_release);
+		while (!stop.stop_requested()) {
+			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		}
+	}};
+	conflux::net_tls::TlsContext context;
+	context.disable_verify();
+	conflux::net_tls::TlsStream stream{context, pair.sockets[0]};
+	REQUIRE(stream.handshake_connect(2));
+	std::string body;
+	REQUIRE(stream.read_some(body, 1));
+	CHECK(body.size() == 4096);
+	CHECK(SSL_pending(stream.native_handle()) == 4096);
+	REQUIRE(stream.read_some(body, 1));
+	CHECK(body == std::string(8192, 'T'));
+	peer.request_stop();
+	peer.join();
+	CHECK(sent.load(std::memory_order_acquire));
+}
+
 TEST_CASE(
 	"TLS: GET returns JSON response") {
 	auto resp = tls_get("/ping");
@@ -385,6 +490,7 @@ TEST_CASE(
 
 	conflux::http::Router router;
 	router.ws("/ws", [](conflux::http::OwnedRequest const &, conflux::http::WsConn &ws) {
+		ws.start_keepalive(5);
 		while (auto f = ws.recv()) {
 			if (f->opcode == conflux::http::WsConn::Opcode::Text) {
 				if (!ws.send_text(f->payload)) {
@@ -451,12 +557,35 @@ TEST_CASE(
 	}
 	REQUIRE(SSL_write(ssl.get(), frame_buf.data(), static_cast<int>(frame_buf.size())) > 0);
 
-	std::array<char, 32> echo_buf{};
-	int const n = SSL_read(ssl.get(), echo_buf.data(), static_cast<int>(echo_buf.size()));
-	REQUIRE(n >= 7);
-	REQUIRE((static_cast<std::uint8_t>(echo_buf[0]) & 0x8FU) == 0x81U);
-	REQUIRE(static_cast<std::uint8_t>(echo_buf[1]) == 5);
-	REQUIRE(std::string_view{echo_buf.data() + 2, 5} == "hello");
+	std::string pending = resp.substr(resp.find("\r\n\r\n") + 4);
+	bool echoed = false;
+	bool pinged = false;
+	auto const echo_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+	while ((!echoed || !pinged) && std::chrono::steady_clock::now() < echo_deadline) {
+		while (pending.size() >= 2) {
+			auto const length = static_cast<unsigned char>(pending[1]);
+			REQUIRE(length < 126);
+			if (pending.size() < 2U + length) {
+				break;
+			}
+			auto const opcode = static_cast<unsigned char>(pending[0]) & 0x0FU;
+			if (opcode == 1) {
+				CHECK(std::string_view{pending}.substr(2, length) == "hello");
+				echoed = true;
+			} else if (opcode == 9) {
+				pinged = true;
+			}
+			pending.erase(0, 2U + length);
+		}
+		if (echoed && pinged) {
+			break;
+		}
+		int const n = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
+		REQUIRE(n > 0);
+		pending.append(buf.data(), static_cast<std::size_t>(n));
+	}
+	CHECK(echoed);
+	CHECK(pinged);
 
 	std::array<std::uint8_t, 2 + 4 + 2> close_frame{};
 	close_frame[0] = 0x88U;
@@ -481,4 +610,216 @@ TEST_CASE(
 
 	srv.stop();
 }
+
+TEST_CASE(
+	"TLS: WebSocket handler teardown releases its connection and notifies close once") {
+	bool throws{};
+	SECTION("return") {}
+	SECTION("exception") {
+		throws = true;
+	}
+	auto closed = std::make_shared<std::atomic<unsigned>>(0);
+	conflux::http::Router router;
+	router.ws("/ws", [closed, throws](conflux::http::OwnedRequest const &, conflux::http::WsConn &ws) {
+		ws.on_close([closed] { closed->fetch_add(1); });
+		ws.start_keepalive(1);
+		if (throws) {
+			throw std::runtime_error{"TLS WebSocket handler failure"};
+		}
+	});
+	auto cfg = mw_config();
+	configure_test_tls(cfg);
+	ScopedTestServer server{cfg, std::move(router)};
+	constexpr unsigned connections = 8;
+	for (unsigned i = 0; i < connections; ++i) {
+		auto const response = tls_raw(
+			server.port(),
+			"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+			"dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+		REQUIRE(response.starts_with("HTTP/1.1 101"));
+	}
+	REQUIRE(wait_until([&] { return closed->load() == connections; }, std::chrono::seconds{1}));
+	auto const report = server.drain({.deadline = std::chrono::milliseconds{500}});
+	CHECK_FALSE(report.deadline_hit);
+	CHECK(report.forced_closed == 0);
+	CHECK(report.streams_closed == 0);
+}
+
+TEST_CASE(
+	"TLS: WebSocket handoff preserves complete and partial encrypted frames") {
+	for (bool partial: {false, true}) {
+		Config cfg = mw_config();
+		configure_test_tls(cfg);
+		conflux::http::Router router;
+		router.ws("/ws", [](conflux::http::OwnedRequest const &, conflux::http::WsConn &ws) {
+			if (auto frame = ws.recv()) {
+				auto _ = ws.send_text(frame->payload);
+			}
+		});
+		ScopedTestServer server{cfg, std::move(router)};
+		int const fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		REQUIRE(fd >= 0);
+		struct SocketGuard {
+			int fd;
+			~SocketGuard() { auto _ = ::close(fd); }
+		} const guard{fd};
+		timeval const timeout{.tv_sec = 3, .tv_usec = 0};
+		REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+		sockaddr_in address{};
+		address.sin_family = AF_INET;
+		address.sin_port = htons(server.port());
+		REQUIRE(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
+		REQUIRE(::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
+		conflux::net_tls::UniqueSslCtx const context{SSL_CTX_new(TLS_client_method())};
+		REQUIRE(context);
+		SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
+		conflux::net_tls::UniqueSsl const ssl{SSL_new(context.get())};
+		REQUIRE(ssl);
+		REQUIRE(SSL_set_fd(ssl.get(), fd) == 1);
+		REQUIRE(SSL_connect(ssl.get()) == 1);
+		conflux::net_tls::UniqueBio output{BIO_new(BIO_s_mem())};
+		REQUIRE(output);
+		SSL_set0_wbio(ssl.get(), output.release());
+		std::string_view const request =
+			"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+			"dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+		REQUIRE(
+			SSL_write(ssl.get(), request.data(), static_cast<int>(request.size())) == static_cast<int>(request.size()));
+		auto const request_size = BIO_ctrl_pending(SSL_get_wbio(ssl.get()));
+		std::array<unsigned char, 7> const frame{0x81, 0x81, 1, 2, 3, 4, static_cast<unsigned char>('x' ^ 1)};
+		REQUIRE(SSL_write(ssl.get(), frame.data(), static_cast<int>(frame.size())) == static_cast<int>(frame.size()));
+		char *data{};
+		long const size = BIO_get_mem_data(SSL_get_wbio(ssl.get()), &data);
+		REQUIRE(size > static_cast<long>(request_size));
+		std::string const cipher{data, static_cast<std::size_t>(size)};
+		conflux::net_tls::UniqueBio socket_output{BIO_new_socket(fd, BIO_NOCLOSE)};
+		REQUIRE(socket_output);
+		SSL_set0_wbio(ssl.get(), socket_output.release());
+		auto send_cipher = [fd](std::string_view bytes) {
+			while (!bytes.empty()) {
+				auto const written = ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+				if (written < 0 && errno == EINTR) {
+					continue;
+				}
+				REQUIRE(written > 0);
+				bytes.remove_prefix(static_cast<std::size_t>(written));
+			}
+		};
+		auto const first_size = partial ? request_size + 3 : cipher.size();
+		send_cipher(std::string_view{cipher}.substr(0, first_size));
+		std::string response;
+		std::array<char, 1024> buffer{};
+		while (response.find("\r\n\r\n") == std::string::npos) {
+			int const count = SSL_read(ssl.get(), buffer.data(), static_cast<int>(buffer.size()));
+			REQUIRE(count > 0);
+			response.append(buffer.data(), static_cast<std::size_t>(count));
+		}
+		REQUIRE(response.starts_with("HTTP/1.1 101"));
+		if (partial) {
+			send_cipher(std::string_view{cipher}.substr(first_size));
+		}
+		auto const header_end = response.find("\r\n\r\n") + 4;
+		std::string echoed = response.substr(header_end);
+		while (echoed.size() < 3) {
+			int const count = SSL_read(ssl.get(), buffer.data(), static_cast<int>(buffer.size()));
+			REQUIRE(count > 0);
+			echoed.append(buffer.data(), static_cast<std::size_t>(count));
+		}
+		REQUIRE(static_cast<unsigned char>(echoed[0]) == 0x81);
+		REQUIRE(static_cast<unsigned char>(echoed[1]) == 1);
+		REQUIRE(echoed[2] == 'x');
+		server.stop();
+	}
+}
+
+TEST_CASE(
+	"TLS receive shutdown preserves HTTP/1 output only after a TLS 1.3 close notification") {
+	int version = TLS1_3_VERSION;
+	bool notify = true;
+	SECTION("TLS 1.3 write-side close") {}
+	SECTION("TLS 1.2 reciprocal close") {
+		version = TLS1_2_VERSION;
+	}
+	SECTION("TLS 1.3 transport EOF without close notification") {
+		notify = false;
+	}
+	auto pending = std::make_shared<conflux::http::DeferredResponse>();
+	conflux::http::Router router;
+	router.get("/first", [pending](conflux::http::OwnedRequest const &) {
+		return conflux::http::Response::deferred(pending);
+	});
+	router.get("/second", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("second"); });
+	auto config = mw_config();
+	configure_test_tls(config);
+	ScopedTestServer server{config, std::move(router)};
+	LocalTcpClient client{server.port()};
+	timeval const timeout{.tv_sec = 3, .tv_usec = 0};
+	REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+	conflux::net_tls::UniqueSslCtx const context{SSL_CTX_new(TLS_client_method())};
+	REQUIRE(context);
+	REQUIRE(SSL_CTX_set_min_proto_version(context.get(), version) == 1);
+	REQUIRE(SSL_CTX_set_max_proto_version(context.get(), version) == 1);
+	SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
+	conflux::net_tls::UniqueSsl const ssl{SSL_new(context.get())};
+	REQUIRE(ssl);
+	REQUIRE(SSL_set_fd(ssl.get(), client.fd()) == 1);
+	REQUIRE(SSL_connect(ssl.get()) == 1);
+	conflux::net_tls::UniqueBio output{BIO_new(BIO_s_mem())};
+	REQUIRE(output);
+	SSL_set0_wbio(ssl.get(), output.release());
+	std::string_view const request =
+		"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+		"GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	REQUIRE(SSL_write(ssl.get(), request.data(), static_cast<int>(request.size())) == static_cast<int>(request.size()));
+	if (notify) {
+		REQUIRE(SSL_shutdown(ssl.get()) == 0);
+	}
+	char *data{};
+	long const size = BIO_get_mem_data(SSL_get_wbio(ssl.get()), &data);
+	REQUIRE(size > 0);
+	std::string const cipher{data, static_cast<std::size_t>(size)};
+	auto socket_output = conflux::net_tls::socket_bio_no_sigpipe(client.fd());
+	REQUIRE(socket_output);
+	SSL_set0_wbio(ssl.get(), socket_output.release());
+	std::string_view remaining{cipher};
+	while (!remaining.empty()) {
+		auto const count = client.send(remaining);
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		REQUIRE(count > 0);
+		remaining.remove_prefix(static_cast<std::size_t>(count));
+	}
+	if (!notify) {
+		REQUIRE(::shutdown(client.fd(), SHUT_WR) == 0);
+	}
+	std::jthread complete{[pending] {
+		std::this_thread::sleep_for(std::chrono::milliseconds{100});
+		pending->complete(conflux::http::Response::text("first"));
+	}};
+	std::string response;
+	std::array<char, 4096> buffer{};
+	int error{};
+	for (;;) {
+		int const count = SSL_read(ssl.get(), buffer.data(), static_cast<int>(buffer.size()));
+		if (count <= 0) {
+			error = SSL_get_error(ssl.get(), count);
+			break;
+		}
+		response.append(buffer.data(), static_cast<std::size_t>(count));
+	}
+	if (notify) {
+		CHECK(error == SSL_ERROR_ZERO_RETURN);
+	} else {
+		CHECK(error != SSL_ERROR_ZERO_RETURN);
+	}
+	if (notify && version == TLS1_3_VERSION) {
+		REQUIRE(response.starts_with("HTTP/1.1 200 "));
+		CHECK(response.find("\r\n\r\nfirstHTTP/1.1 200 ") != std::string::npos);
+		CHECK(response.ends_with("\r\n\r\nsecond"));
+	} else {
+		CHECK(response.empty());
+	}
+}
+
 #endif

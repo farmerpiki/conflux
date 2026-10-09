@@ -35,7 +35,12 @@ void router_launch_sse_handler(
 	std::shared_ptr<conflux::http::SseChannel> const &channel) {
 	if (!pool->enqueue([h = std::move(handler), matched = std::move(matched), channel]() mutable {
 			conflux::http::RequestView const matched_view{matched};
-			h(matched_view, channel);
+			try {
+				h(matched_view, channel);
+			} catch (...) {
+				channel->close();
+				throw;
+			}
 			channel->close();
 		})) {
 		channel->close();
@@ -173,7 +178,8 @@ export conflux::http::Response router_defer_http_task(
 		req.form,
 		req.cookies,
 		req.files,
-		req.body};
+		req.body,
+		req.has_query()};
 }
 
 [[nodiscard]] conflux::http::Response route_handler_error_response(

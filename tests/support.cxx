@@ -260,6 +260,13 @@ std::string read_one_response(
 			continue;
 		}
 
+		int status{};
+		auto const [status_end, status_error] = std::from_chars(response.data() + 9, response.data() + 12, status);
+		if (status_error == std::errc{}
+			&& status_end == response.data() + 12
+			&& (status == 204 || status == 205 || status == 304)) {
+			break;
+		}
 		auto cl_pos = response.find("Content-Length: ");
 		if (cl_pos == std::string::npos || cl_pos > hdr_end) {
 			break;

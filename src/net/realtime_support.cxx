@@ -1,13 +1,16 @@
 module;
 #include <cerrno>
+#include <poll.h>
 #include <sys/socket.h>
 #if CONFLUX_HAS_TLS
+	#include <openssl/err.h>
 	#include <openssl/ssl.h>
 #endif
 
 export module conflux.net.http.realtime:support;
 
 import std;
+import conflux.utils;
 
 #if CONFLUX_BUILD_FUZZ
 import conflux.crypto;
@@ -64,7 +67,8 @@ bool ws_send_frame(
 	auto frame = ws_build_frame(opcode, payload);
 	std::size_t sent = 0;
 	while (sent < frame.size()) {
-		auto n = ::send(fd, frame.data() + sent, frame.size() - sent, MSG_NOSIGNAL);
+		auto const flags = MSG_NOSIGNAL | (opcode == 8 ? MSG_DONTWAIT : 0);
+		auto n = ::send(fd, frame.data() + sent, frame.size() - sent, flags);
 		if (n < 0 && errno == EINTR) {
 			continue;
 		}
@@ -77,8 +81,28 @@ bool ws_send_frame(
 }
 
 #if CONFLUX_HAS_TLS
+[[nodiscard]] bool ws_tls_wait_fd(
+	int fd,
+	short events,
+	std::atomic_flag const &closed) {
+	pollfd pfd{.fd = fd, .events = events, .revents = 0};
+	while (!closed.test()) {
+		auto const ready = ::poll(&pfd, 1, 100);
+		if (ready > 0) {
+			return (pfd.revents & (events | POLLHUP | POLLERR)) != 0;
+		}
+		if (ready < 0 && errno != EINTR) {
+			conflux::utils::eprintln(std::format("ws_tls_wait_fd: poll failed fd={} errno={}", fd, errno));
+			return false;
+		}
+	}
+	return false;
+}
 bool ws_tls_send_frame(
 	SSL *ssl,
+	int fd,
+	std::mutex &tls_mutex,
+	std::atomic_flag const &closed,
 	std::uint8_t opcode,
 	std::span<std::byte const> payload) {
 	auto frame = ws_build_frame(opcode, payload);
@@ -86,13 +110,25 @@ bool ws_tls_send_frame(
 	while (sent < frame.size()) {
 		auto const chunk =
 			std::min<std::size_t>(frame.size() - sent, static_cast<std::size_t>(std::numeric_limits<int>::max()));
-		int const n = SSL_write(ssl, frame.data() + sent, static_cast<int>(chunk));
+		int n{};
+		int err{};
+		{
+			std::scoped_lock lock{tls_mutex};
+			ERR_clear_error();
+			errno = 0;
+			n = SSL_write(ssl, frame.data() + sent, static_cast<int>(chunk));
+			if (n <= 0) {
+				err = SSL_get_error(ssl, n);
+			}
+		}
 		if (n > 0) {
 			sent += static_cast<std::size_t>(n);
 			continue;
 		}
-		int const err = SSL_get_error(ssl, n);
 		if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+			if (!ws_tls_wait_fd(fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, closed)) {
+				return false;
+			}
 			continue;
 		}
 		return false;
@@ -229,6 +265,9 @@ FrameParseStatus parse_frame_header(
 	} else if (plen == 127) {
 		if (buf.size() < off + 8) {
 			return FrameParseStatus::Incomplete;
+		}
+		if ((to_integer<std::uint8_t>(buf[off]) & 0x80U) != 0) {
+			return FrameParseStatus::ProtocolError;
 		}
 		plen = 0;
 		for (std::size_t i = 0; i < 8; ++i) {

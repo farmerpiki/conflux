@@ -1,11 +1,14 @@
 module;
 #include <arpa/inet.h>
+#include <cerrno>
+#include <climits>
 #include <fcntl.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <poll.h>
+#include <sys/socket.h>
 
 export module conflux.net.tls;
 import std;
@@ -25,7 +28,6 @@ using conflux::IoError;
 using conflux::socket_io::TcpStream;
 using conflux::uring::FileHandle;
 using conflux::utils::ascii_lower;
-using conflux::utils::wait_fd;
 
 export struct TlsError : std::runtime_error {
 	explicit TlsError(
@@ -247,6 +249,11 @@ struct ClientNameAccessors {
 			return true;
 		}
 		std::string const s{sni};
+		in_addr ipv4{};
+		in6_addr ipv6{};
+		if (::inet_pton(AF_INET, s.c_str(), &ipv4) == 1 || ::inet_pton(AF_INET6, s.c_str(), &ipv6) == 1) {
+			return true;
+		}
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 		return SSL_set_tlsext_host_name(self.native_handle(), s.c_str()) == 1;
@@ -260,15 +267,12 @@ struct ClientNameAccessors {
 			return true;
 		}
 		std::string const s{host};
-#if OPENSSL_VERSION_MAJOR >= 4
 		in_addr ipv4{};
-		if (::inet_pton(AF_INET, s.c_str(), &ipv4) == 1) {
-			return SSL_set1_ipaddr(self.native_handle(), s.c_str()) == 1;
-		}
 		in6_addr ipv6{};
-		if (::inet_pton(AF_INET6, s.c_str(), &ipv6) == 1) {
-			return SSL_set1_ipaddr(self.native_handle(), s.c_str()) == 1;
+		if (::inet_pton(AF_INET, s.c_str(), &ipv4) == 1 || ::inet_pton(AF_INET6, s.c_str(), &ipv6) == 1) {
+			return X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(self.native_handle()), s.c_str()) == 1;
 		}
+#if OPENSSL_VERSION_MAJOR >= 4
 		return SSL_set1_dnsname(self.native_handle(), s.c_str()) == 1;
 #else
 		return SSL_set1_host(self.native_handle(), s.c_str()) == 1;
@@ -276,7 +280,154 @@ struct ClientNameAccessors {
 	}
 };
 
+[[nodiscard]] bool wait_tls_fd_until(
+	int fd,
+	short events,
+	std::chrono::steady_clock::time_point deadline) {
+	for (;;) {
+		int timeout_ms = -1;
+		if (deadline != std::chrono::steady_clock::time_point::max()) {
+			auto const remaining = deadline - std::chrono::steady_clock::now();
+			if (remaining <= decltype(remaining)::zero()) {
+				errno = ETIMEDOUT;
+				return false;
+			}
+			timeout_ms = static_cast<int>(
+				std::min<long long>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count(), INT_MAX));
+		}
+		pollfd pfd{.fd = fd, .events = events, .revents = 0};
+		auto const rc = ::poll(&pfd, 1, timeout_ms);
+		if (rc < 0 && errno == EINTR) {
+			continue;
+		}
+		if (rc == 0) {
+			errno = ETIMEDOUT;
+			return false;
+		}
+		if (rc < 0 || (pfd.revents & POLLNVAL) != 0) {
+			if (rc >= 0) {
+				errno = EBADF;
+			}
+			conflux::utils::eprintln(std::format("TLS poll failed: errno={}", errno));
+			return false;
+		}
+		if ((pfd.revents & (events | POLLERR | POLLHUP)) != 0) {
+			return true;
+		}
+	}
+}
+
+struct SocketBioMethodDeleter {
+	void operator ()(
+		BIO_METHOD *method) const noexcept {
+		BIO_meth_free(method);
+	}
+};
+struct SocketBioState {
+	int fd{-1};
+	std::shared_ptr<BIO_METHOD> method{};
+};
+int socket_bio_create(
+	BIO *bio) {
+	BIO_set_init(bio, 0);
+	BIO_set_data(bio, nullptr);
+	return 1;
+}
+int socket_bio_destroy(
+	BIO *bio) {
+	if (bio != nullptr) {
+		std::unique_ptr<SocketBioState> const state{static_cast<SocketBioState *>(BIO_get_data(bio))};
+		BIO_set_data(bio, nullptr);
+		BIO_set_init(bio, 0);
+	}
+	return 1;
+}
+int socket_bio_read(
+	BIO *bio,
+	char *data,
+	int size) {
+	BIO_clear_retry_flags(bio);
+	if (size <= 0) {
+		return 0;
+	}
+	auto const &state = *static_cast<SocketBioState *>(BIO_get_data(bio));
+	int const result = static_cast<int>(::recv(state.fd, data, static_cast<std::size_t>(size), 0));
+	if (result <= 0 && BIO_sock_should_retry(result)) {
+		BIO_set_retry_read(bio);
+	}
+	return result;
+}
+int socket_bio_write(
+	BIO *bio,
+	char const *data,
+	int size) {
+	BIO_clear_retry_flags(bio);
+	if (size <= 0) {
+		return 0;
+	}
+	auto const &state = *static_cast<SocketBioState *>(BIO_get_data(bio));
+	int const result = static_cast<int>(::send(state.fd, data, static_cast<std::size_t>(size), MSG_NOSIGNAL));
+	if (result <= 0 && BIO_sock_should_retry(result)) {
+		BIO_set_retry_write(bio);
+	}
+	return result;
+}
+long socket_bio_control(
+	BIO *bio,
+	int command,
+	long argument,
+	void *pointer) {
+	auto const _ = argument;
+	switch (command) {
+	case BIO_C_GET_FD:
+		{
+			auto const *state = static_cast<SocketBioState *>(BIO_get_data(bio));
+			int const fd = state == nullptr ? -1 : state->fd;
+			if (pointer != nullptr) {
+				*static_cast<int *>(pointer) = fd;
+			}
+			return fd;
+		}
+	case BIO_CTRL_FLUSH    : return 1;
+	case BIO_CTRL_DUP      : return 0;
+	case BIO_CTRL_GET_CLOSE: return BIO_NOCLOSE;
+	case BIO_CTRL_SET_CLOSE: return 1;
+	default                : return 0;
+	}
+}
+
 } // namespace tls_detail
+export [[nodiscard]] UniqueBio socket_bio_no_sigpipe(
+	int fd) {
+	static std::shared_ptr<BIO_METHOD> const method = [] {
+		std::shared_ptr<BIO_METHOD> result{
+			BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, "conflux socket"),
+			tls_detail::SocketBioMethodDeleter{}};
+		if (!result
+			|| BIO_meth_set_create(result.get(), tls_detail::socket_bio_create) != 1
+			|| BIO_meth_set_destroy(result.get(), tls_detail::socket_bio_destroy) != 1
+			|| BIO_meth_set_read(result.get(), tls_detail::socket_bio_read) != 1
+			|| BIO_meth_set_write(result.get(), tls_detail::socket_bio_write) != 1
+			|| BIO_meth_set_ctrl(result.get(), tls_detail::socket_bio_control) != 1) {
+			result.reset();
+		}
+		return result;
+	}();
+	if (!method) {
+		return {};
+	}
+	UniqueBio bio{BIO_new(method.get())};
+	if (!bio) {
+		return {};
+	}
+	auto state = std::make_unique<tls_detail::SocketBioState>();
+	state->fd = fd;
+	state->method = method;
+	BIO_set_data(bio.get(), state.release());
+	BIO_set_init(bio.get(), 1);
+	return bio;
+}
+
 // Owns a primary server SSL_CTX plus optional per-SNI vhost contexts.
 // init_openssl_once() must be called before constructing.
 export class TlsServerContext {
@@ -337,6 +488,12 @@ public:
 	}
 	[[nodiscard]] SSL_CTX *native_handle() const noexcept { return ctx_.get(); }
 };
+export enum class TlsReadStatus : std::uint8_t {
+	data,
+	eof,
+	timeout,
+	error,
+};
 export class TlsStream : public tls_detail::ClientNameAccessors {
 	UniqueSsl ssl_;
 	int fd_{-1};
@@ -350,9 +507,12 @@ public:
 			throw TlsError{"TlsStream: SSL_new failed"};
 		}
 		tls_detail::set_tls_fd_nonblocking(fd);
-		if (SSL_set_fd(ssl_.get(), fd) != 1) {
-			throw TlsError{"TlsStream: SSL_set_fd failed"};
+		auto bio = socket_bio_no_sigpipe(fd);
+		if (!bio) {
+			throw TlsError{"TlsStream: socket BIO creation failed"};
 		}
+		SSL_set_bio(ssl_.get(), bio.get(), bio.get());
+		auto const _ = bio.release();
 		fd_ = fd;
 	}
 	TlsStream(TlsStream const &) = delete;
@@ -372,10 +532,11 @@ public:
 	// Blocking client handshake. `timeout_sec <= 0` disables timeout.
 	bool handshake_connect(
 		int timeout_sec) {
+		auto const deadline = timeout_sec > 0 ? std::chrono::steady_clock::now() + std::chrono::seconds{timeout_sec} :
+												std::chrono::steady_clock::time_point::max();
 		for (;;) {
-			if (!wait_fd(fd_, POLLIN | POLLOUT, timeout_sec)) {
-				return false;
-			}
+			ERR_clear_error();
+			errno = 0;
 			int const rc = SSL_connect(ssl_.get());
 			if (rc == 1) {
 				return true;
@@ -384,30 +545,43 @@ public:
 			if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
 				return false;
 			}
+			if (!tls_detail::wait_tls_fd_until(fd_, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline)) {
+				return false;
+			}
 		}
 	}
 	// Blocking send-all. Returns false on timeout or connection error.
 	bool write_all(
 		std::string_view data,
 		int timeout_sec) {
-		std::size_t sent = 0;
+		auto const deadline = timeout_sec > 0 ? std::chrono::steady_clock::now() + std::chrono::seconds{timeout_sec} :
+												std::chrono::steady_clock::time_point::max();
+		return write_all(data, deadline);
+	}
+	bool write_all(
+		std::string_view data,
+		std::chrono::steady_clock::time_point deadline) {
+		std::size_t sent{};
 		while (sent < data.size()) {
-			if (!wait_fd(fd_, POLLOUT, timeout_sec)) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				errno = ETIMEDOUT;
 				return false;
 			}
-			int const n = SSL_write(ssl_.get(), data.data() + sent, static_cast<int>(data.size() - sent));
+			ERR_clear_error();
+			errno = 0;
+			int const n = SSL_write(
+				ssl_.get(),
+				data.data() + sent,
+				static_cast<int>(std::min<std::size_t>(data.size() - sent, INT_MAX)));
 			if (n > 0) {
 				sent += static_cast<std::size_t>(n);
 				continue;
 			}
 			int const err = SSL_get_error(ssl_.get(), n);
-			if (err == SSL_ERROR_WANT_READ) {
-				if (!wait_fd(fd_, POLLIN, timeout_sec)) {
-					return false;
-				}
-				continue;
+			if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+				return false;
 			}
-			if (err != SSL_ERROR_WANT_WRITE) {
+			if (!tls_detail::wait_tls_fd_until(fd_, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline)) {
 				return false;
 			}
 		}
@@ -417,28 +591,41 @@ public:
 	// error/timeout. Short reads (one SSL record) are normal.
 	bool read_some(
 		std::string &out,
-		int timeout_sec) {
+		int timeout_sec,
+		std::size_t max_bytes = 4096) {
+		return read_some_status(out, timeout_sec, max_bytes) == TlsReadStatus::data;
+	}
+	[[nodiscard]] TlsReadStatus read_some_status(
+		std::string &out,
+		int timeout_sec,
+		std::size_t max_bytes = 4096) {
+		auto const deadline = timeout_sec > 0 ? std::chrono::steady_clock::now() + std::chrono::seconds{timeout_sec} :
+												std::chrono::steady_clock::time_point::max();
+		return read_some_status(out, deadline, max_bytes);
+	}
+	[[nodiscard]] TlsReadStatus read_some_status(
+		std::string &out,
+		std::chrono::steady_clock::time_point deadline,
+		std::size_t max_bytes = 4096) {
 		std::array<char, 4096> tmp{};
 		for (;;) {
-			if (!wait_fd(fd_, POLLIN, timeout_sec)) {
-				return false;
-			}
-			int const n = SSL_read(ssl_.get(), tmp.data(), static_cast<int>(tmp.size()));
+			ERR_clear_error();
+			errno = 0;
+			int const n = SSL_read(ssl_.get(), tmp.data(), static_cast<int>(std::min(tmp.size(), max_bytes)));
 			if (n > 0) {
 				out.append(tmp.data(), static_cast<std::size_t>(n));
-				return true;
+				return TlsReadStatus::data;
 			}
 			int const err = SSL_get_error(ssl_.get(), n);
-			if (err == SSL_ERROR_WANT_READ) {
-				continue;
+			if (err == SSL_ERROR_ZERO_RETURN) {
+				return TlsReadStatus::eof;
 			}
-			if (err == SSL_ERROR_WANT_WRITE) {
-				if (!wait_fd(fd_, POLLOUT, timeout_sec)) {
-					return false;
-				}
-				continue;
+			if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+				return TlsReadStatus::error;
 			}
-			return false;
+			if (!tls_detail::wait_tls_fd_until(fd_, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline)) {
+				return errno == ETIMEDOUT ? TlsReadStatus::timeout : TlsReadStatus::error;
+			}
 		}
 	}
 	void shutdown_safe() noexcept {
@@ -613,6 +800,15 @@ export class TcpTlsStream : public tls_detail::ClientNameAccessors {
 	std::array<std::uint8_t, 16384> scratch_{};
 	using TP = std::chrono::steady_clock::time_point;
 	using ms = std::chrono::milliseconds;
+	[[nodiscard]] static TP deadline_after(
+		ms timeout) noexcept {
+		if (timeout.count() <= 0) {
+			return TP::max();
+		}
+		auto const now = std::chrono::steady_clock::now();
+		auto const maximum = std::chrono::floor<ms>(TP::max() - now);
+		return timeout >= maximum ? TP::max() : now + timeout;
+	}
 	[[nodiscard]] wroot::Task<void> drain_wbio_until(
 		TP deadline,
 		CancelMode cm = CancelMode::throw_cancelled) {
@@ -637,48 +833,10 @@ export class TcpTlsStream : public tls_detail::ClientNameAccessors {
 				if (now >= deadline) {
 					throw IoError{ETIMEDOUT, "tcp: send timed out"};
 				}
-				auto remaining = std::chrono::ceil<ms>(deadline - now);
+				auto const remaining = deadline == TP::max() ? ms{0} : std::chrono::ceil<ms>(deadline - now);
 				auto child = stream_.async_write_borrowed(
 					std::span<std::uint8_t const>{scratch_.data() + off, static_cast<std::size_t>(got) - off},
 					remaining);
-				try {
-					std::size_t const n = co_await cancel_->await_child(std::move(child));
-					if (n == 0) {
-						throw IoError{ECONNRESET, "tcp: connection closed"};
-					}
-					off += n;
-				} catch (wroot::CancelledError const &) {
-					if (cm == CancelMode::return_early) {
-						co_return;
-					}
-					throw;
-				}
-			}
-		}
-	}
-	[[nodiscard]] wroot::Task<void> drain_wbio_for(
-		ms per_write,
-		CancelMode cm = CancelMode::throw_cancelled) {
-		for (;;) {
-			int const pend = BIO_pending(wbio_);
-			if (pend <= 0) {
-				co_return;
-			}
-			int const want = static_cast<int>(std::min(scratch_.size(), static_cast<std::size_t>(pend)));
-			int const got = BIO_read(wbio_, reinterpret_cast<char *>(scratch_.data()), want);
-			if (got <= 0) {
-				co_return;
-			}
-			std::size_t off = 0;
-			while (off < static_cast<std::size_t>(got)) {
-				if (cm == CancelMode::throw_cancelled) {
-					cancel_->throw_if_cancelled();
-				} else if (cancel_->is_cancelled()) {
-					co_return;
-				}
-				auto child = stream_.async_write_borrowed(
-					std::span<std::uint8_t const>{scratch_.data() + off, static_cast<std::size_t>(got) - off},
-					per_write);
 				try {
 					std::size_t const n = co_await cancel_->await_child(std::move(child));
 					if (n == 0) {
@@ -701,7 +859,7 @@ export class TcpTlsStream : public tls_detail::ClientNameAccessors {
 		if (now >= deadline) {
 			throw IoError{ETIMEDOUT, "tcp: recv timed out"};
 		}
-		auto remaining = std::chrono::ceil<ms>(deadline - now);
+		auto const remaining = deadline == TP::max() ? ms{0} : std::chrono::ceil<ms>(deadline - now);
 		auto child = stream_.async_recv_borrowed(std::span<std::uint8_t>{scratch_}, remaining);
 		auto const got = co_await cancel_->await_child(std::move(child));
 		if (got == 0) {
@@ -778,7 +936,7 @@ public:
 	[[nodiscard]] wroot::Task<std::size_t> read_some(
 		std::span<std::uint8_t> dst,
 		ms per_recv) {
-		auto const deadline = std::chrono::steady_clock::now() + per_recv;
+		auto const deadline = deadline_after(per_recv);
 		for (;;) {
 			cancel_->throw_if_cancelled();
 			int const n = SSL_read(ssl_.get(), reinterpret_cast<char *>(dst.data()), static_cast<int>(dst.size()));
@@ -802,7 +960,7 @@ public:
 	}
 	[[nodiscard]] wroot::Task<void> write_all(
 		std::span<std::uint8_t const> src,
-		ms per_write) {
+		TP deadline) {
 		std::size_t sent = 0;
 		while (sent < src.size()) {
 			cancel_->throw_if_cancelled();
@@ -812,21 +970,25 @@ public:
 				static_cast<int>(src.size() - sent));
 			if (n > 0) {
 				sent += static_cast<std::size_t>(n);
-				co_await drain_wbio_for(per_write);
+				co_await drain_wbio_until(deadline);
 				continue;
 			}
 			int const err = SSL_get_error(ssl_.get(), n);
 			if (err == SSL_ERROR_WANT_READ) {
-				auto const deadline = std::chrono::steady_clock::now() + per_write;
 				co_await fill_rbio(deadline);
 				continue;
 			}
 			if (err == SSL_ERROR_WANT_WRITE) {
-				co_await drain_wbio_for(per_write);
+				co_await drain_wbio_until(deadline);
 				continue;
 			}
 			throw TlsError{"TcpTlsStream: write failed"};
 		}
+	}
+	[[nodiscard]] wroot::Task<void> write_all(
+		std::span<std::uint8_t const> src,
+		ms timeout) {
+		return write_all(src, deadline_after(timeout));
 	}
 	[[nodiscard]] wroot::Task<void> close(
 		ms close_drain_timeout) {
@@ -834,7 +996,7 @@ public:
 			co_return;
 		}
 		SSL_shutdown(ssl_.get());
-		co_await drain_wbio_for(close_drain_timeout, CancelMode::return_early);
+		co_await drain_wbio_until(deadline_after(close_drain_timeout), CancelMode::return_early);
 		co_await stream_.async_close();
 	}
 	[[nodiscard]] SSL *native_handle() const noexcept { return ssl_.get(); }

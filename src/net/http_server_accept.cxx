@@ -88,7 +88,7 @@ bool Ring::adopt_direct_accept_slot_or_disable(
 	conflux::utils::eprintln(
 		std::format("handle_accept: adopt_kernel_allocated failed slot={} — stopping direct accept", fd));
 	accepted_sockets_direct = false;
-	submit_cancel_by_ud(raw_, pack(Op::Accept, 0, listen_fd), 0);
+	cancel_accept_or_defer();
 	submit_direct_slot_close_or_defer(fd);
 	return false;
 }
@@ -101,6 +101,7 @@ void Ring::reset_accepted_connection(
 	conn.fd = fd;
 	conn.accepted_direct = accepted_direct;
 	conn.recv_armed = false;
+	conn.recv_eof = false;
 	conn.last_recv_cqe_flags = {};
 	conn.have_last_recv_cqe_flags = false;
 	conn.have_incremental_buf_id = false;
@@ -111,6 +112,9 @@ void Ring::reset_accepted_connection(
 	conn.own_response.clear();
 	conn.written = 0;
 	conn.request_bytes = 0;
+	conn.http1_header_scan = {};
+	conn.http1_pending_body_bytes = 0;
+	conn.http1_is_http10 = false;
 	conn.request_in_progress = false;
 	conn.request_started = {};
 	conn.is_sse = false;
@@ -118,6 +122,7 @@ void Ring::reset_accepted_connection(
 	conn.is_deferred = false;
 	conn.deferred_head_only = false;
 	conn.sse_efd = -1;
+	conn.sse_poll_slot = -1;
 	conn.sse_channel.reset();
 	conn.deferred_efd = -1;
 	conn.deferred_response.reset();
@@ -145,6 +150,7 @@ void Ring::reset_accepted_connection(
 	conn.streamed_delivered = 0;
 	conn.streamed_splice_in_flight = false;
 	conn.zc_state.waiting_notification = false;
+	conn.zc_abort_queued = false;
 	conn.zc_state.after_notification = conflux::http::SendZcPendingAction::none;
 	conn.zc_state.close_after_notification = false;
 	conn.zc_tls_bypass_counted = false;
@@ -190,14 +196,14 @@ void Ring::reset_connection_protocol_state(
 	conn.h2_session.reset();
 	conn.h2_ctx.reset();
 	conn.h2_streams.clear();
+	conn.h2_buffered_body_bytes = 0;
 	conn.h2_closed_streams.clear();
-	conn.h2_stream_window_updates.clear();
-	conn.h2_max_client_stream_id = 0;
 	conn.h2_client_preface_seen = false;
+	conn.h2_continuation_stream = 0;
+	conn.h2_prevalidate_pending.clear();
+	conn.h2_frame_started = {};
 	conn.h2_pending_send.clear();
 	conn.is_h2 = false;
-	conn.h2_sse_stream_id = -1;
-	conn.h2_sse_pending_wait = false;
 #endif
 }
 

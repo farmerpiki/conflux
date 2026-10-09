@@ -76,8 +76,10 @@ struct Url {
     u16         port{80};        // defaults: 80 (http), 443 (https)
     std::string path{"/"};
     std::string query;           // raw, no leading '?'
+    bool        query_present{false};
 
     static std::expected<Url, UrlError> parse(std::string_view input);
+    bool has_query() const noexcept;
     bool uses_default_port() const noexcept;
     std::size_t origin_form_target_size() const noexcept;
     void append_origin_form_target(std::string& out) const;
@@ -92,8 +94,21 @@ Parse contract:
 - Empty or > 8192 bytes → `UrlError`.
 - Missing `://` or scheme not `http`/`https` → `UrlError`.
 - IPv6 literals must be bracketed (`http://[::1]:8080/`).
+- Malformed IP literals, unbracketed IPv6, invalid registered-name characters,
+  and userinfo are rejected during parsing. Fallible setup reports `UrlError`
+  before a request can reach the transport.
 - `port == 0` → `invalid_port`.
+- An empty port component uses the scheme default (`http://example.com:/` uses port 80).
 - Empty path defaults to `/`.
+- Query presence is preserved: `/path` and `/path?` remain distinct in rendering,
+  request targets, and redirect resolution. `has_query()` is true for an explicit
+  delimiter or a nonempty `query`; setting a query parameter marks it present.
+- Percent-encoded ASCII registered host names are decoded before DNS, TLS, and
+  connection pooling. Escaped authority delimiters, controls, malformed escapes, and
+  non-ASCII host names return `invalid_host`. Supply internationalized domains as
+  ASCII ACE (`xn--...`) names; Conflux does not perform IDNA conversion.
+- Manually assembled `Url` values must already have an ASCII host without URI
+  escapes. Client sends reject unsupported host representations before DNS.
 
 ### `HttpFields`
 
@@ -118,7 +133,7 @@ struct HttpTimeouts {
 };
 ```
 
-`<= 0` means indefinite. Resolution is whole seconds (ceiling). `between_bytes` bounds async response-body receive as one body deadline after headers are parsed, not as a fresh budget for every fragment. `resolve` is advisory for the blocking client when it falls back to `getaddrinfo`, which honors only the global resolver timeout, not this field.
+`<= 0` means indefinite. Blocking connect, TLS, write, and per-read body budgets round up to whole seconds; response-header deadlines and async budgets retain millisecond precision. All request writes share one deadline across headers, body, and partial sends. `between_bytes` bounds async response-body receive as one body deadline after headers are parsed, not as a fresh budget for every fragment. `resolve` is advisory for the blocking client when it falls back to `getaddrinfo`, which honors only the global resolver timeout, not this field.
 
 ### `HttpError` & `HttpErrorKind`
 
@@ -163,6 +178,10 @@ failure, or TLS failure.
 - `os_errno == 0` means the failure is framework-classified, timeout/deadline,
   cancellation, protocol, or TLS state. Do not treat it as errno success.
 
+Async response receive errors use timeout wording only for `ETIMEDOUT`. Other
+I/O failures name the header or body receive operation and include the actual
+system error; `kind`, `phase`, and `os_errno` retain their existing classification.
+
 For retry policy, prefer phase-based decisions: retry connect/first-byte
 timeouts only when the request is idempotent or explicitly replayable; retry
 between-byte read failures only when the application can discard the partial
@@ -187,6 +206,12 @@ struct HttpTelemetry {
 
 Always populated on success. On failure the partial telemetry is **not** returned — only `HttpError`.
 
+Both client lanes record `peer_addr` for the connected endpoint. `ttfb` covers
+waiting for the final response header block, including informational responses.
+`body` covers the remaining body reception after parsing those headers and
+excludes connection shutdown. Bytes buffered with the headers can make this
+phase very short.
+
 ### `ClientResponse`
 
 ```cpp
@@ -195,6 +220,7 @@ struct ClientResponseHead {
     std::string               status_text{"Bad Gateway"};
     HttpFields                headers{true};         // case-insensitive
     std::vector<std::string>  set_cookies;            // raw Set-Cookie values, in order
+    std::string_view          version{"HTTP/1.1"};
 };
 
 struct ClientResponse {
@@ -215,10 +241,14 @@ struct ClientStreamResponse {
 using ClientStreamResult = std::expected<ClientStreamResponse, HttpError>;
 ```
 
+`head.version` is a literal-backed view of the received `HTTP/1.0` or
+`HTTP/1.1` version, including streaming responses. It remains valid after
+the response storage moves.
+
 Header rules on the response:
-- All hop-by-hop headers (`connection`, `keep-alive`, `te`, `trailers`, `transfer-encoding`, `upgrade`, `proxy-authenticate`, `proxy-authorization`) are **stripped** before being placed in `headers`.
+- All hop-by-hop headers (`connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `trailers`, `transfer-encoding`, `upgrade`, `proxy-authenticate`, `proxy-authorization`) are **stripped** before being placed in `headers`.
 - `Set-Cookie` values are **never** in `headers` — they are split into `set_cookies` in arrival order.
-- `Content-Length` and `Transfer-Encoding` are consumed by the transport and are not surfaced in `headers`.
+- `Content-Length` is retained in `headers`; `Transfer-Encoding` is consumed by the transport and stripped.
 - `body` is fully decoded: chunked transfer is de-chunked, `Content-Length` body is read to length, EOF-delimited body is read to socket close.
 
 Body for `HEAD` is always empty even if the server sends one.
@@ -252,7 +282,7 @@ public:
 };
 ```
 
-The factories **throw `std::invalid_argument`** if the URL fails to parse. If you want fallible construction, parse `Url::parse` yourself first and pass the `Url` via `.url(Url)`.
+The factories **throw `std::invalid_argument`** if the URL fails to parse. For fallible construction, parse `Url::parse` first and pass the result via `.url(Url)`. Both typed URL builder entry points normalize the scheme to lowercase. Clients validate the scheme, port, host, request-target form, and wire fields before resolving or connecting; invalid constructed URLs return a protocol error.
 
 ### `ClientRequest::Builder`
 
@@ -308,7 +338,7 @@ conflux::http::codec::json::set_body(b, doc);
 auto req = std::move(b).build();
 ```
 
-Execution policy:
+Execution policy: `.timeouts()` overrides the entire timeout set, including values equal to the built-in defaults. Without it, requests inherit the client defaults. Redirects preserve whether the override was supplied.
 ```cpp
 .timeouts(HttpTimeouts)
 .follow_redirects(int max = 10) .disable_redirects()
@@ -357,17 +387,33 @@ names to `extra_redirect_sensitive_headers`; matching is case-insensitive.
 ### `blocking_send` contract
 
 Sequence:
-1. **DNS** — uses `opts.resolver` (`conflux::net::dns::Resolver*`) when provided; otherwise uses `getaddrinfo(AF_UNSPEC, SOCK_STREAM)`. Tries every address until one connects.
-2. **Connect** — non-blocking + `poll(POLLOUT)` honoring `timeouts.connect`. Records `peer_addr` in telemetry.
+1. **DNS** — uses `opts.resolver` (`conflux::net::dns::Resolver*`) when provided; otherwise uses `getaddrinfo(AF_UNSPEC, SOCK_STREAM)`. Tries addresses until one connects or the connect deadline expires.
+2. **Connect** — non-blocking + `poll(POLLOUT)` honoring one `timeouts.connect` deadline across staggered address attempts. A pending attempt remains active while another address starts after 250 ms; the alternate address family is tried second when available. Successful connections cancel remaining attempts. Records `peer_addr` in telemetry.
 3. **TLS handshake** (https only) — `SSL_connect` honoring `timeouts.tls`. SNI from `.server_name()` else URL host. Hostname verification on when `verify_peer && opts.verify_peer`. Builds a fresh `TlsContext` per new connection — no session cache.
-4. **Send** — request line + merged headers (`opts.default_headers` first, then request, request wins). Skips caller-supplied hop-by-hop and `Content-Length` headers, including defaults. `Host` is regenerated from the URL unless explicitly set on the request (used by the proxy's `preserve_host` option). Emits `Connection: keep-alive` when the blocking pool is enabled and `Connection: close` otherwise, plus one `Content-Length` calculated from a non-empty body. No `Transfer-Encoding: chunked` is sent.
-5. **Receive headers** — read until `\r\n\r\n`, capped at `opts.max_header_bytes + 4096`. Records `ttfb`. Informational `100`, `102`, and `103` responses are consumed until a final response arrives; `101` remains the protocol-switch response.
+4. **Send** — request line + merged headers (`opts.default_headers` first, then request, request wins). Skips caller-supplied hop-by-hop and `Content-Length` headers, including defaults. `Host` is regenerated from the URL unless explicitly set on the request (used by the proxy's `preserve_host` option). Emits `Connection: keep-alive` when the blocking pool is enabled and `Connection: close` otherwise, plus one `Content-Length` calculated from a non-empty body. Exact `POST`, `PUT`, and `PATCH` methods also send `Content-Length: 0` when their body is empty; other methods omit the field for empty bodies. No `Transfer-Encoding: chunked` is sent.
+5. **Receive headers** — read until `\r\n\r\n`, adding 4096 bytes of read-ahead to `opts.max_header_bytes` with the read budget saturating at `SIZE_MAX`. Header validation still enforces the configured header cap. This applies to blocking, streaming, and async response-head reads, including retries after informational responses. Records `ttfb`. Informational `100`, `102`, and `103` responses are consumed until a final response arrives; `101` remains the protocol-switch response.
 6. **Parse status + headers** — requires HTTP/1.0 or HTTP/1.1, an exact three-digit status, valid header syntax, and a supported transfer coding. The client decodes only a single final `chunked` transfer coding and rejects other codings or ordering. It drops hop-by-hop fields, separates `Set-Cookie`, and captures `Content-Length` / `Transfer-Encoding`.
 7. **Receive body** — chunked → de-chunk; `Content-Length` → read exact; otherwise → read to EOF. Capped at `opts.max_body_bytes` regardless of mode; async receive also enforces `timeouts.between_bytes` as one body deadline after headers.
 8. **Settle the connection** — return an eligible self-delimited HTTP/1.1 connection to the bounded idle pool; otherwise close it.
 
 Method-specific:
 - `HEAD`, `1xx`, `204`, and `304` skip body receive; final `body` is empty.
+- CONNECT tunnels are unsupported; requests return a protocol error before DNS resolution or connection establishment.
+
+The body limit applies to received payload, including bytes delivered with the
+headers. Representation lengths advertised by HEAD or 304 responses do not
+consume this limit. EOF-delimited responses succeed only on a clean transport
+close; a timeout or failed read returns an error in buffered and streaming mode.
+IPv6 brackets are retained in HTTP authorities and removed for resolution and
+certificate checks. Numeric IP addresses are verified as IP identities and are
+not sent as SNI names.
+
+Blocking TLS operations try OpenSSL before waiting for socket readiness, so
+buffered plaintext is consumed immediately. Handshake retries share one absolute
+deadline and wait for the direction requested by OpenSSL.
+`TlsStream::read_some_status` distinguishes data, clean EOF, timeout, and error;
+its optional `max_bytes` bounds the read to a remaining body length. The boolean
+`read_some` reports whether data was read.
 
 The blocking pool is shared by copies of one `HttpClient` and synchronized for
 concurrent callers. Its key contains scheme, host, port, effective TLS server
@@ -425,13 +471,21 @@ opening a streaming response.
 | All addresses fail to `connect` | `connect` | `connect` | `os_errno` |
 | TLS context construction fails | `tls` | `tls` | `message` |
 | TLS handshake fails | `tls` | `tls` | `tls_alert`, `verify_reason` (when verify failed) |
+| Invalid outgoing URL, method, target, Host, or header field | `protocol` | `write` | `message` |
 | `send` fails | `write` | `write` | `os_errno` |
-| Headers exceed cap or no `\r\n\r\n` arrived | `header_too_large` / `protocol` | — | `message` |
-| Status line malformed / non-numeric / out of `[100,999]` | `protocol` | — | `message` |
-| Body exceeds `max_body_bytes` (any mode) | `body_too_large` | — | `message` |
+| Headers exceed cap or no `\r\n\r\n` arrived | `header_too_large` / `protocol` | `first_byte` | `message` |
+| Status line malformed / non-numeric / out of `[100,599]` | `protocol` | `first_byte` | `message` |
+| Invalid response field or framing, or too many informational responses | `protocol` | `first_byte` | `message` |
+| Advertised Content-Length exceeds `max_body_bytes` for a response with a body | `body_too_large` | `first_byte` | `message` |
+| Received body exceeds `max_body_bytes` | `body_too_large` | `between_bytes` | `message` |
 | Chunked decode invalid or `recv` failed mid-body | `read` (or `protocol`) | `between_bytes` | `os_errno` |
+| Redirect limit exhausted or followed redirect URL is invalid, including absolute and network-path references | `redirect_limit` / `protocol` | `first_byte` | `message` |
 
-A `poll` timeout currently surfaces as `read` / `write` (whichever phase was waiting), with `os_errno == 0`. There is no distinct `timeout` kind in Phase 1 even though the enum reserves one.
+Outgoing wire validation uses `write` for request preparation even before socket I/O. Response-head validation uses `first_byte`, including nested Content-Length parsing failures. These validation errors leave `os_errno` at zero.
+
+Body processing uses `between_bytes`, including body-limit failures in buffered and streaming responses. Redirect decisions use `first_byte` because they depend on the received response head. Body-limit and redirect validation errors leave `os_errno` at zero.
+
+Timeout errors identify the waiting phase. Blocking header and body read deadlines use `HttpErrorKind::timeout`; write failures and async I/O errors retain their phase-specific kind and report `ETIMEDOUT` in `os_errno`.
 
 ## Chunked decoding
 
@@ -465,7 +519,7 @@ thread for `poll`/socket/TLS I/O.
 - HTTPS support is enabled only when `CONFLUX_HAS_TLS=1` for the client target. In builds without TLS support, the HTTP client still builds and plain `http://` requests work, but any `https://` request fails with `kind == tls`, `message == "TLS not available (built without TLS)"`.
 - `verify_peer == true` is the default. Verification uses either `opts.ca_bundle_path` or OpenSSL's default trust store.
 - SNI and hostname verification both target `request.server_name()` if set, else `url.host`. To talk to a server whose certificate names a host that differs from the IP you're dialing, set both `.url("https://10.0.0.5/...")` and `.server_name("api.internal")`.
-- `tls_cipher` / `tls_version` / `tls_verified` in telemetry reflect the established session.
+- `tls_cipher` / `tls_version` / `tls_verified` and `negotiated_protocol` describe the terminal redirect hop. Durations and byte counters aggregate all hops; a terminal plain HTTP connection has empty TLS identity fields and `tls_verified == false`.
 
 ## Limits & defaults summary
 
@@ -509,6 +563,12 @@ conflux::http::async_send(
     HttpClient const& client,
     SocketTaskRing&   ring,
     ClientRequest const& req);
+
+[[nodiscard]] conflux::work::root::Task<ClientResult>
+conflux::http::async_send(
+    HttpClient const& client,
+    RequestRingRef ring,
+    ClientRequest const& req);
 ```
 
 Use `async_blocking_send(...)` when a caller wants the async transport behavior
@@ -531,9 +591,18 @@ already-submitted DNS, connect, TLS, write, and read work. Once `async_send`
 has produced a terminal `ClientResult` or error, later cancellation does not
 rewrite that result.
 
+The `RequestRingRef` overload accepts `RequestContext::ring`. An empty reference
+returns an already completed `Task<ClientResult>` containing an error with
+`kind == HttpErrorKind::protocol`, `phase == HttpPhase::connect`, `os_errno == 0`,
+and message `async HTTP client request ring is unavailable`. It performs no DNS
+or transport work. HTTP/1 and HTTP/2 context routes provide a request ring;
+HTTP/3 context routes currently provide an empty reference. HTTP/3 handlers can
+use the existing `async_send` overload with an explicitly supplied, caller-owned
+`UringExecutor` for outbound requests.
+
 **Features:**
 
-- HTTP and HTTPS (async TLS via `TcpTlsStream` with memory BIOs, deadline-aware handshake/read/write)
+- HTTP and HTTPS (async TLS via `TcpTlsStream` with memory BIOs, deadline-aware handshake/read/write; TLS request writes retain one absolute deadline across drains and retries, and nonpositive receive timeouts remain indefinite)
 - Happy Eyeballs (RFC 8305 v1): `staggered_parallel_connect` with 250 ms stagger, 10 ms fast-fail poll
 - Write timeout: `submit_send_timeout_borrowed` (linked SQE + timeout)
 - Cancellation-safe close: `CloseState` shields close SQE from outer cancel
@@ -544,7 +613,7 @@ rewrite that result.
 |---|---|---|
 | HTTP/1.1 | Yes | Yes |
 | HTTPS / TLS | Yes | Yes (via `TcpTlsStream`) |
-| Happy Eyeballs | No (sequential) | Yes (RFC 8305 stagger) |
+| Happy Eyeballs | Yes (250 ms stagger) | Yes (RFC 8305 stagger) |
 | Connection pool | Yes, bounded HTTP/1.1 idle pool | No |
 | Redirect following | Yes | Yes |
 | Content-encoding decode | No | No |
@@ -584,3 +653,15 @@ Remaining transport gaps:
 - JSON document request-body helpers are free functions in `conflux.net.http.json`; there is intentionally no `body_json(NodeRef)` member on `ClientRequest::Builder`. The helpers are provider-boundary based, so framework-facing code should not call `Document::dump()` directly.
 
 Builder/Request/Response/Telemetry/Error shapes are not expected to change.
+
+A TLS server-name override is retained across same-origin redirects and cleared for redirects to another origin. The redirected URL supplies the new TLS identity.
+
+A 303 redirect drops the request body and its content metadata from both request headers and client defaults. These defaults remain cleared for later hops in that redirect chain. A 307 or 308 redirect retains the method, body, and content metadata.
+
+HTTP/1 response parsers reject status codes outside 100–599 as protocol errors.
+
+Both clients apply one precise `first_byte` deadline across all response-header fragments and informational responses. Blocking TLS request headers and body share one write deadline, which successful partial writes do not renew.
+
+Resolved redirect URLs are validated before request construction; oversized relative redirects return a protocol error through `ClientResult`. Async phase deadlines saturate at the clock maximum for very large positive budgets, and nonpositive DNS resolve budgets remain indefinite.
+
+Blocking TLS socket writes suppress SIGPIPE per write without changing process signal handlers, including TLS records emitted during handshake, reads, and shutdown. Blocking buffered and streaming response body deadlines report `HttpErrorKind::timeout` for fixed-length, chunked, and EOF framing.

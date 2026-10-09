@@ -3,6 +3,7 @@
 
 import conflux.types;
 import conflux.net.http.send_zc_state;
+import conflux.net.http.server_types;
 
 using namespace conflux::http;
 

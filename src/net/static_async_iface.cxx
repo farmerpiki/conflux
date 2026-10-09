@@ -4,6 +4,7 @@ import conflux.types;
 import std;
 import conflux.work;
 import conflux.file_io;
+import conflux.file_io_sync;
 import conflux.net.http.server_types;
 import conflux.net.http.static_files;
 import conflux.net.http.static_core;
@@ -28,23 +29,23 @@ Response handle_static_get(
 
 Response handle_static_get_request(
 	std::string const &rd,
-	int root_fd,
+	std::shared_ptr<conflux::file_io_sync::UniqueFd> const &root_dir_fd,
 	StaticOptions const &sopts,
 	RequestView const &req,
-	detail::StaticCacheStore &static_cache);
+	std::shared_ptr<detail::StaticCacheStore> const &static_cache);
 
 Response handle_static_put(
 	std::string const &rd,
-	int root_fd,
+	std::shared_ptr<conflux::file_io_sync::UniqueFd> const &root_dir_fd,
 	StaticOptions const &sopts,
 	RequestView const &req,
-	detail::StaticCacheStore &static_cache);
+	std::shared_ptr<detail::StaticCacheStore> const &static_cache);
 
 Response handle_static_delete(
 	std::string const &rd,
-	int root_fd,
+	std::shared_ptr<conflux::file_io_sync::UniqueFd> const &root_dir_fd,
 	StaticOptions const &sopts,
 	RequestView const &req,
-	detail::StaticCacheStore &static_cache);
+	std::shared_ptr<detail::StaticCacheStore> const &static_cache);
 
 } // namespace conflux::http

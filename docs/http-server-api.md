@@ -249,6 +249,7 @@ INI configuration exposes these knobs in `[server]`:
 
 ```ini
 max_body_size = 1048576
+max_h2_buffered_body_bytes = 16777216
 request_timeout_ms = 30000
 tls_sniff_timeout_ms = 10000
 max_request_line_size = 8192
@@ -256,10 +257,18 @@ max_header_line_size = 8192
 max_headers = 100
 max_header_block_size = 65536
 max_chunks = 100000
+max_parameter_fields = 1024
 ```
 
+`max_h2_buffered_body_bytes` bounds aggregate buffered request payload bytes on
+one HTTP/2 connection (16 MiB by default). The server resets a stream with
+ENHANCE_YOUR_CALM when additional DATA would exceed this budget. Bytes retained
+for deferred requests remain charged until their streams close; ordinary
+synchronous requests release their charge after dispatch. Zero admits empty
+bodies only. Streaming upload queues use their separate queue capacity.
+
 HTTP/3 has a separate `[http3].max_body_size` knob; it defaults to the same
-1 MiB cap as HTTP/1 request bodies.
+1 MiB cap as HTTP/1 request bodies. `[http3].max_buffered_body_bytes` bounds aggregate retained buffered request payload bytes per HTTP/3 connection (16 MiB by default). Additional DATA that exceeds this budget resets that stream with H3_EXCESSIVE_LOAD. Synchronous dispatch releases its charge; deferred requests remain charged until their streams close. Zero admits empty buffered bodies only; streaming upload queues retain their separate capacity limit. Mapped-file response readers retain the mapping and submit its window directly without a full file copy.
 
 `Config::feature_fallback` controls how requested optional runtime features are
 handled when host capabilities do not match the config:
@@ -305,6 +314,9 @@ struct OwnedRequest {
     HttpFields  cookies;
     std::vector<UploadedFile> files;
     std::string body;
+    bool query_present{false};
+
+    bool has_query() const noexcept;
 };
 
 struct RequestView {
@@ -321,7 +333,9 @@ struct RequestView {
     HttpFieldsView   cookies;
     std::span<UploadedFile const> files;
     std::string_view body;
+    bool query_present{false};
 
+    bool has_query() const noexcept;
     OwnedRequest to_owned() const;
 };
 
@@ -341,14 +355,32 @@ struct UploadedFile {
 };
 ```
 
-`data` and `filename` borrow from the request body. They are valid only for the handler's lifetime. Call `to_owned()` if you need them beyond the handler return.
+`data` borrows from the request body. Unescaped file metadata also borrows from
+the request body; metadata containing quoted-pair escapes is decoded into
+file-owned strings while the payload remains borrowed. These views are valid
+for the handler's lifetime. Call `to_owned()` to retain the complete file beyond
+the handler return. A `filename` parameter identifies a file part even when its
+value is empty.
 
 ### Query string and path parameters
 
 `path` excludes the query. `query_string` preserves the raw query bytes without
 the leading `?`, including ordering, duplicate keys, percent encoding, empty
 values, and plus signs; `query` is the parsed convenience view. Reverse proxy
-routes forward `query_string` unchanged.
+routes forward `query_string` unchanged. `query_present` records an explicit
+query delimiter even when the raw query is empty. `has_query()` is true when
+that flag is set or `query_string` is nonempty, distinguishing `/path?` from
+`/path`. The positional `RequestView` constructor appends an optional
+`bool query_present = false` argument after the body. Manually constructed
+requests with an empty query and an explicit delimiter must set that flag.
+
+Borrowed, owned, matched, and deferred requests retain query presence.
+HTTP/1, HTTP/2, and HTTP/3 preserve it for buffered requests and streaming
+uploads. Proxy targets preserve the delimiter, and response-cache lookup and
+invalidation use distinct identities for absent and explicitly empty queries.
+Trailing-slash and static-directory redirects preserve the same distinction,
+including static work executed through an offload pool.
+
 Proxy requests discard incoming `Content-Length` and `Transfer-Encoding` headers;
 the client serializer generates a single length for a non-empty forwarded body.
 
@@ -499,6 +531,14 @@ app.post("/upload", [](http::UploadBody body) -> conflux::work::Task<http::Respo
 });
 ```
 
+HTTP/1 and HTTP/2 ordinary and upload context routes provide a
+`RequestContext::ring` backed by their socket task ring. HTTP/3 ordinary and
+upload context routes provide an empty `RequestRingRef`; check its boolean value
+before using `as<SocketTaskRing>()`. Passing that empty reference to the public
+`async_send(client, ctx.ring, request)` overload returns an already completed
+`Task<ClientResult>` with `HttpErrorKind::protocol`, `HttpPhase::connect`,
+`os_errno == 0`, and message `async HTTP client request ring is unavailable`.
+
 `UploadBody::save_to()` additionally requires an active async file reader. The
 HTTP/1 and HTTP/2 server-ring paths provide one; HTTP/3 handlers should consume
 chunks with `read()` or `discard()` until its separate QUIC owner gains async
@@ -529,6 +569,11 @@ app.post("/multipart", [](http::MultipartUpload upload)
 });
 ```
 
+Buffered and streaming multipart parsing decode quoted-pair escapes in `name`,
+`filename`, and `boundary` parameters. `MultipartPartBegin::has_filename` records
+whether the part supplied a `filename` parameter; `is_file()` remains true for
+`filename=""`.
+
 `MultipartPartBegin` header and metadata views and `MultipartPartData` bytes are
 valid until the next `MultipartUpload::read()` call. Copy anything that must be
 retained. Defaults cap each part at 16 KiB of headers, 100 headers, and the
@@ -538,6 +583,8 @@ single-consumer, async-only, and cannot be combined with buffered body
 extractors or raw `UploadBody`. `discard()` validates and drains the complete
 multipart stream so a successfully consumed request can remain reusable.
 Parser failures increment `metrics.uploads.multipart_parse_errors`.
+The part-header byte limit excludes the terminating CRLFCRLF sequence, including
+when that sequence arrives across multiple upload chunks.
 
 ```cpp
 // First-contact handler: runs inline on the HTTP ring thread and borrows the request.
@@ -572,6 +619,10 @@ extractors, and `Response` until they have a concrete need for this surface.
 Raw router path patterns support `{param}` segment captures and `*` wildcards.
 Raw handlers can inspect captures through `req.params`; fixed-string app routes
 should prefer typed captures.
+
+Capture names must be unique within a single pattern, including typed and
+wildcard captures. `Router` registration throws `std::invalid_argument` for
+duplicate names; `App::validate()` reports `invalid_pattern`.
 
 ```cpp
 using NextHandler = CloneableFunction<Response(RequestView const&)>;
@@ -771,7 +822,7 @@ public:
     static Response redirect(std::string_view location, int status = 302);
     static Response not_found(std::string_view path = {});
     static Response bad_request(std::string_view detail = {});
-    static Response unauthorized(std::string_view www_authenticate = {});
+    static Response unauthorized(std::string_view www_authenticate);
     static Response forbidden(std::string_view detail = {});
     static Response method_not_allowed(std::initializer_list<std::string_view> allowed = {});
     static Response unprocessable_entity(std::string_view detail = {});
@@ -796,6 +847,15 @@ as `http::text(...)`, `http::not_found(...)`, `http::bad_request(...)`,
 `http::unauthorized(...)`, `http::method_not_allowed(...)`,
 `http::content_too_large()`, and `http::gateway_timeout()`.
 
+`Response::unauthorized(challenge)` and `http::unauthorized(challenge)` require
+an explicit, nonempty `WWW-Authenticate` field value. Empty or SP/HTAB-only
+challenges and values containing forbidden field controls throw
+`std::invalid_argument`. `http::problem::unauthorized(challenge, code, detail)`
+uses the same challenge-first contract and includes the field in its problem
+response. Choose the authentication scheme for the application.
+`method_not_allowed(allowed)` always includes `Allow`; an omitted or empty
+method list produces the legal empty field value.
+
 JSON response bodies are explicit raw strings at this layer. Structured JSON
 serialization belongs at the call site or in `conflux.net.http.response_json`
 helpers.
@@ -815,6 +875,26 @@ response.set_cookie(
 `http::cookie(...)` formats the attribute string for `Response::set_cookie(...)`
 and response-builder `.cookie(...)` storage paths.
 
+`CookieBuilder` construction and `Response::set_cookie(...)` throw
+`std::invalid_argument` for an empty or non-HTTP-token cookie name, or a value
+outside the RFC 6265 cookie-octet range. Empty values and optionally double-quoted
+values are accepted; quotes must enclose the entire value, and the enclosed
+bytes must still be cookie-octets. Values are stored unchanged without encoding.
+`Response::set_cookie(...)` revalidates names and values even when public builder
+fields have been changed after construction.
+
+The shared `conflux.net.http.types` predicate
+`http::is_valid_cookie_value(value)` provides the same value check as an inline,
+`constexpr`, `noexcept` function.
+
+Typed `.path(...)`, `.domain(...)`, and `.expires(...)` arguments accept empty
+strings and ASCII bytes from space through `~`, excluding `;`; invalid bytes
+throw `std::invalid_argument` before attributes are appended. This byte check
+preserves HTTP-date spaces and commas and does not validate domain or date
+semantics. `.attribute(...)`, the public `attributes` field, and the raw
+attribute-string overload of `Response::set_cookie(...)` retain their explicit
+raw behavior; callers are responsible for those attribute strings.
+
 ---
 
 ## SSE (Server-Sent Events)
@@ -828,6 +908,12 @@ router.sse("/events", [](RequestView const& req, std::shared_ptr<SseChannel> con
     ch->close();
 });
 ```
+
+If an SSE route handler throws, its channel closes and any queued events are
+sent before the stream terminates. The already-started response retains its
+status; the original exception reaches the work pool's `raw_exception_sink`.
+HTTP/1.1 sends the terminal chunk and closes the TCP connection, as it does
+when an SSE handler completes normally.
 
 ### `SseOverflowPolicy`
 
@@ -851,10 +937,12 @@ public:
 class SseBroadcaster {
 public:
     std::shared_ptr<SseChannel> subscribe();
-    void broadcast(std::string frame);
+    void broadcast(std::string_view event, std::string_view data);
+    void broadcast_data(std::string_view data);
 };
 ```
 
+`send_text` rejects invalid UTF-8 with `std::invalid_argument` before writing a frame.
 `on_close` callbacks run once when the SSE channel closes. Middleware can attach
 them to an SSE response returned through the facade path:
 
@@ -923,6 +1011,7 @@ void close(uint16_t code = 1000, std::string_view reason = {});
 
 WebSocket routing is implemented as a GET route that returns a `WsUpgrade`
 response. The router handles the Upgrade/101 handshake transparently.
+`send_text` rejects invalid UTF-8 with `std::invalid_argument` before writing a frame.
 `on_close` callbacks run once when the connection closes through `close()` or
 handler teardown.
 `HttpPressureMetrics::websocket_closed_for_pressure` counts server-owned
@@ -970,12 +1059,12 @@ app.serve_static("/assets", "./public", conflux::http::StaticOptions{
 });
 ```
 
-Precompressed serving: if `Accept-Encoding: gzip` is present and `file.gz` exists next to `file`, the `.gz` sidecar is served directly with `Content-Encoding: gzip`. Same for `.br`. No runtime compression.
+Precompressed sidecars must have modification and change timestamps at least as recent as the original file; writes therefore invalidate older variants. Precompressed serving: if `Accept-Encoding: gzip` is present and `file.gz` exists next to `file`, the `.gz` sidecar is served directly with `Content-Encoding: gzip`. Same for `.br`. No runtime compression.
 
 Every byte-range request against an empty representation returns `416 Range
 Not Satisfiable` with `Content-Range: bytes */0` and an empty body.
 
-`allow_put` / `allow_delete` enable write operations on the served directory. Off by default.
+`allow_put` / `allow_delete` enable write operations on the served directory. Off by default. Writes enforce `If-Match`, `If-Unmodified-Since`, and `If-None-Match` in protocol order. Mutation admission uses parent-directory filesystem identity and filename, so root and parent aliases share the same lease. Concurrent mutations of the same path return `503` with `Retry-After: 1`; the admission lease covers asynchronous writes through completion. External filesystem writers must coordinate with the service when conditional-write guarantees are required.
 
 `StreamedFile::on_complete(callback)` lets middleware observe streamed static
 body completion where the response carries a `StreamedFile`. The callback runs
@@ -1211,6 +1300,30 @@ dispatch catches it, invokes `on_error` when configured, and otherwise produces
 the framework's internal-error response. Do not throw for validation,
 authorization, not-found, or other routine HTTP outcomes.
 
+`http::Problem` owns private response storage and serialized metadata. Its
+`code()`, `type()`, `title()`, `detail()`, and `instance()` getters return borrowed
+read-only string views; `extensions()` and `fields()` return read-only spans,
+and `status()` returns the HTTP status. Use `code(value)`, `status(value)`,
+`type_uri`, `title_text`, `detail_text`, `instance_uri`, `extension`, and `field`
+to update metadata. `status(value)` also updates the standard HTTP reason
+phrase; the JSON title remains separately controlled by `title_text`.
+`header(name, value)` updates response headers.
+
+Factories and `Problem{status, title, code, detail}` construction return problems
+with JSON already prepared. Construction uses the standard HTTP reason phrase
+for the status independently of the JSON title. After metadata changes,
+`problem.response()` finalizes the dirty serialization cache and returns a
+borrowed `Response const&`. This observer requires mutable Problem ownership;
+const metadata observation does not serialize. `std::move(problem).take_response()`
+finalizes and transfers the Response, and `into_response` uses that operation.
+Unchanged responses reuse their existing serialized body. Borrowed metadata,
+body views, and `Response` observations must not outlive their owner or be reused
+across any owner mutation. After changing a `Problem`, reacquire `response()` to
+finalize pending serialization before reading its response or borrowing its body.
+Direct aggregate construction, public member mutation, and explicit `rebuild()`
+are replaced by the constructor, getters, and tracked setters described in the
+[migration guide](migration/http-response-problem.md).
+
 ```cpp
 router.on_not_found([](http::RequestView const& req) -> http::Response {
     return http::Response::json(R"({"error":"not found"})", 404);
@@ -1225,7 +1338,9 @@ router.on_error([](http::RequestView const& req, std::exception const& ex) -> ht
 ### Conditional retrieval and response caching
 
 `etag_middleware()` generates validators and conditional 304 responses for
-successful GET/HEAD representations. Error responses retain their status.
+successful GET/HEAD representations. Generated 304 responses retain cookies and
+applicable response metadata, including CORS and security policy fields. Body
+framing and content digests are removed. Error responses retain their status.
 For unsafe methods, configure `ETagOptions::current_etag` to obtain the current
 representation validator before invoking the write handler. Return `nullopt`
 when no representation exists. A matching If-None-Match then returns 412 without
@@ -1234,18 +1349,179 @@ the handler; the middleware does not turn a completed write into a 304.
 Applications must coordinate validator checks with concurrent writes and place
 authorization before validator lookup.
 
-The shared response cache honors request no-store and response s-maxage.
+The shared response cache honors request no-store, max-age, and min-fresh, including quoted numeric values, and response s-maxage. Pragma: no-cache bypasses reuse when the request has no Cache-Control field.
+Apparent age accepts IMF-fixdate, RFC850, and asctime Date fields. Cache hits
+include the greater of the supplied Age and apparent age, plus time in the cache.
+An unparseable nonempty Date prevents storage.
 Successful unsafe requests invalidate all stored variants for their target URI.
 A retrieval already in progress cannot repopulate an invalidated cache entry.
+Repeated Cache-Control and Vary fields are processed together. Conflicting or
+repeated freshness directives prevent storage, as do cookies in either response
+cookie representation.
 
 Static retrieval supports If-None-Match lists, wildcard and weak comparison;
 If-None-Match takes precedence over If-Modified-Since. If-Range must match the
 strong ETag or modification date before a range is served. Conditional 304
 responses preserve validators and cache policy.
+Negotiated static and eligible dynamically compressed responses include
+Accept-Encoding in Vary for identity and encoded representations. Dynamic
+compression removes Content-Digest, Repr-Digest, Digest, and Content-MD5 fields
+from headers and trailers when it changes the representation bytes. Identity
+responses retain these fields.
 
-`DeferredResponse::on_complete(callback)` observes the final response before it
-is published to the server, including timeout responses. Registration after
-completion invokes the callback immediately. Callbacks run on the registering
-or completing thread under the deferred-response lock; they must be short and
-must not re-enter that deferred response. Response-cache invalidation uses this
-hook so deferred writes invalidate on their final status.
+HTTP/2 forwards the validated authority as the effective Host header and joins
+split Cookie fields before routing. SSE streams on one connection retain separate
+wait identities and buffers. HTTP/1 SSE retains response status, headers, and
+cookies while applying chunked framing. Mapped and streamed file payload carriers
+remain unsupported over HTTP/2 and return an explicit 500 response.
+
+`DeferredResponse::on_complete(callback)` observes the final response, including
+timeout responses. Callbacks registered before or during completion finish before
+`is_ready()` becomes true or `take_ready()` can consume the response. Registration
+after publication and before consumption invokes the callback immediately;
+registration after consumption returns false. Callbacks run outside the response
+lock on the registering or completing thread. They may inspect the supplied
+response and re-enter observer registration, and should be short. Response-cache
+invalidation uses this hook so deferred writes invalidate before publication.
+
+`ParserLimits::max_parameter_fields` (server key `max_parameter_fields`, default 1024) bounds query parameters and form fields separately, including multipart parts. Requests exceeding the bound are rejected before handler dispatch. HTTP/3 applies `request_timeout_ms` to incomplete request streams, independently of connection activity.
+
+Static-file responses retain the selected file descriptor through buffered reads, mapping, or streamed sends, so atomic pathname replacements cannot mix validators with another file’s payload. External writers should use atomic replacement and coordinate in-place changes with the service. Explicit deferred deadlines remain active when transport timeouts are disabled; deferred SSE and WebSocket results use the normal transport setup. The default CSRF cookie is `__Host-csrf_token` and requires HTTPS with its default `Secure; Path=/` attributes. For plain HTTP development, use an unprefixed `cookie_name` such as `csrf_token` and remove `Secure` from `cookie_attrs`.
+
+On safe requests, CSRF middleware regenerates missing or malformed cookie values
+and publishes the replacement in both `Set-Cookie` and the token response header.
+Protected methods reject malformed cookie values with 403 even when the submitted
+header or form token matches. Cookie values use the RFC 6265 byte grammar,
+including optional surrounding quotes; valid values are preserved unchanged.
+
+HTTP/2 and HTTP/3 enforce `max_header_line_size` on each decoded field (name,
+value, and two separator bytes). HTTP/3 also applies the field-count and aggregate
+byte limits cumulatively to initial headers and request trailers; trailers are
+discarded rather than merged into admitted request headers. `max_request_line_size` bounds the method and
+request target plus ten bytes for a synthetic request line. Both protocols send
+100 Continue before waiting for content under a supported expectation, or reject
+unsupported expectations with 417. Malformed buffered multipart bodies are
+rejected before handler dispatch, including incomplete closing boundaries and
+oversized part headers.
+
+HTTP/2 accepts the TE token `trailers` without regard to ASCII case. HTTP/3
+validates Retry tokens for ten seconds and preserves the original and Retry
+connection IDs when accepting the replacement connection. Its wildcard UDP
+listener sends replies from the destination address and interface of the
+received packet, including on hosts with multiple local addresses.
+
+Response-cache authorities are case-insensitive and normalize default ports for
+lookup and invalidation. Static-file cache budgets account for representation
+metadata, keys, and retained string storage as well as payload bytes, so empty
+files consume budget and a zero-byte budget disables admission.
+
+Static directory requests without a trailing slash return 308 with the query string preserved. Filesystem root mounts retain `/`; failures opening a configured static root are logged and remain available to application validation.
+
+Trailing-slash middleware preserves raw `query_string` bytes and query presence
+in both add and remove modes, including bare flags, repeated fields, percent-escape case,
+`+` encoding, and empty components. Manually assembled requests containing parsed
+query fields without a raw query or explicit delimiter are percent-encoded from
+those fields.
+
+Buffered and streaming form-data require one valid Content-Disposition field with a name parameter for each part. Boundary lines accept up to 1024 bytes of SP/HTAB transport padding. Sending an empty raw SSE frame succeeds without queueing or waking the transport; closed channels still reject it. HTTP dates use English names independently of the application locale.
+
+Forced shutdown disconnects a socket with a pending zero-copy notification, retaining its response storage until the kernel releases it. Normal draining allows the client to continue reading the in-flight response.
+
+HTTP/1.0 SSE responses use connection-close framing; HTTP/1.1 SSE responses use chunked transfer coding. All HTTP/1 responses follow the parsed request version, including immediate, deferred, mapped-file, streamed-file, and rejection responses. HTTP/1.0 keep-alive connections select the response version again for each subsequent request. A valid completed request line records the version while headers are still arriving, so parser rejections and header timeouts use the current request version. Before a valid request line is available, errors use HTTP/1.1.
+
+`DeferredResponse::transform(response, mapper)` applies a response transformation immediately to a ready response or after terminal deferred completion. It preserves the source deadline and forwards cancellation. Nested completion observers receive the terminal response. A shorter deadline on an existing or later nested source also constrains the transformed response, including subsequent shortening. Nested envelopes preserve Vary dimensions, combining field names without regard to case and retaining `Vary: *`.
+
+For proxy handlers that serve multiple requests, use `blocking_proxy(req, opts, client)` with a persistent `HttpClient` owned by the service to reuse upstream connections. The two-argument convenience overload creates a client for that call.
+
+Proxy helpers preserve existing `Via` fields and append the received HTTP
+version and `ProxyOptions::via_pseudonym` on forwarded requests and responses.
+Manually assembled requests without version metadata use HTTP/1.1.
+The pseudonym defaults to `conflux` and must be a nonempty HTTP token; invalid
+configuration returns 500 before contacting upstream. Client response metadata
+preserves the upstream HTTP/1.0 or HTTP/1.1 version used for its `Via` entry.
+
+For OPTIONS and TRACE, one decimal `Max-Forwards` value is required when the
+field is present. Malformed and repeated values return 400. Positive values decrement before
+forwarding; counters beyond the supported range forward as `UINT64_MAX`. Zero stops locally: OPTIONS
+returns an empty 204, and TRACE returns an empty 501 without reflecting request
+fields or content. Other methods leave `Max-Forwards` semantics unchanged.
+
+
+`ProxyOptions::timeout_sec` sets the DNS resolution, connect, TLS handshake,
+write, first-byte, and body-read phase budgets for each forwarded request.
+Nonpositive values disable those phase deadlines. This request override also
+applies when a persistent client has different default timeouts. DNS resolution
+remains advisory for blocking system `getaddrinfo`, as described in the
+[client timeout contract](conflux-http-client-api.md#httptimeouts).
+
+Cache policy middleware uses the completed response and its effective Content-Type, preserving explicit Cache-Control fields. HTTP/3 canceled writers leave other streams usable. Empty successful representations satisfy `If-None-Match: *`.
+
+The low-level HTTP/1 parser overload accepting `HeaderScanState` retains delimiter positions and header counts between fragments. Extend the same request prefix until parsing completes or rejects it; the state resets on completion or rejection. The server uses this overload for fragmented headers.
+
+Tracing validates W3C traceparent identifiers, versions, flags, and version-00 length, preserving valid incoming flags. Tracing completion hooks and production observability operate on terminal deferred responses. Observability retains request metadata and input-byte counts without copying bodies or uploads; query logging includes the separate query string only when enabled. JWT validation rejects JOSE critical headers because critical extensions are unsupported. Header, chunk-size, and trailer byte limits use consistent delimiter accounting across fragments.
+
+HTTP response serializers and policy middleware read standardized field names without regard to case, including when `Response::headers` is replaced with an initializer list or a case-sensitive `HttpFields`. `HttpFields::header_value(name)`, `header_count(name)`, and `erase_header(name)` apply HTTP case rules independently of the generic container lookup setting. `erase_header` removes all matching names and returns the removal count; generic `erase` still follows the container lookup setting. Query and form lookup retain their configured behavior.
+
+Authentication middleware rejects repeated Authorization fields with 401; proxy helpers reject them with 400 before contacting upstreams. HTTP/2 sends response trailers when SSE channels close, as it does for buffered bodies.
+
+HTTP/2 checks response submission before registering an SSE wait. A failed
+submission closes the channel and resets the stream; failure to queue the reset
+closes the connection. Failed SETTINGS or GOAWAY submissions also close the
+connection, and submission failures are logged.
+
+Basic-auth middleware escapes quotes and backslashes in configured realms when
+preparing its `WWW-Authenticate` challenge. Construction throws
+`std::invalid_argument` for forbidden field controls (C0 bytes other than HTAB,
+or DEL); empty realms and HTAB are permitted. Missing, ambiguous, malformed, and
+rejected credentials use the same prepared challenge. The default realm remains
+`Restricted`, and failed-attempt throttling retains its existing behavior.
+
+Facade bearer policies and required Bearer/Basic extractors also reject repeated
+Authorization fields with their normal 401 challenge. Optional and plain
+extractors treat ambiguous credentials as absent or empty. Required Basic authentication
+emits a `Basic realm="Restricted"` challenge when credentials are missing or ambiguous. Tracing and request-ID
+middleware replace regenerated identifiers with a single case-insensitively
+matched field, preserving unrelated duplicate fields. Ambiguous incoming
+request IDs are regenerated even when incoming identifiers are trusted.
+
+WebSocket handshakes combine repeated Connection and Upgrade list fields. Sec-WebSocket-Key and Sec-WebSocket-Version must each occur exactly once.
+
+Static jobs retain their mount directory and cache through completion, including after a router is destroyed. Queued work does not retain its own offload pool; router or caller ownership controls executor teardown. Structured access logs use nonblocking pipe/FIFO output and report pressure drops through `dropped_lines()`. The default stderr sink opens an independent descriptor, preserving the process stderr flags. Regular-file logging remains subject to filesystem latency.
+
+HTTP/1 rejects repeated Content-Type and Cookie fields before dispatch; HTTP/2 and HTTP/3 reject repeated Content-Type while joining their permitted split Cookie fields. Proxy helpers apply the same ambiguity checks to caller-constructed requests. HTTP/2 streaming upload responses are delivered before any NO_ERROR reset used to stop unread request content.
+
+Multipart boundaries use the RFC 2046 grammar, contain at most 70 characters, and cannot end in a space in either buffered or streaming uploads. Compression matches media type names and JSON suffixes without regard to ASCII case. Bodyless responses omit Content-Digest while retaining applicable representation metadata such as Repr-Digest. HTTP/3 requires negotiated `h3` ALPN and closes incompatible handshakes with the TLS no-application-protocol alert.
+
+HTTP/1 upload middleware that responds before an outstanding body is consumed
+advertises `Connection: close` before sending the final response. Empty uploads
+finish their producer without cancellation, preserve normal persistence and
+pipelined following requests, and do not send unnecessary `100 Continue`.
+Static files ignore malformed or reversed byte-range specifications even when
+the representation is empty; valid unsatisfiable ranges still return 416.
+Generated directory listings require acceptable identity encoding, return 406
+when it is excluded, and include `Vary: Accept-Encoding`.
+Dynamic compression and static encoding selection accept HTTP decimal qvalues
+from 0 to 1 with at most three fractional digits, including `0.` and `1.`.
+Malformed qvalues have quality zero.
+
+Compression preserves metadata-only HEAD responses with a nonzero representation length when identity encoding is acceptable. If identity is forbidden, it returns 406 because the absent representation cannot be encoded to determine its metadata. HEAD responses that retain the full buffered representation are compressed normally. Deferred transformations preserve intermediate envelope headers and cookies; response-cache invalidation uses the effective Location and Content-Location fields after those envelopes are merged.
+
+Response-cache invalidation uses a global generation: any successful unsafe-method
+invalidation prevents insertion by responses that began before it, including
+responses for other resource keys. This conservative guard does not retain a
+history of generations for individual resources.
+
+Server drain, deferred response, route timeout, and authentication throttle deadlines saturate at the clock limits when durations exceed the clock representation. Cache policy MIME prefixes match without regard to ASCII case. Forwarding middleware borrows request bodies and uploaded files; replacement headers and remote addresses remain owned through deferred completion. Authentication throttle storage uses separate namespaces for raw subjects and long-subject digests.
+
+Deferred completion checks the response deadline while claiming completion; late results resolve to 504 and request deadline cancellation. HTTP/1 and HTTP/2 wake for the earliest pending deferred deadline while retaining the existing cadence for ordinary connection maintenance. Shortening a pending deferred deadline wakes its transport. HTTP/1.0 transfer-coded requests are rejected and closed. HTTP/3 indexes complete connection IDs including their length.
+
+CORS middleware makes its configured policy authoritative for requests with an Origin, including completed deferred responses and upstream proxy fields. It removes existing allow-origin, credentials, expose, methods, headers, and max-age fields before applying the permitted grant. Denied origins retain no grant fields; requests without Origin preserve handler fields and add `Vary: Origin`. Forwarding middleware trusts only peers matching `trusted_proxies`; an empty list trusts nobody.
+
+Server construction failures release captured route state and initialized descriptors. With `port = 0`, ring zero selects one ephemeral listener port and every other ring binds that same port, including when sharing the io_uring worker pool. Startup failure and early shutdown release workers awaiting port publication.
+
+Ring submission interruptions still allow completion processing. Temporary resource-pressure errors (`EAGAIN`, `EBUSY`, and `ENOMEM`) drain available completions before retrying, with a one-millisecond backoff when no completions are available. A continuous second without a successful submission, or an unexpected permanent submission error, logs a diagnostic and ends the server with `fatal_internal_exception`.
+
+Asynchronous static DELETE resolves and pins a nested parent directory beneath
+the mount before unlinking the basename. A directory replaced with a symlink
+between validation and submission cannot redirect deletion outside the mount.
+Files directly under the mounted root reuse its existing descriptor.

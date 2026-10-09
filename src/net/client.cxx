@@ -40,6 +40,7 @@ struct ClientResponseHead {
 	std::string status_text{"Bad Gateway"};
 	conflux::http::HttpFields headers = conflux::http::HttpFields(true);
 	std::vector<std::string> set_cookies{};
+	std::string_view version{"HTTP/1.1"};
 };
 struct ClientResponse {
 	ClientResponseHead head{};
@@ -128,7 +129,7 @@ struct Connection {
 	if (ms.count() <= 0) {
 		return -1; // indefinite
 	}
-	long long const s = (ms.count() + 999) / 1000;
+	auto const s = std::chrono::ceil<std::chrono::seconds>(ms).count();
 	return static_cast<int>(std::min<long long>(s, INT_MAX));
 }
 void discard_conn(
@@ -163,6 +164,11 @@ struct IdleConnection {
 };
 [[nodiscard]] bool connection_is_idle(
 	Connection const &connection) noexcept {
+#if CONFLUX_HAS_TLS
+	if (connection.use_tls && SSL_pending(connection.tls_stream->native_handle()) > 0) {
+		return false;
+	}
+#endif
 	pollfd pfd{
 		.fd = connection.fd.get(),
 		.events = static_cast<short>(POLLIN | POLLERR | POLLHUP),
@@ -255,12 +261,48 @@ public:
 		.verify_peer = request.verify_peer() && options.verify_peer,
 	};
 }
+[[nodiscard]] bool wait_client_socket_until(
+	int fd,
+	short events,
+	std::chrono::steady_clock::time_point deadline) {
+	for (;;) {
+		int timeout_ms = -1;
+		if (deadline != std::chrono::steady_clock::time_point::max()) {
+			auto const remaining = deadline - std::chrono::steady_clock::now();
+			if (remaining <= decltype(remaining)::zero()) {
+				errno = ETIMEDOUT;
+				return false;
+			}
+			timeout_ms = static_cast<int>(
+				std::min<long long>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count(), INT_MAX));
+		}
+		pollfd descriptor{.fd = fd, .events = events, .revents = 0};
+		auto const result = ::poll(&descriptor, 1, timeout_ms);
+		if (result < 0 && errno == EINTR) {
+			continue;
+		}
+		if (result == 0) {
+			errno = ETIMEDOUT;
+			return false;
+		}
+		if (result < 0 || (descriptor.revents & POLLNVAL) != 0) {
+			if (result >= 0) {
+				errno = EBADF;
+			}
+			conflux::utils::eprintln(std::format("HTTP client socket poll failed: fd={}, errno={}", fd, errno));
+			return false;
+		}
+		if ((descriptor.revents & (events | POLLERR | POLLHUP)) != 0) {
+			return true;
+		}
+	}
+}
 bool connect_with_timeout(
 	int fd,
 	sockaddr const *addr,
 	socklen_t addrlen,
-	int timeout_sec) {
-	if (timeout_sec <= 0) {
+	std::chrono::steady_clock::time_point deadline) {
+	if (deadline == std::chrono::steady_clock::time_point::max()) {
 		return ::connect(fd, addr, addrlen) == 0;
 	}
 	int const flags = ::fcntl(fd, F_GETFL, 0);
@@ -281,7 +323,7 @@ bool connect_with_timeout(
 		}
 		return false;
 	}
-	bool const ready = wait_fd(fd, POLLOUT, timeout_sec);
+	bool const ready = wait_client_socket_until(fd, POLLOUT, deadline);
 	if (::fcntl(fd, F_SETFL, flags) < 0) {
 		return false;
 	}
@@ -290,7 +332,14 @@ bool connect_with_timeout(
 	}
 	int so_error = 0;
 	socklen_t len = sizeof(so_error);
-	return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) == 0 && so_error == 0;
+	if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0) {
+		return false;
+	}
+	if (so_error != 0) {
+		errno = so_error;
+		return false;
+	}
+	return true;
 }
 
 enum class ConnectFailure {
@@ -302,45 +351,160 @@ enum class ConnectFailure {
 	std::uint16_t port,
 	int timeout_sec,
 	HttpTelemetry &tel) {
-	constexpr auto kConnectAttemptDelay = std::chrono::milliseconds{250};
-	auto const t1 = std::chrono::steady_clock::now();
-	UniqueSocket fd{};
-	int prev_family = -1;
-	for (auto const &ep: endpoints) {
-		fd.reset();
-		int const fam = (ep.family == 4) ? AF_INET : AF_INET6;
-		if (prev_family != -1 && fam != prev_family) {
-			std::this_thread::sleep_for(kConnectAttemptDelay);
+	auto const started = std::chrono::steady_clock::now();
+	auto const deadline =
+		timeout_sec > 0 ? started + std::chrono::seconds{timeout_sec} : std::chrono::steady_clock::time_point::max();
+	auto record_peer = [&](client_dns_bridge::Endpoint const &endpoint) {
+		auto const family = endpoint.family == 4 ? AF_INET : AF_INET6;
+		char address[INET6_ADDRSTRLEN]{};
+		auto const *raw =
+			family == AF_INET ?
+				static_cast<void const *>(&reinterpret_cast<sockaddr_in const *>(endpoint.addr)->sin_addr) :
+				static_cast<void const *>(&reinterpret_cast<sockaddr_in6 const *>(endpoint.addr)->sin6_addr);
+		if (::inet_ntop(family, raw, address, sizeof(address)) == nullptr) {
+			conflux::utils::eprintln(std::format("HTTP client peer address failed: errno={}", errno));
+		} else {
+			tel.peer_addr =
+				family == AF_INET ? std::format("{}:{}", address, port) : std::format("[{}]:{}", address, port);
 		}
-		prev_family = fam;
-		fd.reset(::socket(fam, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
-		if (!fd) {
-			continue;
-		}
-		sockaddr_storage addr{};
-		std::memcpy(&addr, ep.addr, std::min(sizeof(addr), sizeof(ep.addr)));
-		if (connect_with_timeout(
+		tel.connect = std::chrono::steady_clock::now() - started;
+	};
+	if (endpoints.size() == 1) {
+		auto const &ep = endpoints.front();
+		UniqueSocket fd{::socket(ep.family == 4 ? AF_INET : AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP)};
+		if (fd
+			&& connect_with_timeout(
 				fd.get(),
-				reinterpret_cast<sockaddr const *>(&addr),
+				reinterpret_cast<sockaddr const *>(ep.addr),
 				static_cast<socklen_t>(ep.addr_len),
-				timeout_sec)) {
-			char buf[INET6_ADDRSTRLEN]{};
-			if (fam == AF_INET) {
-				auto const *sa4 = reinterpret_cast<sockaddr_in const *>(&addr);
-				inet_ntop(AF_INET, &sa4->sin_addr, buf, sizeof(buf));
-				tel.peer_addr = std::format("{}:{}", buf, port);
-			} else {
-				auto const *sa6 = reinterpret_cast<sockaddr_in6 const *>(&addr);
-				inet_ntop(AF_INET6, &sa6->sin6_addr, buf, sizeof(buf));
-				tel.peer_addr = std::format("[{}]:{}", buf, port);
-			}
+				deadline)) {
+			record_peer(ep);
+			return fd;
+		}
+		tel.connect = std::chrono::steady_clock::now() - started;
+		return {};
+	}
+	struct Attempt {
+		UniqueSocket fd{};
+		std::size_t index{};
+	};
+	std::vector<std::size_t> order(endpoints.size());
+	std::iota(order.begin(), order.end(), std::size_t{0});
+	if (order.size() > 2) {
+		auto alternate = std::ranges::find_if(order, [&](auto index) {
+			return endpoints[index].family != endpoints.front().family;
+		});
+		if (alternate != order.end()) {
+			std::iter_swap(order.begin() + 1, alternate);
+		}
+	}
+	std::vector<Attempt> pending;
+	std::vector<pollfd> descriptors;
+	pending.reserve(endpoints.size());
+	descriptors.reserve(endpoints.size());
+	std::size_t next{};
+	int last_error = ECONNREFUSED;
+	auto next_start = started;
+	constexpr auto delay = std::chrono::milliseconds{250};
+	auto connected = [&](Attempt &attempt) -> UniqueSocket {
+		int const flags = ::fcntl(attempt.fd.get(), F_GETFL, 0);
+		if (flags < 0 || ::fcntl(attempt.fd.get(), F_SETFL, flags & ~O_NONBLOCK) < 0) {
+			last_error = errno;
+			return {};
+		}
+		record_peer(endpoints[attempt.index]);
+		return std::move(attempt.fd);
+	};
+	for (;;) {
+		auto const now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			last_error = ETIMEDOUT;
 			break;
 		}
-		fd.reset();
+		if (next < order.size() && (pending.empty() || now >= next_start)) {
+			auto const index = order[next++];
+			auto const &ep = endpoints[index];
+			Attempt attempt{
+				.fd = UniqueSocket{::socket(
+					ep.family == 4 ? AF_INET : AF_INET6,
+					SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+					IPPROTO_TCP)},
+				.index = index};
+			if (!attempt.fd) {
+				last_error = errno;
+				continue;
+			}
+			int const result = ::connect(
+				attempt.fd.get(),
+				reinterpret_cast<sockaddr const *>(ep.addr),
+				static_cast<socklen_t>(ep.addr_len));
+			if (result == 0) {
+				if (auto fd = connected(attempt)) {
+					return fd;
+				}
+				continue;
+			}
+			if (errno != EINPROGRESS && errno != EWOULDBLOCK) {
+				last_error = errno;
+				continue;
+			}
+			pending.push_back(std::move(attempt));
+			next_start = std::chrono::steady_clock::now() + delay;
+		}
+		if (pending.empty()) {
+			if (next == order.size()) {
+				break;
+			}
+			continue;
+		}
+		descriptors.clear();
+		for (auto const &attempt: pending) {
+			descriptors.push_back(pollfd{.fd = attempt.fd.get(), .events = POLLOUT, .revents = 0});
+		}
+		auto const wake = next < order.size() ? std::min(deadline, next_start) : deadline;
+		int const wait_ms =
+			wake == std::chrono::steady_clock::time_point::max() ?
+				-1 :
+				static_cast<int>(std::clamp<long long>(
+					std::chrono::ceil<std::chrono::milliseconds>(wake - std::chrono::steady_clock::now()).count(),
+					0,
+					INT_MAX));
+		int const result = ::poll(descriptors.data(), descriptors.size(), wait_ms);
+		if (result < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			last_error = errno;
+			conflux::utils::eprintln(std::format("HTTP client connect poll failed: errno={}", errno));
+			break;
+		}
+		for (auto index = pending.size(); index > 0; --index) {
+			auto const i = index - 1;
+			if (descriptors[i].revents == 0) {
+				continue;
+			}
+			int error{};
+			socklen_t length = sizeof(error);
+			if ((descriptors[i].revents & POLLNVAL) != 0) {
+				error = EBADF;
+			} else if (::getsockopt(pending[i].fd.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0) {
+				error = errno;
+			}
+			if (error == 0) {
+				if (auto fd = connected(pending[i])) {
+					return fd;
+				}
+			} else {
+				last_error = error;
+			}
+			pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+		}
 	}
-	tel.connect = std::chrono::steady_clock::now() - t1;
-	return fd;
+	tel.connect = std::chrono::steady_clock::now() - started;
+	errno = last_error;
+	return {};
 }
+
 struct EndpointCollector {
 	std::vector<client_dns_bridge::Endpoint> endpoints;
 };
@@ -397,7 +561,7 @@ bool collect_endpoint(
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 	hints.ai_protocol = IPPROTO_TCP;
-	hints.ai_flags = AI_ADDRCONFIG;
+	hints.ai_flags = host.find(':') != std::string_view::npos ? AI_NUMERICHOST : AI_ADDRCONFIG;
 	auto const t0 = std::chrono::steady_clock::now();
 	addrinfo *res_raw = nullptr;
 	int const gai_err = ::getaddrinfo(host_str.c_str(), port_str.c_str(), &hints, &res_raw);
@@ -415,35 +579,33 @@ bool collect_endpoint(
 		}
 	};
 	std::unique_ptr<addrinfo, AddrInfoDeleter> const res{res_raw};
-	auto const t1 = std::chrono::steady_clock::now();
-	UniqueSocket fd{};
-	int prev_family = -1;
-	for (addrinfo const *ai = res.get(); ai != nullptr; ai = ai->ai_next) {
-		fd.reset();
-		if (prev_family != -1 && ai->ai_family != prev_family) {
-			std::this_thread::sleep_for(std::chrono::milliseconds{250});
-		}
-		prev_family = ai->ai_family;
-		fd.reset(::socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
-		if (!fd) {
+
+	std::array<client_dns_bridge::Endpoint, 1> first{};
+	std::vector<client_dns_bridge::Endpoint> multiple;
+	bool have_first{};
+	for (auto const *ai = res.get(); ai != nullptr; ai = ai->ai_next) {
+		if ((ai->ai_family != AF_INET && ai->ai_family != AF_INET6)
+			|| ai->ai_addrlen > sizeof(client_dns_bridge::Endpoint{}.addr)) {
 			continue;
 		}
-		if (connect_with_timeout(fd.get(), ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen), timeout_sec)) {
-			char buf[INET6_ADDRSTRLEN]{};
-			if (ai->ai_family == AF_INET) {
-				auto const *sa4 = reinterpret_cast<sockaddr_in const *>(ai->ai_addr);
-				inet_ntop(AF_INET, &sa4->sin_addr, buf, sizeof(buf));
-				tel.peer_addr = std::format("{}:{}", buf, port);
-			} else {
-				auto const *sa6 = reinterpret_cast<sockaddr_in6 const *>(ai->ai_addr);
-				inet_ntop(AF_INET6, &sa6->sin6_addr, buf, sizeof(buf));
-				tel.peer_addr = std::format("[{}]:{}", buf, port);
+		client_dns_bridge::Endpoint endpoint{};
+		std::memcpy(endpoint.addr, ai->ai_addr, ai->ai_addrlen);
+		endpoint.addr_len = ai->ai_addrlen;
+		endpoint.family = ai->ai_family == AF_INET ? 4 : 6;
+		if (!have_first) {
+			first[0] = endpoint;
+			have_first = true;
+		} else {
+			if (multiple.empty()) {
+				multiple.push_back(first[0]);
 			}
-			break;
+			multiple.push_back(endpoint);
 		}
-		fd.reset();
 	}
-	tel.connect = std::chrono::steady_clock::now() - t1;
+	auto const endpoints = multiple.empty() ?
+							   std::span<client_dns_bridge::Endpoint const>{first}.first(have_first ? 1U : 0U) :
+							   std::span<client_dns_bridge::Endpoint const>{multiple};
+	auto fd = try_connect_endpoints(endpoints, port, timeout_sec, tel);
 	if (!fd) {
 		failure = ConnectFailure::connect;
 		failure_errno = errno;
@@ -451,29 +613,6 @@ bool collect_endpoint(
 	}
 	return fd;
 }
-bool send_all(
-	Connection &conn,
-	std::string_view data,
-	int timeout_sec) {
-#if CONFLUX_HAS_TLS
-	if (conn.use_tls) {
-		return conn.tls_stream->write_all(data, timeout_sec);
-	}
-#endif
-	std::size_t sent = 0;
-	while (sent < data.size()) {
-		if (!wait_fd(conn.fd.get(), POLLOUT, timeout_sec)) {
-			return false;
-		}
-		auto const n = ::send(conn.fd.get(), data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
-		if (n <= 0) {
-			return false;
-		}
-		sent += static_cast<std::size_t>(n);
-	}
-	return true;
-}
-
 bool send_all_plain_iov(
 	int fd,
 	std::string_view first,
@@ -483,15 +622,23 @@ bool send_all_plain_iov(
 		iovec{ .iov_base = const_cast<char *>(first.data()),  .iov_len = first.size()},
 		iovec{.iov_base = const_cast<char *>(second.data()), .iov_len = second.size()}
     };
+	if (first.empty() && second.empty()) {
+		return true;
+	}
 	int iovcnt = second.empty() ? 1 : 2;
+	auto const deadline = timeout_sec > 0 ? std::chrono::steady_clock::now() + std::chrono::seconds{timeout_sec} :
+											std::chrono::steady_clock::time_point::max();
 	while (iovcnt > 0) {
-		if (!wait_fd(fd, POLLOUT, timeout_sec)) {
+		if (!wait_client_socket_until(fd, POLLOUT, deadline)) {
 			return false;
 		}
 		msghdr msg{};
 		msg.msg_iov = iov.data();
 		msg.msg_iovlen = static_cast<std::size_t>(iovcnt);
-		auto n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+		auto n = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+			continue;
+		}
 		if (n <= 0) {
 			return false;
 		}
@@ -517,63 +664,63 @@ bool send_blocking_http1_request_bytes(
 	int write_timeout_sec) {
 #if CONFLUX_HAS_TLS
 	if (conn.use_tls) {
-		if (!send_all(conn, wire, write_timeout_sec)) {
+		auto const deadline = write_timeout_sec > 0 ?
+								  std::chrono::steady_clock::now() + std::chrono::seconds{write_timeout_sec} :
+								  std::chrono::steady_clock::time_point::max();
+		if (!conn.tls_stream->write_all(wire, deadline)) {
 			return false;
 		}
-		return body.empty() || send_all(conn, body, write_timeout_sec);
+		return body.empty() || conn.tls_stream->write_all(body, deadline);
 	}
 #endif
 	return send_all_plain_iov(conn.fd.get(), wire, body, write_timeout_sec);
 }
-bool recv_some(
-	Connection &conn,
-	std::string &out,
-	int timeout_sec) {
-#if CONFLUX_HAS_TLS
-	if (conn.use_tls) {
-		return conn.tls_stream->read_some(out, timeout_sec);
-	}
-#endif
-	std::array<char, 4096> tmp{};
-	if (!wait_fd(conn.fd.get(), POLLIN, timeout_sec)) {
-		return false;
-	}
-	auto const n = ::recv(conn.fd.get(), tmp.data(), tmp.size(), 0);
-	if (n <= 0) {
-		return false;
-	}
-	out.append(tmp.data(), static_cast<std::size_t>(n));
-	return true;
-}
 enum class RecvSomeStatus : std::uint8_t {
 	data,
 	timeout,
-	closed_or_error,
+	eof,
+	error,
 };
 RecvSomeStatus recv_some_status(
 	Connection &conn,
 	std::string &out,
-	int timeout_sec) {
+	std::chrono::steady_clock::time_point deadline,
+	std::size_t max_bytes = 4096) {
 #if CONFLUX_HAS_TLS
 	if (conn.use_tls) {
-		auto const before = out.size();
-		if (conn.tls_stream->read_some(out, timeout_sec)) {
-			return RecvSomeStatus::data;
+		switch (conn.tls_stream->read_some_status(out, deadline, max_bytes)) {
+		case conflux::net_tls::TlsReadStatus::data   : return RecvSomeStatus::data;
+		case conflux::net_tls::TlsReadStatus::eof    : return RecvSomeStatus::eof;
+		case conflux::net_tls::TlsReadStatus::timeout: return RecvSomeStatus::timeout;
+		case conflux::net_tls::TlsReadStatus::error  : return RecvSomeStatus::error;
 		}
-		return out.size() != before ? RecvSomeStatus::data : RecvSomeStatus::closed_or_error;
 	}
 #endif
 	std::array<char, 4096> tmp{};
-	if (!wait_fd(conn.fd.get(), POLLIN, timeout_sec)) {
-		return RecvSomeStatus::timeout;
+	errno = 0;
+	if (!wait_client_socket_until(conn.fd.get(), POLLIN, deadline)) {
+		return errno == ETIMEDOUT ? RecvSomeStatus::timeout : RecvSomeStatus::error;
 	}
-	auto const n = ::recv(conn.fd.get(), tmp.data(), tmp.size(), 0);
-	if (n <= 0) {
-		return RecvSomeStatus::closed_or_error;
+	auto const n = ::recv(conn.fd.get(), tmp.data(), std::min(tmp.size(), max_bytes), 0);
+	if (n == 0) {
+		return RecvSomeStatus::eof;
+	}
+	if (n < 0) {
+		return RecvSomeStatus::error;
 	}
 	out.append(tmp.data(), static_cast<std::size_t>(n));
 	return RecvSomeStatus::data;
 }
+RecvSomeStatus recv_some_status(
+	Connection &conn,
+	std::string &out,
+	int timeout_sec,
+	std::size_t max_bytes = 4096) {
+	auto const deadline = timeout_sec > 0 ? std::chrono::steady_clock::now() + std::chrono::seconds{timeout_sec} :
+											std::chrono::steady_clock::time_point::max();
+	return recv_some_status(conn, out, deadline, max_bytes);
+}
+
 struct RecvUntilResult {
 	std::string bytes{};
 	bool timed_out{false};
@@ -583,7 +730,7 @@ struct RecvUntilResult {
 RecvUntilResult recv_until(
 	Connection &conn,
 	std::string_view delim,
-	int timeout_sec,
+	std::chrono::steady_clock::time_point deadline,
 	std::size_t max_size,
 	std::string initial = {}) {
 	RecvUntilResult result;
@@ -596,10 +743,11 @@ RecvUntilResult recv_until(
 	while (result.bytes.size() < max_size) {
 		bool closed = false;
 		auto const previous_size = result.bytes.size();
-		switch (recv_some_status(conn, result.bytes, timeout_sec)) {
-		case RecvSomeStatus::data           : break;
-		case RecvSomeStatus::timeout        : result.timed_out = true; return result;
-		case RecvSomeStatus::closed_or_error: closed = true; break;
+		switch (recv_some_status(conn, result.bytes, deadline)) {
+		case RecvSomeStatus::data   : break;
+		case RecvSomeStatus::timeout: result.timed_out = true; return result;
+		case RecvSomeStatus::eof    :
+		case RecvSomeStatus::error  : closed = true; break;
 		}
 		search_from = previous_size > delim.size() ? previous_size - delim.size() + 1 : 0;
 		if (result.bytes.find(delim, search_from) != std::string::npos) {
@@ -611,7 +759,7 @@ RecvUntilResult recv_until(
 	}
 	return result;
 }
-bool recv_exact(
+RecvSomeStatus recv_exact(
 	Connection &conn,
 	std::string &out,
 	int timeout_sec,
@@ -619,37 +767,53 @@ bool recv_exact(
 	std::size_t cap) {
 	while (out.size() < target) {
 		if (out.size() >= cap) {
-			return false; // body_too_large
+			return RecvSomeStatus::error;
 		}
-		if (!recv_some(conn, out, timeout_sec)) {
-			return false;
+		auto const status = recv_some_status(conn, out, timeout_sec, std::min(target - out.size(), cap - out.size()));
+		if (status != RecvSomeStatus::data) {
+			return status;
 		}
 	}
-	return true;
+	return RecvSomeStatus::data;
 }
-void recv_to_eof(
+[[nodiscard]] std::expected<void, HttpError> recv_to_eof(
 	Connection &conn,
 	std::string &out,
 	int timeout_sec,
-	std::size_t cap,
-	bool &too_large) {
-	too_large = false;
-	while (recv_some(conn, out, timeout_sec)) {
+	std::size_t cap) {
+	for (;;) {
 		if (out.size() > cap) {
-			too_large = true;
-			return;
+			return std::unexpected(
+				HttpError{
+					.kind = HttpErrorKind::body_too_large,
+					.phase = HttpPhase::between_bytes,
+					.message = std::format("EOF-delimited body exceeds limit {}", cap)});
+		}
+		auto const status = recv_some_status(conn, out, timeout_sec);
+		if (status == RecvSomeStatus::eof) {
+			return {};
+		}
+		if (status != RecvSomeStatus::data) {
+			return std::unexpected(
+				HttpError{
+					.kind = status == RecvSomeStatus::timeout ? HttpErrorKind::timeout : HttpErrorKind::read,
+					.phase = HttpPhase::between_bytes,
+					.os_errno = errno,
+					.message = "failed to receive EOF-delimited body"});
 		}
 	}
 }
 
-bool recv_chunked(
+RecvSomeStatus recv_chunked(
 	Connection &conn,
 	std::string &encoded,
 	std::string &decoded,
 	int timeout_sec,
 	std::size_t cap,
 	std::size_t buf_cap,
-	bool &too_large) {
+	bool &too_large,
+	std::uint64_t &bytes_received,
+	bool &reusable) {
 	too_large = false;
 	decoded.clear();
 	decoded.reserve(std::min(encoded.size(), cap));
@@ -657,19 +821,28 @@ bool recv_chunked(
 	for (;;) {
 		auto const rc = conflux::http::decode_chunked_incremental(encoded, 0, cap, kClientMaxChunkCount, chunked);
 		if (rc > 0) {
+			reusable = reusable && encoded.size() == chunked.pos;
 			decoded = std::move(chunked.body);
-			return true;
+			return RecvSomeStatus::data;
 		}
 		if (rc == -1) {
-			return false;
+			return RecvSomeStatus::error;
 		}
-		if (rc == -2 || chunked.body.size() > cap || encoded.size() > buf_cap) {
+		if (rc == -2 || chunked.body.size() > cap || encoded.size() - chunked.pos > buf_cap) {
 			too_large = true;
-			return false;
+			return RecvSomeStatus::error;
 		}
-		if (!recv_some(conn, encoded, timeout_sec)) {
-			return false;
+		if (chunked.pos > 0) {
+			encoded.erase(0, chunked.pos);
+			chunked.body_start = 0;
+			chunked.pos = 0;
 		}
+		auto const before = encoded.size();
+		auto const status = recv_some_status(conn, encoded, timeout_sec);
+		if (status != RecvSomeStatus::data) {
+			return status;
+		}
+		bytes_received += encoded.size() - before;
 	}
 }
 [[nodiscard]] std::expected<void, HttpError> emit_body_chunk(
@@ -701,7 +874,8 @@ bool recv_chunked(
 	int timeout_sec,
 	std::size_t cap,
 	std::size_t buf_cap,
-	std::uint64_t &bytes_received) {
+	std::uint64_t &bytes_received,
+	bool &reusable) {
 	conflux::http::ChunkedDecodeState chunked;
 	for (;;) {
 		auto const rc = conflux::http::decode_chunked_incremental(encoded, 0, cap, kClientMaxChunkCount, chunked);
@@ -712,6 +886,7 @@ bool recv_chunked(
 			chunked.body.clear();
 		}
 		if (rc > 0) {
+			reusable = reusable && encoded.size() == chunked.pos;
 			return {};
 		}
 		if (rc == -1) {
@@ -721,10 +896,11 @@ bool recv_chunked(
 					.phase = HttpPhase::between_bytes,
 					.message = "failed to receive chunked body"});
 		}
-		if (rc == -2 || chunked.body.size() > cap || encoded.size() > buf_cap) {
+		if (rc == -2 || chunked.body.size() > cap || encoded.size() - chunked.pos > buf_cap) {
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::body_too_large,
+					.phase = HttpPhase::between_bytes,
 					.message = std::format("chunked body exceeds limit {}", cap)});
 		}
 		if (chunked.pos > 0) {
@@ -733,10 +909,10 @@ bool recv_chunked(
 			chunked.pos = 0;
 		}
 		auto const before = encoded.size();
-		if (!recv_some(conn, encoded, timeout_sec)) {
+		if (auto const status = recv_some_status(conn, encoded, timeout_sec); status != RecvSomeStatus::data) {
 			return std::unexpected(
 				HttpError{
-					.kind = HttpErrorKind::read,
+					.kind = status == RecvSomeStatus::timeout ? HttpErrorKind::timeout : HttpErrorKind::read,
 					.phase = HttpPhase::between_bytes,
 					.os_errno = errno,
 					.message = "failed to receive chunked body"});
@@ -757,6 +933,7 @@ bool recv_chunked(
 		return std::unexpected(
 			HttpError{
 				.kind = HttpErrorKind::body_too_large,
+				.phase = HttpPhase::between_bytes,
 				.message = std::format("body exceeds limit {}", max_body)});
 	}
 	if (!initial_body.empty()) {
@@ -768,10 +945,11 @@ bool recv_chunked(
 	std::string buffer;
 	while (delivered < content_length) {
 		buffer.clear();
-		if (!recv_some(conn, buffer, timeout_sec)) {
+		if (auto const status = recv_some_status(conn, buffer, timeout_sec, content_length - delivered);
+			status != RecvSomeStatus::data) {
 			return std::unexpected(
 				HttpError{
-					.kind = HttpErrorKind::read,
+					.kind = status == RecvSomeStatus::timeout ? HttpErrorKind::timeout : HttpErrorKind::read,
 					.phase = HttpPhase::between_bytes,
 					.os_errno = errno,
 					.message = "failed to receive body"});
@@ -782,6 +960,7 @@ bool recv_chunked(
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::body_too_large,
+					.phase = HttpPhase::between_bytes,
 					.message = std::format("body exceeds limit {}", max_body)});
 		}
 		if (auto emitted = emit_body_chunk(sink, std::string_view{buffer}.substr(0, take)); !emitted) {
@@ -804,6 +983,7 @@ bool recv_chunked(
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::body_too_large,
+					.phase = HttpPhase::between_bytes,
 					.message = std::format("EOF-delimited body exceeds limit {}", max_body)});
 		}
 		if (auto emitted = emit_body_chunk(sink, initial_body); !emitted) {
@@ -812,13 +992,26 @@ bool recv_chunked(
 	}
 	std::string buffer;
 	std::size_t delivered = initial_body.size();
-	while (recv_some(conn, buffer, timeout_sec)) {
+	for (;;) {
+		auto const status = recv_some_status(conn, buffer, timeout_sec);
+		if (status == RecvSomeStatus::eof) {
+			return {};
+		}
+		if (status != RecvSomeStatus::data) {
+			return std::unexpected(
+				HttpError{
+					.kind = status == RecvSomeStatus::timeout ? HttpErrorKind::timeout : HttpErrorKind::read,
+					.phase = HttpPhase::between_bytes,
+					.os_errno = errno,
+					.message = "failed to receive EOF-delimited body"});
+		}
 		auto const chunk = std::string_view{buffer};
 		delivered += chunk.size();
 		if (delivered > max_body) {
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::body_too_large,
+					.phase = HttpPhase::between_bytes,
 					.message = std::format("EOF-delimited body exceeds limit {}", max_body)});
 		}
 		if (auto emitted = emit_body_chunk(sink, chunk); !emitted) {
@@ -827,7 +1020,6 @@ bool recv_chunked(
 		bytes_received += chunk.size();
 		buffer.clear();
 	}
-	return {};
 }
 [[nodiscard]] std::expected<std::optional<ClientRequest>, HttpError> follow_redirect(
 	ClientRequest const &req,
@@ -839,15 +1031,9 @@ bool recv_chunked(
 [[nodiscard]] std::optional<HttpError> send_blocking_http1_request(
 	Connection &conn,
 	ClientRequest const &req,
-	HttpClientOptions const &opts,
+	std::string_view wire,
 	int write_timeout_sec,
-	HttpTelemetry &tel,
-	bool keep_alive) {
-	auto wire_result = conflux::http::client_wire::build_http1_request_wire(req, opts.default_headers, keep_alive);
-	if (!wire_result) {
-		return std::move(wire_result).error();
-	}
-	std::string const wire = std::move(*wire_result);
+	HttpTelemetry &tel) {
 	auto const body = std::string_view{req.body()};
 	if (!send_blocking_http1_request_bytes(conn, wire, body, write_timeout_sec)) {
 		return HttpError{
@@ -946,7 +1132,7 @@ struct BlockingTlsSetup {
 		if (auto const *ssl = tls_stream.native_handle(); ssl != nullptr) {
 			if (auto const *cipher = SSL_get_current_cipher(ssl)) {
 				tel.tls_cipher = SSL_CIPHER_get_name(cipher);
-				tel.tls_version = SSL_CIPHER_get_version(cipher);
+				tel.tls_version = SSL_get_version(ssl);
 			}
 		}
 		return {};
@@ -978,7 +1164,8 @@ struct BlockingTlsSetup {
 	std::string_view url_host,
 	HttpTelemetry &tel) {
 	bool const verify = req.verify_peer() && opts.verify_peer;
-	auto const server_name = req.server_name().empty() ? url_host : req.server_name();
+	auto const server_name =
+		req.server_name().empty() ? host_without_port_or_ipv6_brackets(url_host) : req.server_name();
 
 	BlockingTlsSetup setup;
 	try {
@@ -1027,7 +1214,7 @@ struct BlockingTlsSetup {
 	std::string conn_fail_message{};
 	int conn_fail_errno{0};
 	auto fd = resolve_and_connect(
-		url.host,
+		host_without_port_or_ipv6_brackets(url.host),
 		url.port,
 		connect_sec,
 		timeouts.resolve,
@@ -1135,7 +1322,7 @@ struct BlockingConnectionLease {
 [[nodiscard]] bool response_allows_reuse(
 	ClientRequest const &request,
 	client_wire::ParsedResponseHead const &response) noexcept {
-	bool const persistent = response.http_1_1 ? !response.connection_close : response.connection_keep_alive;
+	bool const persistent = !response.connection_close && (response.http_1_1 || response.connection_keep_alive);
 	bool const delimited = response_has_no_body(request, response) || response.chunked || response.has_content_length;
 	bool const final_response = response.status < 100 || response.status >= 200;
 	return persistent && delimited && final_response;
@@ -1154,12 +1341,21 @@ void settle_blocking_connection(
 
 [[nodiscard]] std::expected<BlockingResponseHeadRead, HttpError> receive_blocking_http1_response_head(
 	Connection &conn,
-	int first_byte_timeout_sec,
+	std::chrono::milliseconds first_byte_timeout,
 	std::size_t max_header_bytes,
 	std::size_t max_body_bytes,
-	HttpTelemetry &tel) {
-	auto t_ttfb = std::chrono::steady_clock::now();
-	auto received_head = recv_until(conn, "\r\n\r\n", first_byte_timeout_sec, max_header_bytes + 4096);
+	HttpTelemetry &tel,
+	std::string_view method) {
+	auto const t_ttfb = std::chrono::steady_clock::now();
+	auto const maximum =
+		std::chrono::floor<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - t_ttfb);
+	auto const deadline = first_byte_timeout.count() <= 0 || first_byte_timeout >= maximum ?
+							  std::chrono::steady_clock::time_point::max() :
+							  t_ttfb + first_byte_timeout;
+	constexpr std::size_t overread_allowance = 4096;
+	auto const receive_cap =
+		max_header_bytes + std::min(overread_allowance, std::numeric_limits<std::size_t>::max() - max_header_bytes);
+	auto received_head = recv_until(conn, "\r\n\r\n", deadline, receive_cap);
 	std::size_t informational_count = 0;
 	for (;;) {
 		auto raw = std::move(received_head.bytes);
@@ -1176,20 +1372,25 @@ void settle_blocking_connection(
 				return std::unexpected(
 					HttpError{
 						.kind = HttpErrorKind::header_too_large,
+						.phase = HttpPhase::first_byte,
 						.message = std::format("response headers exceed {} bytes", max_header_bytes)});
 			}
 			return std::unexpected(
-				HttpError{.kind = HttpErrorKind::protocol, .message = "response headers missing CRLFCRLF"});
+				HttpError{
+					.kind = HttpErrorKind::protocol,
+					.phase = HttpPhase::first_byte,
+					.message = "response headers missing CRLFCRLF"});
 		}
 		if (header_end > max_header_bytes) {
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::header_too_large,
+					.phase = HttpPhase::first_byte,
 					.message = std::format("response headers exceed {} bytes", max_header_bytes)});
 		}
 		tel.ttfb = std::chrono::steady_clock::now() - t_ttfb;
 		auto const headers_str = std::string_view{raw}.substr(0, header_end);
-		auto parsed_head = client_wire::parse_http1_response_head(headers_str, max_body_bytes);
+		auto parsed_head = client_wire::parse_http1_response_head(headers_str, max_body_bytes, method);
 		if (!parsed_head) {
 			return std::unexpected(std::move(parsed_head).error());
 		}
@@ -1202,11 +1403,14 @@ void settle_blocking_connection(
 		}
 		if (++informational_count > 16) {
 			return std::unexpected(
-				HttpError{.kind = HttpErrorKind::protocol, .message = "too many informational responses"});
+				HttpError{
+					.kind = HttpErrorKind::protocol,
+					.phase = HttpPhase::first_byte,
+					.message = "too many informational responses"});
 		}
 		tel.bytes_received += header_end + 4;
 		raw.erase(0, header_end + 4);
-		received_head = recv_until(conn, "\r\n\r\n", first_byte_timeout_sec, max_header_bytes + 4096, std::move(raw));
+		received_head = recv_until(conn, "\r\n\r\n", deadline, receive_cap, std::move(raw));
 	}
 }
 
@@ -1223,30 +1427,30 @@ struct BlockingRequestStart {
 	ClientRequest const &request,
 	HttpClientOptions const &options,
 	BlockingConnectionPool *pool) {
-	auto const timeouts = detail::effective_http_timeouts(request.timeouts(), options.default_timeouts);
+	bool const keep_alive = pool != nullptr && pool->enabled();
+	auto wire_result = client_wire::build_http1_request_wire(request, options.default_headers, keep_alive);
+	if (!wire_result) {
+		return std::unexpected(std::move(wire_result).error());
+	}
+	auto const timeouts = request.has_timeouts() ? request.timeouts() : options.default_timeouts;
 	HttpTelemetry telemetry{};
 	auto acquired = acquire_blocking_connection(request, options, timeouts, telemetry, pool);
 	if (!acquired) {
 		return std::unexpected(std::move(acquired).error());
 	}
 	auto lease = std::move(*acquired);
-	bool const keep_alive = pool != nullptr && pool->enabled();
-	if (auto write_error = send_blocking_http1_request(
-			lease.connection,
-			request,
-			options,
-			to_sec(timeouts.write),
-			telemetry,
-			keep_alive)) {
+	if (auto write_error =
+			send_blocking_http1_request(lease.connection, request, *wire_result, to_sec(timeouts.write), telemetry)) {
 		settle_blocking_connection(lease, pool, false);
 		return std::unexpected(std::move(*write_error));
 	}
 	auto response_head = receive_blocking_http1_response_head(
 		lease.connection,
-		to_sec(timeouts.first_byte),
+		timeouts.first_byte,
 		options.max_header_bytes,
 		options.max_body_bytes,
-		telemetry);
+		telemetry,
+		request.method());
 	if (!response_head) {
 		settle_blocking_connection(lease, pool, false);
 		return std::unexpected(std::move(response_head).error());
@@ -1268,6 +1472,7 @@ struct BlockingRequestStart {
 		.status_text = std::move(parsed.status_text),
 		.headers = std::move(parsed.headers),
 		.set_cookies = std::move(parsed.set_cookies),
+		.version = parsed.http_1_1 ? "HTTP/1.1" : "HTTP/1.0",
 	};
 }
 
@@ -1318,51 +1523,60 @@ ClientResult do_blocking_request(
 	} else if (chunked) {
 		std::string decoded;
 		bool too_large = false;
-		if (!recv_chunked(conn, response.body, decoded, between_sec, max_body, max_buf, too_large)) {
+		auto const status = recv_chunked(
+			conn,
+			response.body,
+			decoded,
+			between_sec,
+			max_body,
+			max_buf,
+			too_large,
+			tel.bytes_received,
+			reusable);
+		if (status != RecvSomeStatus::data) {
+			auto const receive_errno = errno;
 			settle_blocking_connection(lease, pool, false);
 			if (too_large) {
 				return std::unexpected(
 					HttpError{
 						.kind = HttpErrorKind::body_too_large,
+						.phase = HttpPhase::between_bytes,
 						.message = std::format("chunked body exceeds limit {}", max_body)});
 			}
 			return std::unexpected(
 				HttpError{
-					.kind = HttpErrorKind::read,
+					.kind = status == RecvSomeStatus::timeout ? HttpErrorKind::timeout : HttpErrorKind::read,
 					.phase = HttpPhase::between_bytes,
-					.os_errno = errno,
+					.os_errno = receive_errno,
 					.message = "failed to receive chunked body"});
 		}
-		tel.bytes_received += decoded.size();
 		response.body = std::move(decoded);
 	} else if (has_content_length && content_length > response.body.size()) {
-		if (!recv_exact(conn, response.body, between_sec, content_length, max_body)) {
+		auto const status = recv_exact(conn, response.body, between_sec, content_length, max_body);
+		if (status != RecvSomeStatus::data) {
+			auto const receive_errno = errno;
 			settle_blocking_connection(lease, pool, false);
 			if (response.body.size() >= max_body) {
 				return std::unexpected(
 					HttpError{
 						.kind = HttpErrorKind::body_too_large,
+						.phase = HttpPhase::between_bytes,
 						.message = std::format("body exceeds limit {}", max_body)});
 			}
 			return std::unexpected(
 				HttpError{
-					.kind = HttpErrorKind::read,
+					.kind = status == RecvSomeStatus::timeout ? HttpErrorKind::timeout : HttpErrorKind::read,
 					.phase = HttpPhase::between_bytes,
-					.os_errno = errno,
+					.os_errno = receive_errno,
 					.message = "failed to receive body"});
 		}
 		tel.bytes_received += content_length - counted_initial_body_bytes;
 	} else if (!has_content_length && !chunked) {
-		bool too_large = false;
-		recv_to_eof(conn, response.body, between_sec, max_body, too_large);
-		if (too_large) {
+		if (auto received = recv_to_eof(conn, response.body, between_sec, max_body); !received) {
 			settle_blocking_connection(lease, pool, false);
-			return std::unexpected(
-				HttpError{
-					.kind = HttpErrorKind::body_too_large,
-					.message = std::format("EOF-delimited body exceeds limit {}", max_body)});
+			return std::unexpected(std::move(received).error());
 		}
-		tel.bytes_received += response.body.size();
+		tel.bytes_received += response.body.size() - counted_initial_body_bytes;
 	}
 	tel.body = std::chrono::steady_clock::now() - t_body;
 
@@ -1411,7 +1625,7 @@ ClientStreamResult do_blocking_request_streaming(
 	if (!no_body) {
 		if (chunked) {
 			if (auto streamed =
-					stream_chunked_body(conn, raw, sink, between_sec, max_body, max_buf, tel.bytes_received);
+					stream_chunked_body(conn, raw, sink, between_sec, max_body, max_buf, tel.bytes_received, reusable);
 				!streamed) {
 				settle_blocking_connection(lease, pool, false);
 				return std::unexpected(std::move(streamed).error());
@@ -1483,6 +1697,9 @@ public:
 				return result;
 			}
 			auto redirected = std::move(**next);
+			if (result->head.status == 303) {
+				client_wire::strip_redirect_body_headers(effective_opts.default_headers);
+			}
 			if (!client_wire::same_origin(current.url(), redirected.url())) {
 				client_wire::strip_redirect_sensitive_request_headers(
 					effective_opts.default_headers,

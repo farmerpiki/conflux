@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <csignal>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -29,6 +30,91 @@ void sigpipe_test_handler(
 	int) noexcept {}
 
 } // namespace
+
+TEST_CASE(
+	"ephemeral listeners share their published port across rings") {
+	bool attach_wq = false;
+	SECTION("independent worker queues") {}
+	SECTION("attached worker queues") {
+		attach_wq = true;
+	}
+	auto cfg = mw_config();
+	cfg.rings = 4;
+	cfg.attach_wq = attach_wq;
+	std::mutex handled_mu;
+	std::set<std::thread::id> handled_by;
+	chttp::Router router;
+	router.get("/ping", [&](chttp::OwnedRequest const &) {
+		std::scoped_lock const lock{handled_mu};
+		handled_by.insert(std::this_thread::get_id());
+		return chttp::Response::text("pong");
+	});
+	ScopedTestServer server{cfg, std::move(router)};
+	auto const port = server.port();
+	REQUIRE(wait_until(
+		[&] {
+			auto *entries = ::opendir("/proc/self/fd");
+			REQUIRE(entries != nullptr);
+			unsigned listeners = 0;
+			while (auto *entry = ::readdir(entries)) {
+				int fd = -1;
+				std::string_view const name{entry->d_name};
+				auto const parsed = std::from_chars(name.data(), name.data() + name.size(), fd);
+				if (parsed.ec != std::errc{}) {
+					continue;
+				}
+				int accepting = 0;
+				socklen_t option_size = sizeof(accepting);
+				if (::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &option_size) != 0 || accepting == 0) {
+					continue;
+				}
+				sockaddr_in6 address{};
+				socklen_t size = sizeof(address);
+				if (::getsockname(fd, reinterpret_cast<sockaddr *>(&address), &size) == 0
+					&& address.sin6_family == AF_INET6
+					&& ntohs(address.sin6_port) == port) {
+					++listeners;
+				}
+			}
+			REQUIRE(::closedir(entries) == 0);
+			return listeners == cfg.rings;
+		},
+		std::chrono::seconds{3}));
+	for (unsigned i = 0; i < 128; ++i) {
+		REQUIRE(http_get_on(port, "/ping", "Connection: close\r\n").starts_with("HTTP/1.1 200 "));
+	}
+	server.stop();
+	std::scoped_lock const lock{handled_mu};
+	CHECK(handled_by.size() > 1);
+}
+
+TEST_CASE(
+	"ephemeral workers join when shutdown or startup failure precedes listener readiness") {
+	bool fail_startup = false;
+	SECTION("shutdown requested before run") {}
+	SECTION("ring initialization fails") {
+		fail_startup = true;
+	}
+	auto cfg = mw_config();
+	cfg.rings = 4;
+	cfg.attach_wq = true;
+	if (fail_startup) {
+		cfg.ring_entries = std::numeric_limits<unsigned>::max();
+	}
+	chttp::HttpServer server{cfg, chttp::Router{}};
+	if (!fail_startup) {
+		server.request_shutdown();
+	}
+	std::promise<chttp::RunStatus> result;
+	auto done = result.get_future();
+	std::jthread controller{[&](std::stop_token stop) {
+		std::stop_callback const shutdown{stop, [&] { server.request_shutdown(); }};
+		result.set_value(server.run());
+	}};
+	REQUIRE(done.wait_for(std::chrono::seconds{3}) == std::future_status::ready);
+	CHECK(
+		done.get() == (fail_startup ? chttp::RunStatus::fatal_internal_exception : chttp::RunStatus::stopped_normally));
+}
 
 TEST_CASE(
 	"run preserves the process SIGPIPE disposition") {
@@ -244,9 +330,12 @@ TEST_CASE(
 	auto headers = client.read_headers();
 	REQUIRE(headers.starts_with("HTTP/1.1 200 OK"));
 
+	std::string tail;
+	std::jthread reader{[&] { tail = client.read_until_close(); }};
 	auto report = srv.drain(chttp::DrainOptions{.deadline = std::chrono::milliseconds{5000}, .finish_requests = true});
+	reader.join();
 	CHECK_FALSE(report.deadline_hit);
-	auto resp = headers + client.read_until_close();
+	auto resp = headers + tail;
 	CHECK(resp.starts_with("HTTP/1.1 200 OK"));
 	CHECK(resp.find(std::format("Content-Length: {}", body_size)) != std::string::npos);
 	auto const header_end = resp.find("\r\n\r\n");
@@ -273,4 +362,72 @@ TEST_CASE(
 	CHECK(report.deadline_hit);
 	auto metrics = srv.metrics();
 	CHECK(metrics.pressure.drain_started >= 1);
+}
+
+TEST_CASE(
+	"drain deadline aborts zero-copy sends whose peer stops reading",
+	"[http.lifecycle]") {
+	for (bool const direct: {false, true}) {
+		Config config = mw_config();
+		config.direct_accept = direct;
+		conflux::http::Router router;
+		router.get("/large", [](conflux::http::RequestView const &) {
+			return conflux::http::Response::text(std::string(2 * 1024 * 1024, 'x'));
+		});
+		ScopedTestServer server{config, std::move(router)};
+		LocalTcpClient client{server.port()};
+		int const receive_bytes = 16 * 1024;
+		REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &receive_bytes, sizeof(receive_bytes)) == 0);
+		REQUIRE(client.send("GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") > 0);
+		REQUIRE(client.read_headers().starts_with("HTTP/1.1 200"));
+		auto const started = std::chrono::steady_clock::now();
+		auto const report =
+			server.drain(chttp::DrainOptions{.deadline = std::chrono::milliseconds{150}, .finish_requests = true});
+		CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{2});
+		CHECK(report.deadline_hit);
+		CHECK(server.metrics().pressure.drain_forced_close == 1);
+	}
+}
+
+TEST_CASE(
+	"run returns an error and joins workers when listener startup fails") {
+	for (bool udp: {false, true}) {
+#if !CONFLUX_HAS_HTTP3
+		if (udp) {
+			continue;
+		}
+#endif
+		int const fd = ::socket(AF_INET6, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, 0);
+		REQUIRE(fd >= 0);
+		struct SocketGuard {
+			int fd;
+			~SocketGuard() { auto _ = ::close(fd); }
+		} const guard{fd};
+		sockaddr_in6 address{};
+		address.sin6_family = AF_INET6;
+		address.sin6_addr = in6addr_any;
+		REQUIRE(::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
+		if (!udp) {
+			REQUIRE(::listen(fd, 4) == 0);
+		}
+		socklen_t size = sizeof(address);
+		REQUIRE(::getsockname(fd, reinterpret_cast<sockaddr *>(&address), &size) == 0);
+		auto cfg = mw_config();
+		cfg.port = ntohs(address.sin6_port);
+#if CONFLUX_HAS_HTTP3
+		cfg.http3.enabled = udp;
+		if (udp) {
+			configure_test_tls(cfg);
+		}
+#endif
+		chttp::HttpServer server{cfg, chttp::Router{}};
+		std::promise<chttp::RunStatus> result;
+		auto done = result.get_future();
+		std::jthread controller{[&](std::stop_token stop) {
+			std::stop_callback const shutdown{stop, [&] { server.request_shutdown(); }};
+			result.set_value(server.run());
+		}};
+		REQUIRE(done.wait_for(std::chrono::seconds{3}) == std::future_status::ready);
+		REQUIRE(done.get() == chttp::RunStatus::fatal_internal_exception);
+	}
 }

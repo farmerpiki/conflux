@@ -266,7 +266,14 @@ Router::Middleware metrics_middleware(
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
 		auto const start = std::chrono::steady_clock::now();
 		auto resp = next(req);
-		registry.record(req.method, resp.status, std::chrono::steady_clock::now() - start);
+		if (resp.is_deferred()) {
+			auto _ = resp.deferred_response_ptr()->on_complete(
+				[&registry, method = std::string{req.method}, start](Response const &ready) {
+					registry.record(method, ready.status, std::chrono::steady_clock::now() - start);
+				});
+		} else {
+			registry.record(req.method, resp.status, std::chrono::steady_clock::now() - start);
+		}
 		return resp;
 	};
 }

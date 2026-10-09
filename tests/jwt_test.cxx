@@ -389,3 +389,23 @@ TEST_CASE(
 	REQUIRE_FALSE(result.has_value());
 	CHECK(result.error() == "token too large");
 }
+
+TEST_CASE(
+	"jwt: critical JOSE extensions are rejected even with a valid signature",
+	"[jwt][http]") {
+	std::string const secret = "critical-header-secret";
+	auto options = conflux::http::JwtOptions::compatibility();
+	options.secrets = single_secret_rotation(secret);
+	options.verify_exp = false;
+	options.verify_nbf = false;
+	for (std::string_view header:
+		 {R"({"alg":"HS256","crit":["unsupported-policy"],"unsupported-policy":true})",
+		  R"({"alg":"HS256","crit":[]})",
+		  R"({"alg":"HS256","crit":"unsupported-policy"})",
+		  R"({"alg":"HS256","crit":null})"}) {
+		auto const token = conflux::http::jwt_sign_unchecked(header, R"({"sub":"user"})", secret);
+		auto const decoded = conflux::http::jwt_decode(token, options);
+		REQUIRE_FALSE(decoded.has_value());
+		CHECK(decoded.error() == "unsupported critical header extensions");
+	}
+}

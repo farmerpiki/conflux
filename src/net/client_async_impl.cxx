@@ -21,6 +21,7 @@ import conflux.net.http.request;
 import conflux.net.client_wire;
 import conflux.utils;
 import conflux.work;
+import conflux.work.race;
 import conflux.work.uring_executor;
 import conflux.uring.completion;
 import conflux.socket_io;
@@ -29,6 +30,7 @@ import conflux.socket_io.blocking;
 import conflux.net.client;
 import conflux.net.cancel;
 import conflux.dns_bridge;
+import conflux.net.dns;
 #if CONFLUX_HAS_TLS
 import conflux.net.tls;
 #endif
@@ -110,13 +112,6 @@ struct OneShotSocketRing {
 	return {reinterpret_cast<std::uint8_t const *>(text.data()), text.size()};
 }
 
-struct AddrInfoDeleter {
-	void operator ()(
-		addrinfo *p) const noexcept {
-		::freeaddrinfo(p);
-	}
-};
-
 #if CONFLUX_HAS_TLS
 [[nodiscard]] std::string tls_error_string() {
 	std::string out;
@@ -137,11 +132,36 @@ struct AddrInfoDeleter {
 	return q.empty() || q == "TLS error" ? std::string{e.what()} : q;
 }
 #endif
+[[nodiscard]] TP client_deadline_after(
+	std::chrono::milliseconds timeout,
+	TP started = std::chrono::steady_clock::now()) noexcept {
+	auto const maximum = std::chrono::floor<std::chrono::milliseconds>(TP::max() - started);
+	return timeout.count() <= 0 || timeout >= maximum ? TP::max() : started + timeout;
+}
+[[nodiscard]] std::chrono::milliseconds remaining_write_budget(
+	std::optional<TP> &deadline,
+	std::chrono::milliseconds timeout) {
+	if (timeout.count() <= 0) {
+		return std::chrono::milliseconds{0};
+	}
+	auto const now = std::chrono::steady_clock::now();
+	if (!deadline) {
+		deadline = client_deadline_after(timeout, now);
+	}
+	if (*deadline == TP::max()) {
+		return std::chrono::milliseconds{0};
+	}
+	if (now >= *deadline) {
+		throw IoError{ETIMEDOUT, "request write deadline expired"};
+	}
+	return std::chrono::ceil<std::chrono::milliseconds>(*deadline - now);
+}
 struct PlainStreamRef {
 	TcpStream &s;
 	std::shared_ptr<conflux::net::detail::ActiveTaskCancelRelay> cancel;
 	std::chrono::milliseconds per_recv;
 	std::chrono::milliseconds per_write;
+	std::optional<TP> write_deadline{};
 	[[nodiscard]] wroot::Task<std::size_t> recv(
 		std::span<std::uint8_t> buf) {
 		auto child = per_recv.count() <= 0 ? s.async_recv_borrowed(buf) : s.async_recv_borrowed(buf, per_recv);
@@ -158,8 +178,9 @@ struct PlainStreamRef {
 		std::size_t sent = 0;
 		while (sent < buf.size()) {
 			cancel->throw_if_cancelled();
-			auto child =
-				s.async_write_borrowed(std::span<std::uint8_t const>{buf.data() + sent, buf.size() - sent}, per_write);
+			auto child = s.async_write_borrowed(
+				std::span<std::uint8_t const>{buf.data() + sent, buf.size() - sent},
+				remaining_write_budget(write_deadline, per_write));
 			std::size_t const n = co_await cancel->await_child(std::move(child));
 			if (n == 0) {
 				throw IoError{ECONNRESET, "tcp: connection closed"};
@@ -173,6 +194,7 @@ struct TlsStreamRef {
 	conflux::net_tls::TcpTlsStream &s;
 	std::chrono::milliseconds per_recv;
 	std::chrono::milliseconds per_write;
+	std::optional<TP> write_deadline{};
 	[[nodiscard]] wroot::Task<std::size_t> recv(
 		std::span<std::uint8_t> buf) {
 		return s.read_some(buf, per_recv);
@@ -184,7 +206,8 @@ struct TlsStreamRef {
 	}
 	[[nodiscard]] wroot::Task<void> write(
 		std::span<std::uint8_t const> buf) {
-		return s.write_all(buf, per_write);
+		auto const _ = remaining_write_budget(write_deadline, per_write);
+		return s.write_all(buf, write_deadline.value_or(TP::max()));
 	}
 };
 #endif
@@ -275,7 +298,10 @@ wroot::Task<void> async_recv_to_eof(
 	std::size_t cap,
 	bool &too_large,
 	TP deadline) {
-	too_large = false;
+	too_large = out.size() > cap;
+	if (too_large) {
+		co_return;
+	}
 	std::array<std::uint8_t, 4096> tmp{};
 	for (;;) {
 		std::size_t n;
@@ -302,7 +328,8 @@ wroot::Task<bool> async_recv_chunked(
 	std::size_t cap,
 	std::size_t buf_cap,
 	bool &too_large,
-	TP deadline) {
+	TP deadline,
+	std::uint64_t &bytes_received) {
 	too_large = false;
 	decoded.clear();
 	decoded.reserve(std::min(encoded.size(), cap));
@@ -317,9 +344,14 @@ wroot::Task<bool> async_recv_chunked(
 		if (rc == -1) {
 			co_return false;
 		}
-		if (rc == -2 || chunked.body.size() > cap || encoded.size() > buf_cap) {
+		if (rc == -2 || chunked.body.size() > cap || encoded.size() - chunked.pos > buf_cap) {
 			too_large = true;
 			co_return false;
+		}
+		if (chunked.pos > 0) {
+			encoded.erase(0, chunked.pos);
+			chunked.body_start = 0;
+			chunked.pos = 0;
 		}
 		std::size_t n;
 		try {
@@ -330,15 +362,36 @@ wroot::Task<bool> async_recv_chunked(
 		if (n == 0) {
 			co_return false;
 		}
+		bytes_received += n;
 		encoded.append(reinterpret_cast<char const *>(tmp.data()), n);
 	}
 }
-wroot::Task<TcpStream> staggered_parallel_connect(
+wroot::Task<bool> connect_fallback_delay(
+	SocketTaskRing &ring,
+	std::chrono::milliseconds delay) {
+	co_await async_sleep_for(ring, delay);
+	co_return true;
+}
+
+wroot::Task<TcpStream> connect_address_family(
 	SocketTaskRing &ring,
 	std::vector<client_dns_bridge::Endpoint> const &endpoints,
-	ConnectOptions copts) {
+	ConnectOptions copts,
+	int family,
+	TP deadline,
+	std::shared_ptr<wroot::TaskSource<bool>> fallback_ready = {}) {
 	std::exception_ptr last_error;
 	for (auto const &ep: endpoints) {
+		if (ep.family != family) {
+			continue;
+		}
+		if (deadline != TP::max()) {
+			auto const remaining = deadline - std::chrono::steady_clock::now();
+			if (remaining <= decltype(remaining)::zero()) {
+				throw IoError{ETIMEDOUT, "connect deadline expired"};
+			}
+			copts.timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+		}
 		sockaddr_storage ss{};
 		memcpy(&ss, ep.addr, ep.addr_len);
 		int const fam = (ep.family == 6) ? AF_INET6 : AF_INET;
@@ -346,12 +399,64 @@ wroot::Task<TcpStream> staggered_parallel_connect(
 			co_return co_await async_tcp_connect(ring, fam, ss, static_cast<socklen_t>(ep.addr_len), copts);
 		} catch (wroot::CancelledError const &) { throw; } catch (...) {
 			last_error = std::current_exception();
+			if (fallback_ready) {
+				auto _ = fallback_ready->try_set_value(wroot::Success<bool>{true});
+			}
 		}
 	}
 	if (last_error) {
 		std::rethrow_exception(last_error);
 	}
 	throw IoError{ECONNREFUSED, "connect: all endpoints failed"};
+}
+
+wroot::Task<TcpStream> connect_fallback_family(
+	SocketTaskRing &ring,
+	std::vector<client_dns_bridge::Endpoint> const &endpoints,
+	ConnectOptions copts,
+	int family,
+	TP deadline,
+	wroot::Task<bool> ready) {
+	namespace race = conflux::work::race;
+	auto delay = std::chrono::milliseconds{250};
+	if (deadline != TP::max()) {
+		delay =
+			std::min(delay, std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
+	}
+	auto started = co_await race::race<bool>(
+		race::candidate(std::move(ready)),
+		race::candidate(connect_fallback_delay(ring, delay)));
+	auto _ = std::move(started.outcome).value();
+	co_return co_await connect_address_family(ring, endpoints, copts, family, deadline);
+}
+
+wroot::Task<TcpStream> staggered_parallel_connect(
+	SocketTaskRing &ring,
+	std::vector<client_dns_bridge::Endpoint> const &endpoints,
+	ConnectOptions copts) {
+	if (endpoints.empty()) {
+		throw IoError{ECONNREFUSED, "connect: no endpoints"};
+	}
+	auto const deadline = client_deadline_after(copts.timeout);
+	auto const first_family = endpoints.front().family;
+	auto const other_family = first_family == 6 ? 4 : 6;
+	if (!std::ranges::any_of(endpoints, [&](auto const &ep) { return ep.family == other_family; })) {
+		co_return co_await connect_address_family(ring, endpoints, copts, first_family, deadline);
+	}
+	namespace race = conflux::work::race;
+	auto [ready_task, ready_source] = wroot::make_task_source<bool>(wroot::SubmitOptions{.enable_cancellation = true});
+	auto ready = std::make_shared<wroot::TaskSource<bool>>(std::move(ready_source));
+	auto _ = ready->install_cancel_hook([weak = std::weak_ptr{ready}](wroot::CancelReason reason) noexcept {
+		if (auto source = weak.lock()) {
+			auto _ = source->try_set_cancelled(reason);
+		}
+	});
+	auto result = co_await race::race<TcpStream>(
+		race::race_options{.winner = race::winner_policy::first_success},
+		race::candidate(connect_address_family(ring, endpoints, copts, first_family, deadline, ready)),
+		race::candidate(
+			connect_fallback_family(ring, endpoints, copts, other_family, deadline, std::move(ready_task))));
+	co_return std::move(result.outcome).value();
 }
 
 template<typename T>
@@ -400,10 +505,12 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 					ctx.max_body_size,
 					ctx.max_buffered_size,
 					too_large,
-					body_deadline)) {
+					body_deadline,
+					tel.bytes_received)) {
 				if (too_large) {
 					co_return HttpError{
 						.kind = HttpErrorKind::body_too_large,
+						.phase = HttpPhase::between_bytes,
 						.message = std::format("chunked body exceeds limit {}", ctx.max_body_size)};
 				}
 				co_return HttpError{
@@ -416,9 +523,9 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 				.kind = HttpErrorKind::read,
 				.phase = HttpPhase::between_bytes,
 				.os_errno = e.code().value(),
-				.message = "timed out receiving chunked body"};
+				.message = e.code().value() == ETIMEDOUT ? "timed out receiving chunked body" :
+														   std::format("failed to receive chunked body: {}", e.what())};
 		}
-		tel.bytes_received += decoded.size();
 		response.body = std::move(decoded);
 	} else if (ctx.has_content_length && ctx.content_length > response.body.size()) {
 		try {
@@ -431,6 +538,7 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 				if (response.body.size() >= ctx.max_body_size) {
 					co_return HttpError{
 						.kind = HttpErrorKind::body_too_large,
+						.phase = HttpPhase::between_bytes,
 						.message = std::format("body exceeds limit {}", ctx.max_body_size)};
 				}
 				co_return HttpError{
@@ -443,7 +551,8 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 				.kind = HttpErrorKind::read,
 				.phase = HttpPhase::between_bytes,
 				.os_errno = e.code().value(),
-				.message = "timed out receiving body"};
+				.message = e.code().value() == ETIMEDOUT ? "timed out receiving body" :
+														   std::format("failed to receive body: {}", e.what())};
 		}
 		tel.bytes_received += ctx.content_length - ctx.counted_initial_body_bytes;
 	} else if (!ctx.has_content_length && !ctx.chunked) {
@@ -455,14 +564,16 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 				.kind = HttpErrorKind::read,
 				.phase = HttpPhase::between_bytes,
 				.os_errno = e.code().value(),
-				.message = "timed out receiving body"};
+				.message = e.code().value() == ETIMEDOUT ? "timed out receiving body" :
+														   std::format("failed to receive body: {}", e.what())};
 		}
 		if (too_large) {
 			co_return HttpError{
 				.kind = HttpErrorKind::body_too_large,
+				.phase = HttpPhase::between_bytes,
 				.message = std::format("EOF-delimited body exceeds limit {}", ctx.max_body_size)};
 		}
-		tel.bytes_received += response.body.size();
+		tel.bytes_received += response.body.size() - ctx.counted_initial_body_bytes;
 	}
 	co_return std::nullopt;
 }
@@ -479,19 +590,24 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::header_too_large,
+					.phase = HttpPhase::first_byte,
 					.message = std::format("response headers exceed {} bytes", max_hdr)});
 		}
 		return std::unexpected(
-			HttpError{.kind = HttpErrorKind::protocol, .message = "response headers missing CRLFCRLF"});
+			HttpError{
+				.kind = HttpErrorKind::protocol,
+				.phase = HttpPhase::first_byte,
+				.message = "response headers missing CRLFCRLF"});
 	}
 	if (header_end > max_hdr) {
 		return std::unexpected(
 			HttpError{
 				.kind = HttpErrorKind::header_too_large,
+				.phase = HttpPhase::first_byte,
 				.message = std::format("response headers exceed {} bytes", max_hdr)});
 	}
 	auto const headers_str = std::string_view{raw}.substr(0, header_end);
-	auto parsed_head = client_wire::parse_http1_response_head(headers_str, max_body_sz);
+	auto parsed_head = client_wire::parse_http1_response_head(headers_str, max_body_sz, method);
 	if (!parsed_head) {
 		return std::unexpected(std::move(parsed_head).error());
 	}
@@ -507,6 +623,7 @@ wroot::Task<std::optional<HttpError>> receive_http1_body(
 	response.head.status_text = std::move(parsed_head->status_text);
 	response.head.headers = std::move(parsed_head->headers);
 	response.head.set_cookies = std::move(parsed_head->set_cookies);
+	response.head.version = parsed_head->http_1_1 ? "HTTP/1.1" : "HTTP/1.0";
 	std::size_t const body_offset = header_end + 4;
 	std::size_t const initial_body_bytes = raw.size() - body_offset;
 	raw.erase(0, body_offset);
@@ -537,66 +654,99 @@ wroot::Task<std::expected<std::string, HttpError>> receive_http1_response_head(
 	std::size_t max_header_bytes,
 	TP first_byte_deadline,
 	std::string initial = {}) {
+	constexpr std::size_t overread_allowance = 4096;
+	auto const receive_cap =
+		max_header_bytes + std::min(overread_allowance, std::numeric_limits<std::size_t>::max() - max_header_bytes);
 	try {
-		co_return co_await async_recv_until(
-			stream,
-			"\r\n\r\n",
-			max_header_bytes + 4096,
-			first_byte_deadline,
-			std::move(initial));
+		co_return co_await async_recv_until(stream, "\r\n\r\n", receive_cap, first_byte_deadline, std::move(initial));
 	} catch (wroot::CancelledError const &) { throw; } catch (IoError const &e) {
 		co_return std::unexpected(
 			HttpError{
 				.kind = HttpErrorKind::read,
 				.phase = HttpPhase::first_byte,
 				.os_errno = e.code().value(),
-				.message = "timed out waiting for response headers"});
+				.message = e.code().value() == ETIMEDOUT ?
+							   "timed out waiting for response headers" :
+							   std::format("failed to receive response headers: {}", e.what())});
 	}
 }
 
-[[nodiscard]] std::vector<client_dns_bridge::Endpoint> resolve_client_endpoints(
+wroot::Task<std::vector<client_dns_bridge::Endpoint>> resolve_client_endpoints(
+	SocketTaskRing &ring,
 	Url const &url,
 	HttpClientOptions const &opts,
-	std::chrono::milliseconds resolve_timeout) {
+	std::chrono::milliseconds resolve_timeout,
+	std::shared_ptr<conflux::net::detail::ActiveTaskCancelRelay> cancel) {
+	namespace dns = conflux::net::dns;
 	std::vector<client_dns_bridge::Endpoint> endpoints;
-	if (opts.resolver) {
-		std::array<char, 256> errbuf{};
-		auto *ctx = &endpoints;
-		client_dns_bridge::resolve(
-			opts.resolver,
-			url.host.data(),
-			url.host.size(),
-			static_cast<std::uint16_t>(url.port),
-			resolve_timeout.count() > 0 ? resolve_timeout.count() : 30000LL,
-			ctx,
-			[](void *c, client_dns_bridge::Endpoint const &ep) noexcept {
-				static_cast<std::vector<client_dns_bridge::Endpoint> *>(c)->push_back(ep);
-				return true;
-			},
-			errbuf.data(),
-			errbuf.size());
-	}
-	if (endpoints.empty()) {
-		std::string const host_str{url.host};
-		std::string const port_str = std::to_string(url.port);
-		addrinfo hints{};
-		hints.ai_family = AF_UNSPEC;
-		hints.ai_socktype = SOCK_STREAM;
-		hints.ai_protocol = IPPROTO_TCP;
-		hints.ai_flags = AI_ADDRCONFIG;
-		addrinfo *res_raw = nullptr;
-		if (::getaddrinfo(host_str.c_str(), port_str.c_str(), &hints, &res_raw) == 0) {
-			std::unique_ptr<addrinfo, AddrInfoDeleter> const res{res_raw};
-			for (auto const *ai = res.get(); ai; ai = ai->ai_next) {
-				client_dns_bridge::Endpoint ep{};
-				memcpy(ep.addr, ai->ai_addr, std::min(sizeof(ep.addr), static_cast<std::size_t>(ai->ai_addrlen)));
-				ep.addr_len = static_cast<unsigned>(ai->ai_addrlen);
-				ep.family = (ai->ai_family == AF_INET6) ? 6 : 4;
-				endpoints.push_back(ep);
-			}
+	std::string const host{host_without_port_or_ipv6_brackets(url.host)};
+	if (!opts.resolver) {
+		sockaddr_storage addr{};
+		auto &v4 = reinterpret_cast<sockaddr_in &>(addr);
+		auto &v6 = reinterpret_cast<sockaddr_in6 &>(addr);
+		client_dns_bridge::Endpoint ep{};
+		if (::inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1) {
+			v4.sin_family = AF_INET;
+			v4.sin_port = htons(static_cast<std::uint16_t>(url.port));
+			ep.family = 4;
+			ep.addr_len = sizeof(v4);
+		} else if (::inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1) {
+			v6.sin6_family = AF_INET6;
+			v6.sin6_port = htons(static_cast<std::uint16_t>(url.port));
+			ep.family = 6;
+			ep.addr_len = sizeof(v6);
+		}
+		if (ep.family != 0) {
+			memcpy(ep.addr, &addr, ep.addr_len);
+			endpoints.push_back(ep);
+			co_return endpoints;
 		}
 	}
-	return endpoints;
+	auto default_resolver = []() -> dns::Resolver & {
+		static conflux::work::WorkPool pool{
+			{.threads = 2, .worker_name_prefix = "http-dns"}
+        };
+		static dns::Resolver resolver{pool};
+		return resolver;
+	};
+	auto &resolver = opts.resolver ? *static_cast<dns::Resolver *>(opts.resolver) : default_resolver();
+	auto const deadline = client_deadline_after(resolve_timeout);
+	auto const timeout = deadline == TP::max() ? std::chrono::milliseconds{0} : resolve_timeout;
+	bool const native = resolver.backend() == dns::ResolverBackend::native_udp;
+	auto task = native ?
+					resolver.resolve(ring, host, static_cast<std::uint16_t>(url.port), {.total_timeout = timeout}) :
+					resolver.resolve(host, static_cast<std::uint16_t>(url.port), {.total_timeout = timeout});
+	try {
+		if (native) {
+			cancel->set_active(task.control());
+		} else {
+			while (!task.control().ready()) {
+				cancel->throw_if_cancelled();
+				if (deadline != TP::max() && std::chrono::steady_clock::now() >= deadline) {
+					co_return endpoints;
+				}
+				co_await cancel->await_child(async_sleep_for(ring, std::chrono::milliseconds{1}));
+			}
+		}
+		auto result = co_await std::move(task);
+		cancel->clear_active();
+		cancel->throw_if_cancelled();
+		endpoints.reserve(result.endpoints.size());
+		for (auto const &address: result.endpoints) {
+			client_dns_bridge::Endpoint ep{};
+			memcpy(ep.addr, &address.addr, std::min(sizeof(ep.addr), sizeof(address.addr)));
+			ep.addr_len = static_cast<unsigned>(address.addr_len);
+			ep.family = address.family == dns::AddressFamily::v4 ? 4 : 6;
+			endpoints.push_back(ep);
+		}
+	} catch (dns::DnsError const &) {
+		cancel->clear_active();
+		cancel->throw_if_cancelled();
+	} catch (...) {
+		cancel->clear_active();
+		throw;
+	}
+	co_return endpoints;
 }
 
 wroot::Task<std::expected<TcpStream, HttpError>> connect_client_stream(
@@ -646,7 +796,7 @@ wroot::Task<std::optional<HttpError>> setup_async_client_tls(
 	std::chrono::milliseconds tls_timeout,
 	HttpTelemetry &tel) {
 	bool const verify = req.verify_peer() && opts.verify_peer;
-	auto const sni_sv = req.server_name().empty() ? std::string_view{url.host} : req.server_name();
+	auto const sni_sv = req.server_name().empty() ? host_without_port_or_ipv6_brackets(url.host) : req.server_name();
 	conflux::net_tls::TlsContext tls_ctx;
 	tls_ctx.set_verify_peer(verify);
 	if (verify) {
@@ -667,7 +817,7 @@ wroot::Task<std::optional<HttpError>> setup_async_client_tls(
 			.message = "TLS SNI/hostname setup failed"};
 	}
 	auto const t_tls = std::chrono::steady_clock::now();
-	TP const tls_dl = tls_timeout.count() > 0 ? t_tls + tls_timeout : TP::max();
+	TP const tls_dl = client_deadline_after(tls_timeout, t_tls);
 	try {
 		co_await tls_stream->handshake_connect(tls_dl);
 	} catch (wroot::CancelledError const &) { throw; } catch (conflux::net_tls::TlsError const &e) {
@@ -693,7 +843,7 @@ wroot::Task<std::optional<HttpError>> setup_async_client_tls(
 	tel.negotiated_protocol = "https/1.1";
 	if (auto const *cipher = SSL_get_current_cipher(tls_stream->native_handle())) {
 		tel.tls_cipher = SSL_CIPHER_get_name(cipher);
-		tel.tls_version = SSL_CIPHER_get_version(cipher);
+		tel.tls_version = SSL_get_version(tls_stream->native_handle());
 	}
 	co_return std::nullopt;
 }
@@ -797,12 +947,17 @@ wroot::Task<ClientResult> do_async_request(
 	ClientRequest const &req,
 	HttpClientOptions const &opts,
 	std::shared_ptr<conflux::net::detail::ActiveTaskCancelRelay> cancel) {
+	auto wire_result = conflux::http::client_wire::build_http1_request_wire(req, opts.default_headers);
+	if (!wire_result) {
+		co_return std::unexpected(std::move(wire_result).error());
+	}
+	std::string const wire = std::move(*wire_result);
 	auto const &url = req.url();
-	auto const timeouts = detail::effective_http_timeouts(req.timeouts(), opts.default_timeouts);
+	auto const timeouts = req.has_timeouts() ? req.timeouts() : opts.default_timeouts;
 	HttpTelemetry tel{};
 	auto const t0 = std::chrono::steady_clock::now();
 	cancel->throw_if_cancelled();
-	auto endpoints = resolve_client_endpoints(url, opts, timeouts.resolve);
+	auto endpoints = co_await resolve_client_endpoints(ring, url, opts, timeouts.resolve, cancel);
 	tel.dns = std::chrono::steady_clock::now() - t0;
 	cancel->throw_if_cancelled();
 	if (endpoints.empty()) {
@@ -823,6 +978,23 @@ wroot::Task<ClientResult> do_async_request(
 	auto stream = std::move(*connected);
 	cancel->throw_if_cancelled();
 	tel.connect = std::chrono::steady_clock::now() - t1;
+	sockaddr_storage peer{};
+	socklen_t peer_length = sizeof(peer);
+	if (::getpeername(stream.raw_fd(), reinterpret_cast<sockaddr *>(&peer), &peer_length) != 0) {
+		conflux::utils::eprintln(std::format("HTTP async client peer address failed: errno={}", errno));
+	} else {
+		bool const ipv4 = peer.ss_family == AF_INET;
+		auto const &v4 = reinterpret_cast<sockaddr_in const &>(peer);
+		auto const &v6 = reinterpret_cast<sockaddr_in6 const &>(peer);
+		auto const *address = ipv4 ? static_cast<void const *>(&v4.sin_addr) : static_cast<void const *>(&v6.sin6_addr);
+		auto const port = ntohs(ipv4 ? v4.sin_port : v6.sin6_port);
+		std::array<char, INET6_ADDRSTRLEN> text{};
+		if (::inet_ntop(peer.ss_family, address, text.data(), text.size()) == nullptr) {
+			conflux::utils::eprintln(std::format("HTTP async client peer formatting failed: errno={}", errno));
+		} else {
+			tel.peer_addr = ipv4 ? std::format("{}:{}", text.data(), port) : std::format("[{}]:{}", text.data(), port);
+		}
+	}
 	bool const is_tls = (url.scheme == "https");
 #if CONFLUX_HAS_TLS
 	std::optional<conflux::net_tls::TcpTlsStream> tls_stream;
@@ -839,11 +1011,6 @@ wroot::Task<ClientResult> do_async_request(
 			HttpError{.kind = HttpErrorKind::tls, .phase = HttpPhase::tls, .message = "TLS not compiled in"});
 	}
 #endif
-	auto wire_result = conflux::http::client_wire::build_http1_request_wire(req, opts.default_headers);
-	if (!wire_result) {
-		co_return std::unexpected(std::move(wire_result).error());
-	}
-	std::string const wire = std::move(*wire_result);
 	cancel->throw_if_cancelled();
 	if (auto write_error = co_await write_async_client_request(
 			stream,
@@ -863,7 +1030,7 @@ wroot::Task<ClientResult> do_async_request(
 	std::size_t const max_body_sz = opts.max_body_bytes;
 	std::size_t const max_buf = opts.max_buffered_bytes;
 	auto const t2 = std::chrono::steady_clock::now();
-	TP const first_byte_dl = timeouts.first_byte.count() > 0 ? t2 + timeouts.first_byte : TP::max();
+	TP const first_byte_dl = client_deadline_after(timeouts.first_byte, t2);
 	cancel->throw_if_cancelled();
 	auto received_head = co_await receive_async_client_head(
 		stream,
@@ -885,8 +1052,10 @@ wroot::Task<ClientResult> do_async_request(
 		if (header_end == std::string::npos || header_end > max_hdr) {
 			break;
 		}
-		auto parsed_head =
-			client_wire::parse_http1_response_head(std::string_view{raw}.substr(0, header_end), max_body_sz);
+		auto parsed_head = client_wire::parse_http1_response_head(
+			std::string_view{raw}.substr(0, header_end),
+			max_body_sz,
+			req.method());
 		if (!parsed_head) {
 			co_return std::unexpected(std::move(parsed_head).error());
 		}
@@ -895,7 +1064,10 @@ wroot::Task<ClientResult> do_async_request(
 		}
 		if (++informational_count > 16) {
 			co_return std::unexpected(
-				HttpError{.kind = HttpErrorKind::protocol, .message = "too many informational responses"});
+				HttpError{
+					.kind = HttpErrorKind::protocol,
+					.phase = HttpPhase::first_byte,
+					.message = "too many informational responses"});
 		}
 		tel.bytes_received += header_end + 4;
 		raw.erase(0, header_end + 4);
@@ -915,14 +1087,15 @@ wroot::Task<ClientResult> do_async_request(
 		}
 		raw = std::move(*next_head);
 	}
+	tel.ttfb = std::chrono::steady_clock::now() - t2;
 	tel.bytes_received += raw.size();
 	auto parsed_response = parse_http1_response_start(std::move(raw), req.method(), max_hdr, max_body_sz, max_buf);
 	if (!parsed_response) {
 		co_return std::unexpected(std::move(parsed_response).error());
 	}
 	auto response = std::move(parsed_response->response);
-	TP const body_deadline =
-		timeouts.between_bytes.count() > 0 ? std::chrono::steady_clock::now() + timeouts.between_bytes : TP::max();
+	auto const t_body = std::chrono::steady_clock::now();
+	TP const body_deadline = client_deadline_after(timeouts.between_bytes, t_body);
 	if (auto berr = co_await receive_async_client_body(
 			stream,
 #if CONFLUX_HAS_TLS
@@ -938,6 +1111,7 @@ wroot::Task<ClientResult> do_async_request(
 		berr) {
 		co_return std::unexpected(std::move(*berr));
 	}
+	tel.body = std::chrono::steady_clock::now() - t_body;
 	co_await close_async_client_stream(
 		stream,
 #if CONFLUX_HAS_TLS
@@ -979,6 +1153,9 @@ wroot::Task<void> run_async_request_driver(
 				break;
 			}
 			auto redirected = std::move(**next);
+			if (result->head.status == 303) {
+				client_wire::strip_redirect_body_headers(effective_opts.default_headers);
+			}
 			if (!client_wire::same_origin(current.url(), redirected.url())) {
 				client_wire::strip_redirect_sensitive_request_headers(
 					effective_opts.default_headers,
@@ -1019,6 +1196,17 @@ namespace conflux::http {
 	HttpClient const &client,
 	RequestRingRef ring,
 	ClientRequest const &req) {
+	if (!ring) {
+		namespace wroot = conflux::work::root;
+		auto [task, source] = wroot::make_task_source<ClientResult>();
+		auto _ = source.try_set_value(
+			wroot::Success<ClientResult>{std::unexpected(
+				HttpError{
+					.kind = HttpErrorKind::protocol,
+					.phase = HttpPhase::connect,
+					.message = "async HTTP client request ring is unavailable"})});
+		return std::move(task);
+	}
 	return async_send(client, ring.as<SocketTaskRing>(), req);
 }
 

@@ -28,6 +28,41 @@ static_assert(std::same_as<
 
 namespace {
 
+struct SinglePassHeaderTokens {
+	std::span<std::string_view const> values{};
+	mutable std::size_t position{};
+
+	struct Iterator {
+		using value_type = std::string_view;
+		using difference_type = std::ptrdiff_t;
+		using iterator_concept = std::input_iterator_tag;
+		using iterator_category = std::input_iterator_tag;
+
+		SinglePassHeaderTokens const *range{};
+
+		[[nodiscard]] std::string_view operator *() const noexcept { return range->values[range->position]; }
+		Iterator &operator ++() noexcept {
+			++range->position;
+			return *this;
+		}
+		void operator ++(
+			int) noexcept {
+			++(*this);
+		}
+		[[nodiscard]] friend bool operator ==(
+			Iterator const &iterator,
+			std::default_sentinel_t) noexcept {
+			return iterator.range->position == iterator.range->values.size();
+		}
+	};
+
+	[[nodiscard]] Iterator begin() const noexcept { return {.range = this}; }
+	[[nodiscard]] std::default_sentinel_t end() const noexcept { return {}; }
+};
+
+static_assert(std::ranges::input_range<SinglePassHeaderTokens const>);
+static_assert(!std::ranges::forward_range<SinglePassHeaderTokens const>);
+
 [[nodiscard]] std::uint64_t read_eventfd_value(
 	int fd) {
 	std::uint64_t value{};
@@ -143,6 +178,16 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"http response: join_header_tokens consumes single-pass ranges once",
+	"[http.response]") {
+	std::array<std::string_view, 3> const values{"GET", "POST", "OPTIONS"};
+	SinglePassHeaderTokens const tokens{.values = values};
+	CHECK(conflux::http::join_header_tokens(tokens) == "GET, POST, OPTIONS");
+	CHECK(tokens.position == values.size());
+	CHECK(conflux::http::join_header_tokens(SinglePassHeaderTokens{}).empty());
+}
+
+TEST_CASE(
 	"http response: content_length follows body kind and explicit HEAD hint",
 	"[http.response]") {
 	conflux::http::Response resp = conflux::http::Response::text("hello");
@@ -186,6 +231,12 @@ TEST_CASE(
 		auto resp = conflux::http::Response::method_not_allowed({"GET", "POST"});
 		CHECK(resp.status == kHttpMethodNotAllowed);
 		CHECK(resp.headers["allow"] == "GET, POST");
+	}
+	{
+		auto resp = conflux::http::Response::method_not_allowed();
+		CHECK(resp.status == kHttpMethodNotAllowed);
+		CHECK(resp.headers.header_count("Allow") == 1);
+		CHECK(resp.headers.header_value("Allow").empty());
 	}
 	{
 		auto resp = conflux::http::Response::unauthorized("Basic realm=\"test\"");
@@ -294,7 +345,8 @@ TEST_CASE(
 	CHECK(drop_oldest->send("5"));
 	CHECK(drop_oldest->pressure_metrics().dropped_oldest == 1);
 	CHECK_FALSE(drop_oldest->send("12345"));
-	CHECK(drop_oldest->drain().empty());
+	CHECK(drop_oldest->drain() == "5");
+	CHECK(drop_oldest->pressure_metrics().dropped_oldest == 1);
 	CHECK(drop_oldest->pressure_metrics().dropped_newest == 1);
 
 	conflux::http::SseChannel event_channel;
@@ -451,10 +503,13 @@ TEST_CASE(
 
 	auto const now = std::chrono::steady_clock::now();
 	deferred.set_deadline(now + std::chrono::seconds{1});
+	CHECK(read_eventfd_value(deferred.eventfd_fd()) == 1);
 	CHECK_FALSE(deferred.expire_if_past_deadline(now));
 	CHECK(eventfd_would_block(deferred.eventfd_fd()));
 
 	deferred.set_deadline(now - std::chrono::milliseconds{1});
+	CHECK(read_eventfd_value(deferred.eventfd_fd()) == 1);
+	CHECK(eventfd_would_block(deferred.eventfd_fd()));
 	CHECK(deferred.expire_if_past_deadline(now));
 	CHECK(read_eventfd_value(deferred.eventfd_fd()) == 1);
 	CHECK(eventfd_would_block(deferred.eventfd_fd()));
@@ -565,17 +620,210 @@ TEST_CASE(
 	"http response: deferred observers see completion before publication") {
 	conflux::http::DeferredResponse response;
 	int calls = 0;
-	response.on_complete([&calls](conflux::http::Response const &ready) {
+	auto const first = response.on_complete([&calls](conflux::http::Response const &ready) {
 		++calls;
 		CHECK(ready.status == 204);
 	});
 	response.complete(conflux::http::Response::no_content());
-	response.on_complete([&calls](conflux::http::Response const &ready) {
+	auto const late = response.on_complete([&calls](conflux::http::Response const &ready) {
 		++calls;
 		CHECK(ready.status == 204);
 	});
+	CHECK(first);
+	CHECK(late);
 	CHECK(calls == 2);
 	auto const ready = response.take_ready();
 	REQUIRE(ready.has_value());
 	CHECK(ready->status == 204);
+}
+
+TEST_CASE(
+	"http response: deferred observers can re-enter and consumption stays terminal") {
+	conflux::http::DeferredResponse response;
+	int calls{};
+	bool const registered = response.on_complete([&](conflux::http::Response const &ready) {
+		CHECK_FALSE(response.is_ready());
+		CHECK(response.deadline() > std::chrono::steady_clock::now());
+		CHECK_FALSE(response.take_ready());
+		CHECK(ready.text_body() == "final");
+		++calls;
+	});
+	REQUIRE(registered);
+	response.complete(conflux::http::Response::text("final"));
+	CHECK(calls == 1);
+	auto ready = response.take_ready();
+	REQUIRE(ready);
+	CHECK(ready->text_body() == "final");
+	CHECK_FALSE(response.on_complete([&](conflux::http::Response const &) { ++calls; }));
+	response.complete(conflux::http::Response::text("second"));
+	CHECK_FALSE(response.take_ready());
+	CHECK_FALSE(response.expire_if_past_deadline(std::chrono::steady_clock::time_point::max()));
+	CHECK(calls == 1);
+}
+
+TEST_CASE(
+	"http response: deferred publication waits for concurrent and reentrant observers") {
+	for (bool const expired: {false, true}) {
+		conflux::http::DeferredResponse response;
+		std::binary_semaphore entered{0};
+		std::binary_semaphore release{0};
+		std::atomic<int> calls{};
+		REQUIRE(response.on_complete([&](conflux::http::Response const &) {
+			entered.release();
+			release.acquire();
+			if (response.on_complete([&](conflux::http::Response const &) { ++calls; })) {
+				++calls;
+			}
+		}));
+		if (expired) {
+			response.set_deadline(std::chrono::steady_clock::now());
+		}
+		std::jthread producer{[&] {
+			if (expired) {
+				auto const _ = response.expire_if_past_deadline(std::chrono::steady_clock::now());
+			} else {
+				response.complete(conflux::http::Response::text("final"));
+			}
+		}};
+		entered.acquire();
+		CHECK_FALSE(response.is_ready());
+		CHECK_FALSE(response.take_ready());
+		CHECK(response.on_complete([&](conflux::http::Response const &) { ++calls; }));
+		release.release();
+		producer.join();
+		CHECK(calls == 3);
+		auto const ready = response.take_ready();
+		REQUIRE(ready);
+		CHECK(ready->status == (expired ? 504 : 200));
+		CHECK_FALSE(response.on_complete([](conflux::http::Response const &) {}));
+	}
+}
+
+TEST_CASE(
+	"http response: empty SSE frames do not consume queue entries") {
+	conflux::http::SseChannel channel{4, conflux::http::SseOverflowPolicy::DropNewest};
+	for (std::size_t i = 0; i < 4096; ++i) {
+		REQUIRE(channel.send(std::string{}));
+	}
+	CHECK(channel.drain().empty());
+	REQUIRE(channel.send("1234"));
+	CHECK(channel.send(std::string{}));
+	CHECK(channel.dropped_count() == 0);
+	auto frames = channel.drain();
+	CHECK(frames == "1234");
+	channel.close();
+	CHECK_FALSE(channel.send(std::string{}));
+}
+
+TEST_CASE(
+	"http response: nested deferred observers receive only the terminal response") {
+	conflux::http::DeferredResponse outer;
+	auto inner = std::make_shared<conflux::http::DeferredResponse>();
+	std::vector<int> statuses;
+	REQUIRE(outer.on_complete([&](auto const &response) { statuses.push_back(response.status); }));
+	outer.complete(conflux::http::Response::deferred(inner));
+	CHECK(statuses.empty());
+	auto wrapper = outer.take_ready();
+	REQUIRE(wrapper.has_value());
+	REQUIRE(wrapper->is_deferred());
+	REQUIRE(outer.on_complete([&](auto const &response) { statuses.push_back(response.status); }));
+	inner->complete(conflux::http::Response::unauthorized("Bearer"));
+	auto const expected = std::vector<int>{401, 401};
+	CHECK(statuses == expected);
+}
+
+TEST_CASE(
+	"http response: deferred transformations preserve metadata deadline and cancellation") {
+	namespace root = conflux::work::root;
+	for (bool const expire: {false, true}) {
+		auto [control, source] = root::make_task_control_source<conflux::http::Response>();
+		auto pending = std::make_shared<conflux::http::DeferredResponse>();
+		pending->attach_cancel(control);
+		auto response = conflux::http::Response::deferred(pending);
+		response.headers["Cache-Control"] = "no-transform";
+		response.set_cookie("test", "value");
+		auto transformed = conflux::http::DeferredResponse::transform(std::move(response), [](auto ready) {
+			ready.headers["X-Transformed"] = "yes";
+			return ready;
+		});
+		auto target = transformed.deferred_response_ptr();
+		CHECK(target->deadline() == pending->deadline());
+		if (expire) {
+			target->set_deadline(std::chrono::steady_clock::now() - std::chrono::milliseconds{1});
+			REQUIRE(target->expire_if_past_deadline(std::chrono::steady_clock::now()));
+			CHECK(control.cancel_requested());
+			CHECK(control.cancellation_reason() == root::CancelReason::deadline);
+		} else {
+			pending->complete(conflux::http::Response::text("payload"));
+			auto ready = target->take_ready();
+			REQUIRE(ready.has_value());
+			CHECK(ready->headers["Cache-Control"] == "no-transform");
+			CHECK(ready->headers["X-Transformed"] == "yes");
+			CHECK(ready->set_cookies.size() == 1);
+			CHECK(ready->text_body() == "payload");
+			target->cancel_shutdown();
+			CHECK(control.cancellation_reason() == root::CancelReason::shutdown);
+		}
+		auto _ = source.try_set_cancelled(expire ? root::CancelReason::deadline : root::CancelReason::shutdown);
+	}
+}
+
+TEST_CASE(
+	"http response: transformed deadlines follow shortening without extending earlier targets or retaining targets") {
+	auto source = std::make_shared<DeferredResponse>(std::chrono::seconds{60});
+	auto first_response = DeferredResponse::transform(Response::deferred(source), [](auto ready) { return ready; });
+	auto first = first_response.deferred_response_ptr();
+	auto second_response = DeferredResponse::transform(std::move(first_response), [](auto ready) { return ready; });
+	auto second = second_response.deferred_response_ptr();
+	CHECK(first->deadline() == source->deadline());
+	CHECK(second->deadline() == source->deadline());
+	auto const now = std::chrono::steady_clock::now();
+	auto const earlier = now + std::chrono::seconds{5};
+	first->set_deadline(earlier);
+	source->set_deadline(now + std::chrono::seconds{10});
+	CHECK(first->deadline() == earlier);
+	CHECK(second->deadline() == earlier);
+	auto const shortened = now + std::chrono::seconds{2};
+	source->set_deadline(shortened);
+	CHECK(first->deadline() == shortened);
+	CHECK(second->deadline() == shortened);
+	std::weak_ptr const weak_first{first};
+	std::weak_ptr const weak_second{second};
+	first.reset();
+	second.reset();
+	second_response = Response::text("released");
+	CHECK(weak_first.expired());
+	CHECK(weak_second.expired());
+	source->set_deadline(now + std::chrono::seconds{1});
+}
+
+TEST_CASE(
+	"HttpFields erase stabilizes a key borrowed from its own storage") {
+	for (bool insensitive: {false, true}) {
+		for (auto const length: {1, 64, 512}) {
+			for (bool value_alias: {false, true}) {
+				HttpFields fields{insensitive};
+				std::string const key(static_cast<std::size_t>(length), 'a');
+				std::string const other(static_cast<std::size_t>(length), 'b');
+				fields.append(key, key);
+				fields.append(other, "retained");
+				fields.append(key, "removed");
+				auto const view =
+					value_alias ? std::string_view{fields.begin()->second} : std::string_view{fields.begin()->first};
+				CHECK(fields.erase(view) == 2);
+				REQUIRE(fields.size() == 1);
+				CHECK(fields.begin()->first == other);
+			}
+		}
+	}
+}
+
+TEST_CASE(
+	"http response: extreme deferred timeouts saturate without clock overflow") {
+	chttp::DeferredResponse future{std::chrono::milliseconds::max()};
+	CHECK(future.deadline() == std::chrono::steady_clock::time_point::max());
+	CHECK_FALSE(future.expire_if_past_deadline(std::chrono::steady_clock::now()));
+	chttp::DeferredResponse past{std::chrono::milliseconds::min()};
+	CHECK(past.deadline() == std::chrono::steady_clock::time_point::min());
+	CHECK(past.expire_if_past_deadline(std::chrono::steady_clock::now()));
 }

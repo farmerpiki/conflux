@@ -1,13 +1,16 @@
 module;
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #if CONFLUX_HAS_TLS
+	#include <openssl/err.h>
 	#include <openssl/ssl.h>
+	#include <poll.h>
 #endif
 #include "cpu_features.hxx"
 #include "simd_backend.hxx"
@@ -150,10 +153,14 @@ public:
 		std::string frame) {
 		bool enqueued = false;
 		bool wake = false;
+		std::vector<std::function<void()>> callbacks;
 		{
 			std::scoped_lock const lk{mtx_};
 			if (closed_.test()) {
 				return false;
+			}
+			if (frame.empty()) {
+				return true;
 			}
 			std::size_t const frame_bytes = frame.size();
 			std::size_t const would_be = queued_bytes_ + frame_bytes;
@@ -164,20 +171,21 @@ public:
 					dropped_newest_.fetch_add(1, std::memory_order_relaxed);
 					return false;
 				case SseOverflowPolicy::DropOldest:
+					if (frame_bytes > max_queue_bytes_) {
+						dropped_.fetch_add(1, std::memory_order_relaxed);
+						dropped_newest_.fetch_add(1, std::memory_order_relaxed);
+						return false;
+					}
 					while (!pending_.empty() && queued_bytes_ + frame_bytes > max_queue_bytes_) {
 						queued_bytes_ -= pending_.front().size();
 						pending_.pop();
 						dropped_.fetch_add(1, std::memory_order_relaxed);
 						dropped_oldest_.fetch_add(1, std::memory_order_relaxed);
 					}
-					if (frame_bytes > max_queue_bytes_) {
-						dropped_.fetch_add(1, std::memory_order_relaxed);
-						dropped_newest_.fetch_add(1, std::memory_order_relaxed);
-						return false;
-					}
 					break;
 				case SseOverflowPolicy::Disconnect:
 					closed_.test_and_set();
+					callbacks = std::move(close_callbacks_);
 					dropped_.fetch_add(1, std::memory_order_relaxed);
 					disconnected_for_pressure_.fetch_add(1, std::memory_order_relaxed);
 					wake = true;
@@ -190,6 +198,11 @@ public:
 				enqueued = true;
 				wake = true;
 			}
+		}
+		for (auto &callback: callbacks) {
+			try {
+				callback();
+			} catch (...) {}
 		}
 		if (wake) {
 			std::uint64_t v = 1;
@@ -313,18 +326,28 @@ public:
 private:
 	void broadcast_raw(
 		std::string const &frame) {
-		std::scoped_lock const lk{mtx_};
-		// Erase stale weak_ptrs while delivering to live ones.
-		std::erase_if(channels_, [&](std::weak_ptr<SseChannel> const &wch) {
-			auto ch = wch.lock();
-			if (!ch || ch->is_closed()) {
-				return true;
+		std::vector<std::shared_ptr<SseChannel>> subscribers;
+		{
+			std::scoped_lock const broadcast_lock{broadcast_mtx_};
+			{
+				std::scoped_lock const lk{mtx_};
+				subscribers.reserve(channels_.size());
+				std::erase_if(channels_, [&](std::weak_ptr<SseChannel> const &wch) {
+					auto ch = wch.lock();
+					if (!ch || ch->is_closed()) {
+						return true;
+					}
+					subscribers.push_back(std::move(ch));
+					return false;
+				});
 			}
-			auto _ = ch->send(frame);
-			return false;
-		});
+			for (auto const &ch: subscribers) {
+				auto _ = ch->send(frame);
+			}
+		}
 	}
 	mutable std::mutex mtx_;
+	std::mutex broadcast_mtx_;
 	std::vector<std::weak_ptr<SseChannel>> channels_;
 };
 
@@ -370,12 +393,26 @@ public:
 		: fd_(fd)
 		, ssl_(std::move(ssl))
 		, pressure_counter_(std::move(pressure_counter))
-		, buf_(std::move(initial_buf)) {}
+		, buf_(std::move(initial_buf)) {
+		int const flags = ::fcntl(fd_, F_GETFL, 0);
+		if (flags < 0 || ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) < 0) {
+			conflux::utils::eprintln(std::format("WsConn: fcntl O_NONBLOCK failed fd={} errno={}", fd_, errno));
+			throw conflux::net_tls::TlsError{"WsConn: could not configure TLS socket"};
+		}
+	}
 #endif
 	~WsConn() noexcept {
 		stop_keepalive();
-		if (!closed_.test_and_set()) {
-			::shutdown(fd_, SHUT_WR);
+		bool const notify = !closed_.test_and_set();
+		auto const result = ::shutdown(fd_, SHUT_RDWR);
+		if (result < 0 && errno != ENOTCONN) {
+			conflux::utils::eprintln(std::format("WsConn teardown: shutdown failed fd={} errno={}", fd_, errno));
+		}
+		if (notify) {
+			notify_close_noexcept();
+		}
+		if (keepalive_thread_.joinable()) {
+			keepalive_thread_.join();
 		}
 	}
 	std::optional<Frame> recv() {
@@ -411,6 +448,9 @@ public:
 	}
 	[[nodiscard]] bool send_text(
 		std::string_view data) {
+		if (!realtime_support::utf8_is_valid(data)) {
+			throw std::invalid_argument{"WebSocket text must be valid UTF-8"};
+		}
 		bool ok = false;
 		{
 			std::scoped_lock const lk{send_mtx_};
@@ -464,25 +504,21 @@ public:
 		if (closed_.test_and_set()) {
 			return;
 		}
-		notify_close_noexcept();
 		stop_keepalive();
 		std::array<char, 2> code_bytes{static_cast<char>(code >> 8), static_cast<char>(code & 0xFF)};
 		std::string payload{code_bytes.data(), 2};
 		payload += reason;
 		{
-			std::scoped_lock const lk{send_mtx_};
-			do_send_frame(8, std::as_bytes(std::span{payload}));
+			std::unique_lock const lk{send_mtx_, std::try_to_lock};
+			if (lk.owns_lock()) {
+				auto _ = do_send_frame(8, std::as_bytes(std::span{payload}));
+			}
 		}
-#if CONFLUX_HAS_TLS
-		if (ssl_) {
-			// Do NOT call SSL_shutdown(): in blocking mode it waits for the peer's
-			// close_notify, deadlocking against a client that sent a WS close frame
-			// but hasn't yet issued a TLS close_notify.  WS close frames are
-			// application-level; just free the SSL object and shut the socket.
-			ssl_.reset();
+		auto const result = ::shutdown(fd_, SHUT_RDWR);
+		if (result < 0 && errno != ENOTCONN) {
+			conflux::utils::eprintln(std::format("WsConn::close: shutdown failed fd={} errno={}", fd_, errno));
 		}
-#endif
-		::shutdown(fd_, SHUT_WR);
+		notify_close_noexcept();
 	}
 	[[nodiscard]] bool is_open() const noexcept { return !closed_.test(); }
 	[[nodiscard]] int fd() const noexcept { return fd_; }
@@ -492,12 +528,14 @@ public:
 			invoke_close_callback(callback);
 			return;
 		}
-		std::scoped_lock const lk{close_mtx_};
-		if (closed_.test()) {
-			invoke_close_callback(callback);
-			return;
+		{
+			std::scoped_lock const lk{close_mtx_};
+			if (!closed_.test()) {
+				close_callbacks_.push_back(std::move(callback));
+				return;
+			}
 		}
-		close_callbacks_.push_back(std::move(callback));
+		invoke_close_callback(callback);
 	}
 	// Start a background keepalive std::thread that sends a Ping frame every
 	// interval_ms milliseconds.  The std::thread exits when the connection closes.
@@ -563,6 +601,7 @@ private:
 	int fd_;
 #if CONFLUX_HAS_TLS
 	conflux::net_tls::UniqueSsl ssl_{};
+	std::mutex tls_mtx_;
 #endif
 	std::atomic_flag closed_{};
 	std::atomic_flag pressure_counted_{};
@@ -589,7 +628,25 @@ private:
 			std::array<char, 4096> tmp{};
 #if CONFLUX_HAS_TLS
 			if (ssl_) {
-				auto rc = SSL_read(ssl_.get(), tmp.data(), static_cast<int>(tmp.size()));
+				int rc{};
+				int error{};
+				{
+					std::scoped_lock lock{tls_mtx_};
+					ERR_clear_error();
+					errno = 0;
+					rc = SSL_read(ssl_.get(), tmp.data(), static_cast<int>(tmp.size()));
+					if (rc <= 0) {
+						error = SSL_get_error(ssl_.get(), rc);
+					}
+				}
+				if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+					if (realtime_support::ws_tls_wait_fd(
+							fd_,
+							error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,
+							closed_)) {
+						continue;
+					}
+				}
 				if (rc <= 0) {
 					mark_remote_close_noexcept();
 					return false;
@@ -599,6 +656,9 @@ private:
 			}
 #endif
 			auto rc = ::recv(fd_, tmp.data(), tmp.size(), 0);
+			if (rc < 0 && errno == EINTR) {
+				continue;
+			}
 			if (rc <= 0) {
 				mark_remote_close_noexcept();
 				return false;
@@ -799,7 +859,7 @@ private:
 		bool ok = false;
 #if CONFLUX_HAS_TLS
 		if (ssl_) {
-			ok = realtime_support::ws_tls_send_frame(ssl_.get(), opcode, payload);
+			ok = realtime_support::ws_tls_send_frame(ssl_.get(), fd_, tls_mtx_, closed_, opcode, payload);
 		} else
 #endif
 		{

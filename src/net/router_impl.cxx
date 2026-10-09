@@ -39,10 +39,22 @@ bool is_valid_handshake(
 	conflux::http::RequestView const &req) {
 	return req.method == "GET"
 		&& req.version == "HTTP/1.1"
-		&& conflux::http::header_token_contains(req.headers["upgrade"], "websocket")
-		&& conflux::http::header_token_contains(req.headers["connection"], "upgrade")
-		&& conflux::utils::trim(req.headers["sec-websocket-version"]) == "13"
-		&& is_valid_client_key(conflux::utils::trim(req.headers["sec-websocket-key"]));
+		&& std::ranges::any_of(
+			   req.headers,
+			   [](auto const &field) {
+				   return conflux::http::ascii_iequals(field.first, "upgrade")
+					   && conflux::http::header_token_contains(field.second, "websocket");
+			   })
+		&& std::ranges::any_of(
+			   req.headers,
+			   [](auto const &field) {
+				   return conflux::http::ascii_iequals(field.first, "connection")
+					   && conflux::http::header_token_contains(field.second, "upgrade");
+			   })
+		&& req.headers.header_count("sec-websocket-version") == 1
+		&& req.headers.header_count("sec-websocket-key") == 1
+		&& conflux::utils::trim(req.headers.header_value("sec-websocket-version")) == "13"
+		&& is_valid_client_key(conflux::utils::trim(req.headers.header_value("sec-websocket-key")));
 }
 
 } // namespace
@@ -67,21 +79,41 @@ struct PreparedRoutePattern {
 	bool has_exact_path{};
 };
 
-struct Router::Impl {
+struct RouterWorkPoolAccess {
+	mutable std::mutex mutex_{};
+	WorkPool *pool_{};
+
+	void reset(
+		WorkPool *pool) {
+		std::lock_guard lock{mutex_};
+		pool_ = pool;
+	}
+
+	[[nodiscard]] RouterWorkPoolAccess const *operator ->() const noexcept { return this; }
+
+	template<typename Job>
+	[[nodiscard]] bool enqueue(
+		Job &&job) const {
+		std::lock_guard lock{mutex_};
+		return pool_ != nullptr && pool_->enqueue(std::forward<Job>(job));
+	}
+};
+
+struct RouterDispatchState {
 	struct Route {
 		std::string method{};
 		std::vector<conflux::http::detail::Segment> pattern{};
 		std::string path_pattern{};
 		std::string exact_path{};
 		bool has_exact_path{};
-		Handler handler{};
+		Router::Handler handler{};
 	};
 	struct SseRoute {
 		std::vector<conflux::http::detail::Segment> pattern{};
 		std::string path_pattern{};
 		std::string exact_path{};
 		bool has_exact_path{};
-		SseHandler handler{};
+		Router::SseHandler handler{};
 	};
 	struct ContextRoute {
 		std::string method{};
@@ -91,7 +123,7 @@ struct Router::Impl {
 		bool has_exact_path{};
 		std::shared_ptr<std::chrono::milliseconds> timeout{};
 		bool streaming_upload{};
-		ContextHandler handler{};
+		Router::ContextHandler handler{};
 	};
 	std::vector<Route> routes{};
 	std::vector<SseRoute> sse_routes{};
@@ -99,17 +131,25 @@ struct Router::Impl {
 	std::vector<MethodRouteLookupIndex> route_indexes{};
 	RouteLookupIndex sse_index{};
 	std::vector<MethodRouteLookupIndex> context_route_indexes{};
-	std::vector<Middleware> middlewares{};
-	std::vector<ContextMiddleware> context_middlewares{};
-	Handler not_found_handler{};
-	ErrorHandler error_handler{};
+	std::vector<Router::Middleware> middlewares{};
+	std::vector<Router::ContextMiddleware> context_middlewares{};
+	Router::Handler not_found_handler{};
+	Router::ErrorHandler error_handler{};
+	RouterWorkPoolAccess work_pool{};
+};
+
+struct Router::Impl {
+	std::shared_ptr<RouterDispatchState> dispatch = std::make_shared<RouterDispatchState>();
 	std::shared_ptr<WorkPool> work_pool{};
-	conflux::http::detail::StaticCacheStore static_cache{};
+	std::shared_ptr<conflux::http::detail::StaticCacheStore> static_cache{};
 	conflux::http::StaticFileCacheConfig static_file_cache{};
+
+	~Impl() { dispatch->work_pool.reset(nullptr); }
 
 	[[nodiscard]] std::shared_ptr<WorkPool> ensure_work_pool() {
 		if (work_pool == nullptr) {
 			work_pool = std::make_shared<WorkPool>();
+			dispatch->work_pool.reset(work_pool.get());
 		}
 		return work_pool;
 	}
@@ -515,22 +555,22 @@ template<typename ImplT>
 
 template<typename ImplT>
 [[nodiscard]] conflux::work::root::Task<Response> dispatch_router_context_task(
-	ImplT const &impl,
+	std::shared_ptr<ImplT> impl,
 	conflux::http::OwnedRequest owned_req,
 	conflux::http::RequestContext ctx) {
 	conflux::http::RequestView const req{owned_req};
 	bool const is_head = (req.method == "HEAD");
 	std::string_view const path_sv = conflux::http::path_without_query(req.path);
-	if (!impl.context_middlewares.empty()) {
+	if (!impl->context_middlewares.empty()) {
 		Router::ContextHandler inner =
-			[&impl](
+			[impl](
 				conflux::http::RequestView const &r,
 				conflux::http::RequestContext const &c) -> conflux::work::root::Task<Response> {
 			bool const next_is_head = (r.method == "HEAD");
 			std::string_view const next_path = conflux::http::path_without_query(r.path);
 			auto routes = selected_request_routes(
-				impl.context_routes,
-				impl.context_route_indexes,
+				impl->context_routes,
+				impl->context_route_indexes,
 				r.method,
 				next_path,
 				next_is_head);
@@ -539,17 +579,17 @@ template<typename ImplT>
 				auto resp = co_await std::move(deferred_task->task);
 				co_return resp;
 			}
-			co_return dispatch_router_sync(impl, r, next_path, next_is_head);
+			co_return dispatch_router_sync(*impl, r, next_path, next_is_head);
 		};
 		struct Step {
-			ImplT const *impl_;
+			std::shared_ptr<ImplT> impl_;
 			Router::ContextHandler inner_;
 			std::size_t idx_{0};
 
 			Step(
-				ImplT const *impl,
+				std::shared_ptr<ImplT> impl,
 				Router::ContextHandler const *inner)
-				: impl_(impl)
+				: impl_(std::move(impl))
 				, inner_(*inner) {}
 
 			conflux::work::root::Task<Response> call(
@@ -570,13 +610,13 @@ template<typename ImplT>
 				co_return co_await mw(r, c, next);
 			}
 		};
-		auto step = std::make_shared<Step>(&impl, &inner);
+		auto step = std::make_shared<Step>(impl, &inner);
 		co_return co_await step->call(step, req, ctx);
 	}
-	if (auto resp = dispatch_router_async(impl, req, ctx, path_sv, is_head)) {
+	if (auto resp = dispatch_router_async(*impl, req, ctx, path_sv, is_head)) {
 		co_return std::move(*resp);
 	}
-	co_return dispatch_router_sync(impl, req, path_sv, is_head);
+	co_return dispatch_router_sync(*impl, req, path_sv, is_head);
 }
 
 } // namespace
@@ -597,7 +637,13 @@ Router::ContextHandler Router::Group::wrap_context(
 				conflux::http::RequestView const &r,
 				conflux::http::RequestContext const &c) -> conflux::work::root::Task<Response> {
 			Handler next = [n, c](conflux::http::RequestView const &next_req) -> Response {
-				return Router::defer_http_task(n(next_req, c));
+				auto invoke_owned = [](ContextHandler handler,
+									   OwnedRequest owned,
+									   RequestContext context) -> conflux::work::root::Task<Response> {
+					RequestView const view{owned};
+					co_return co_await handler(view, context);
+				};
+				return Router::defer_http_task(invoke_owned(n, next_req.to_owned(), c));
 			};
 			co_return mw(r, next);
 		};
@@ -631,13 +677,13 @@ void Router::add_prepared(
 	std::string_view path,
 	Handler handler) {
 	auto prepared = prepare_route_pattern(path);
-	auto const route_index = impl_->routes.size();
+	auto const route_index = impl_->dispatch->routes.size();
 	index_route_pattern(
-		find_or_add_method_index(impl_->route_indexes, method).routes,
+		find_or_add_method_index(impl_->dispatch->route_indexes, method).routes,
 		prepared.pattern,
 		prepared.exact_path,
 		route_index);
-	impl_->routes.push_back({
+	impl_->dispatch->routes.push_back({
 		.method = std::string{method},
 		.pattern = std::move(prepared.pattern),
 		.path_pattern = std::move(prepared.path_pattern),
@@ -668,13 +714,13 @@ void Router::add_context_prepared(
 	ContextHandler handler,
 	bool streaming_upload) {
 	auto prepared = prepare_route_pattern(path);
-	auto const route_index = impl_->context_routes.size();
+	auto const route_index = impl_->dispatch->context_routes.size();
 	index_route_pattern(
-		find_or_add_method_index(impl_->context_route_indexes, method).routes,
+		find_or_add_method_index(impl_->dispatch->context_route_indexes, method).routes,
 		prepared.pattern,
 		prepared.exact_path,
 		route_index);
-	impl_->context_routes.push_back({
+	impl_->dispatch->context_routes.push_back({
 		.method = std::string{method},
 		.pattern = std::move(prepared.pattern),
 		.path_pattern = std::move(prepared.path_pattern),
@@ -703,22 +749,22 @@ void Router::add_context_prepared(
 
 void Router::use_prepared(
 	Middleware mw) {
-	impl_->middlewares.push_back(std::move(mw));
+	impl_->dispatch->middlewares.push_back(std::move(mw));
 }
 
 void Router::use_context_prepared(
 	ContextMiddleware mw) {
-	impl_->context_middlewares.push_back(std::move(mw));
+	impl_->dispatch->context_middlewares.push_back(std::move(mw));
 }
 
 void Router::set_not_found_handler(
 	Handler handler) {
-	impl_->not_found_handler = std::move(handler);
+	impl_->dispatch->not_found_handler = std::move(handler);
 }
 
 void Router::set_error_handler(
 	ErrorHandler handler) {
-	impl_->error_handler = std::move(handler);
+	impl_->dispatch->error_handler = std::move(handler);
 }
 
 void Router::sse_prepared(
@@ -726,9 +772,9 @@ void Router::sse_prepared(
 	SseHandler handler) {
 	(void)impl_->ensure_work_pool();
 	auto prepared = prepare_route_pattern(path);
-	auto const route_index = impl_->sse_routes.size();
-	index_route_pattern(impl_->sse_index, prepared.pattern, prepared.exact_path, route_index);
-	impl_->sse_routes.push_back({
+	auto const route_index = impl_->dispatch->sse_routes.size();
+	index_route_pattern(impl_->dispatch->sse_index, prepared.pattern, prepared.exact_path, route_index);
+	impl_->dispatch->sse_routes.push_back({
 		.pattern = std::move(prepared.pattern),
 		.path_pattern = std::move(prepared.path_pattern),
 		.exact_path = std::move(prepared.exact_path),
@@ -738,11 +784,12 @@ void Router::sse_prepared(
 }
 
 [[nodiscard]] bool Router::has_context_routes() const noexcept {
-	return !impl_->context_routes.empty() || !impl_->context_middlewares.empty();
+	return !impl_->dispatch->context_routes.empty() || !impl_->dispatch->context_middlewares.empty();
 }
 
 Router &Router::set_work_pool(
 	std::shared_ptr<WorkPool> pool) {
+	impl_->dispatch->work_pool.reset(pool.get());
 	impl_->work_pool = std::move(pool);
 	return *this;
 }
@@ -768,7 +815,7 @@ Router &Router::ws_prepared(
 			if (!is_valid_handshake(req)) {
 				return Response::bad_request();
 			}
-			auto key = conflux::utils::trim(req.headers["sec-websocket-key"]);
+			auto key = conflux::utils::trim(req.headers.header_value("sec-websocket-key"));
 			auto up = std::make_shared<conflux::http::WsUpgrade>();
 			up->accept_key = ws_accept_key(key);
 			up->handler = h;
@@ -781,10 +828,11 @@ Router &Router::ws_prepared(
 
 [[nodiscard]] std::vector<conflux::http::RouteInfo> Router::route_infos() const {
 	std::vector<conflux::http::RouteInfo> result;
-	result.reserve(impl_->routes.size() + impl_->context_routes.size() + impl_->sse_routes.size());
-	append_route_infos(result, impl_->routes);
-	append_route_infos(result, impl_->context_routes);
-	for (auto const &route: impl_->sse_routes) {
+	result.reserve(
+		impl_->dispatch->routes.size() + impl_->dispatch->context_routes.size() + impl_->dispatch->sse_routes.size());
+	append_route_infos(result, impl_->dispatch->routes);
+	append_route_infos(result, impl_->dispatch->context_routes);
+	for (auto const &route: impl_->dispatch->sse_routes) {
 		append_route_info(result, "GET", route);
 	}
 	return result;
@@ -824,10 +872,10 @@ void Router::launch_sse_handler(
 
 		Response call(
 			conflux::http::RequestView const &r) {
-			if (idx_ == impl_->middlewares.size()) {
+			if (idx_ == impl_->dispatch->middlewares.size()) {
 				return (*inner_)(r);
 			}
-			auto const &mw = impl_->middlewares[idx_++];
+			auto const &mw = impl_->dispatch->middlewares[idx_++];
 			std::atomic_bool used{false};
 			Handler next{[this, &used](conflux::http::RequestView const &next_req) -> Response {
 				if (used.exchange(true, std::memory_order_acq_rel)) {
@@ -846,12 +894,16 @@ Router &Router::serve_static(
 	std::string_view url_prefix,
 	std::string root_dir,
 	conflux::http::StaticOptions const &sopts) {
+	if (!impl_->static_cache) {
+		impl_->static_cache = std::make_shared<conflux::http::detail::StaticCacheStore>();
+	}
 	auto routes = make_static_route_registration(
 		url_prefix,
 		std::move(root_dir),
 		sopts,
 		impl_->static_file_cache,
 		impl_->static_cache);
+	add_prepared("HEAD", routes.pattern, routes.get);
 	add_prepared(conflux::http::HttpMethod::get, routes.pattern, std::move(routes.get));
 	if (routes.put) {
 		add_prepared(conflux::http::HttpMethod::put, routes.pattern, std::move(*routes.put));
@@ -876,8 +928,8 @@ Router &Router::serve_static(
 	// Strip query std::string before matching.
 	auto const path_sv = conflux::http::path_without_query(std::string_view{req.path});
 
-	if (impl_->middlewares.empty()) {
-		auto resp = dispatch_router_sync(*impl_, req, path_sv, is_head);
+	if (impl_->dispatch->middlewares.empty()) {
+		auto resp = dispatch_router_sync(*impl_->dispatch, req, path_sv, is_head);
 		resp.head_only = resp.head_only || is_head;
 		return resp;
 	}
@@ -886,7 +938,7 @@ Router &Router::serve_static(
 	Handler inner = [this](conflux::http::RequestView const &r) -> Response {
 		bool const next_is_head = (r.method == "HEAD");
 		std::string_view const next_path = conflux::http::path_without_query(r.path);
-		return dispatch_router_sync(*impl_, r, next_path, next_is_head);
+		return dispatch_router_sync(*impl_->dispatch, r, next_path, next_is_head);
 	};
 
 	auto resp = run_middlewares(req, inner);
@@ -899,29 +951,29 @@ Router &Router::serve_static(
 	conflux::http::RequestContext const &ctx) const {
 	bool const is_head = (req.method == "HEAD");
 	std::string_view const path_sv = conflux::http::path_without_query(req.path);
-	if (ctx.upload_body && !has_matching_context_route(*impl_, req, ctx, path_sv, is_head)) {
+	if (ctx.upload_body && !has_matching_context_route(*impl_->dispatch, req, ctx, path_sv, is_head)) {
 		return std::nullopt;
 	}
-	if (!impl_->middlewares.empty()) {
+	if (!impl_->dispatch->middlewares.empty()) {
 		Handler inner = [this, ctx](conflux::http::RequestView const &r) -> Response {
 			bool const is_head = (r.method == "HEAD");
 			std::string_view const path_sv = conflux::http::path_without_query(r.path);
-			if (!impl_->context_middlewares.empty()) {
-				return defer_http_task(dispatch_router_context_task(*impl_, r.to_owned(), ctx));
+			if (!impl_->dispatch->context_middlewares.empty()) {
+				return defer_http_task(dispatch_router_context_task(impl_->dispatch, r.to_owned(), ctx));
 			}
-			if (auto resp = dispatch_router_async(*impl_, r, ctx, path_sv, is_head)) {
+			if (auto resp = dispatch_router_async(*impl_->dispatch, r, ctx, path_sv, is_head)) {
 				return std::move(*resp);
 			}
-			return dispatch_router_sync(*impl_, r, path_sv, is_head);
+			return dispatch_router_sync(*impl_->dispatch, r, path_sv, is_head);
 		};
 		auto resp = run_middlewares(req, inner);
 		resp.head_only = resp.head_only || is_head;
 		return resp;
 	}
-	if (!impl_->context_middlewares.empty()) {
-		return defer_http_task(dispatch_router_context_task(*impl_, req.to_owned(), ctx));
+	if (!impl_->dispatch->context_middlewares.empty()) {
+		return defer_http_task(dispatch_router_context_task(impl_->dispatch, req.to_owned(), ctx));
 	}
-	return dispatch_router_async(*impl_, req, ctx, path_sv, is_head);
+	return dispatch_router_async(*impl_->dispatch, req, ctx, path_sv, is_head);
 }
 
 } // namespace conflux::http

@@ -62,18 +62,30 @@ void inject_cors_headers(
 	PreparedCorsOptions const &policy,
 	std::string_view request_origin,
 	conflux::http::Response &resp) {
-	auto origin = resolve_origin(policy, request_origin);
+	resp.append_vary("Origin");
+	if (request_origin.empty()) {
+		return;
+	}
+	for (auto const name: std::array<std::string_view, 6>{
+			 "Access-Control-Allow-Origin",
+			 "Access-Control-Allow-Credentials",
+			 "Access-Control-Expose-Headers",
+			 "Access-Control-Allow-Methods",
+			 "Access-Control-Allow-Headers",
+			 "Access-Control-Max-Age"}) {
+		auto const _ = resp.headers.erase_header(name);
+	}
+	auto const origin = resolve_origin(policy, request_origin);
 	if (origin.empty()) {
 		return;
 	}
-	resp.headers["Access-Control-Allow-Origin"] = origin;
+	resp.headers.append("Access-Control-Allow-Origin", std::string{origin});
 	if (policy.opts.allow_credentials) {
-		resp.headers["Access-Control-Allow-Credentials"] = "true";
+		resp.headers.append("Access-Control-Allow-Credentials", "true");
 	}
 	if (!policy.expose_headers.empty()) {
-		resp.headers["Access-Control-Expose-Headers"] = policy.expose_headers;
+		resp.headers.append("Access-Control-Expose-Headers", policy.expose_headers);
 	}
-	resp.append_vary("Origin");
 }
 
 } // namespace cors_detail
@@ -82,37 +94,43 @@ void inject_cors_headers(
 // before route matching attempts (first-registered = outermost wrapper).
 Router::Middleware cors_middleware(
 	CorsOptions opts = {}) {
-	auto policy = cors_detail::PreparedCorsOptions{std::move(opts)};
+	auto policy = std::make_shared<cors_detail::PreparedCorsOptions const>(std::move(opts));
 	return [policy = std::move(policy)](
 			   conflux::http::RequestView const &req,
 			   conflux::http::Router::Handler const &next) -> conflux::http::Response {
-		auto request_origin = req.headers["origin"];
+		auto const request_origin = req.headers.header_value("origin");
 
 		// Preflight: OPTIONS + Origin + Access-Control-Request-Method
 		if (req.method == "OPTIONS"
 			&& !request_origin.empty()
-			&& !req.headers["access-control-request-method"].empty()) {
+			&& !req.headers.header_value("access-control-request-method").empty()) {
 			auto preflight = conflux::http::Response::no_content();
 			preflight.content_type = "text/plain";
-			auto origin = cors_detail::resolve_origin(policy, request_origin);
+			preflight.append_vary("Origin");
+			auto origin = cors_detail::resolve_origin(*policy, request_origin);
 			if (!origin.empty()) {
 				preflight.headers["Access-Control-Allow-Origin"] = origin;
-				preflight.headers["Access-Control-Allow-Methods"] = policy.allowed_methods;
-				preflight.headers["Access-Control-Allow-Headers"] = policy.allowed_headers;
-				preflight.headers["Access-Control-Max-Age"] = policy.max_age;
-				if (policy.opts.allow_credentials) {
+				preflight.headers["Access-Control-Allow-Methods"] = policy->allowed_methods;
+				preflight.headers["Access-Control-Allow-Headers"] = policy->allowed_headers;
+				preflight.headers["Access-Control-Max-Age"] = policy->max_age;
+				if (policy->opts.allow_credentials) {
 					preflight.headers["Access-Control-Allow-Credentials"] = "true";
 				}
-				preflight.headers["Vary"] = "Origin";
 			}
 			return preflight;
 		}
 
 		auto resp = next(req);
-		if (!request_origin.empty()) {
-			cors_detail::inject_cors_headers(policy, request_origin, resp);
+		if (!resp.is_deferred() || request_origin.empty()) {
+			cors_detail::inject_cors_headers(*policy, request_origin, resp);
+			return resp;
 		}
-		return resp;
+		return DeferredResponse::transform(
+			std::move(resp),
+			[policy, request_origin = std::string{request_origin}](Response ready) {
+				cors_detail::inject_cors_headers(*policy, request_origin, ready);
+				return ready;
+			});
 	};
 }
 

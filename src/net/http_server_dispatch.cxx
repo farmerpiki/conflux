@@ -21,6 +21,8 @@ struct CommonHeaderSummary {
 	std::size_t host_count{};
 	std::size_t content_length_count{};
 	std::size_t transfer_encoding_count{};
+	std::size_t content_type_count{};
+	std::size_t cookie_count{};
 	std::string_view host;
 	std::string_view content_length;
 	std::string_view content_type;
@@ -78,6 +80,7 @@ void note_common_header(
 		return;
 	}
 	if (conflux::http::ascii_iequals(name, "content-type")) {
+		++summary.content_type_count;
 		if (!summary.has_content_type) {
 			summary.content_type = field_value;
 			summary.has_content_type = true;
@@ -85,6 +88,7 @@ void note_common_header(
 		return;
 	}
 	if (conflux::http::ascii_iequals(name, "cookie")) {
+		++summary.cookie_count;
 		if (!summary.has_cookie) {
 			summary.cookie = field_value;
 			summary.has_cookie = true;
@@ -150,7 +154,7 @@ void emit_rejection(
 	if (ring.observability_hooks_.rejection) {
 		ring.observability_hooks_.rejection(reason, r.status);
 	}
-	conn.own_response = conflux::http::format_response(r, alt_svc, true);
+	conn.own_response = conflux::http::format_response(r, alt_svc, true, conn.http1_is_http10);
 	conn.has_response = true;
 	conn.close_after_send = true;
 	conn.request_bytes = raw.size();
@@ -162,7 +166,9 @@ void emit_rejection(
 	Ring &ring,
 	conflux::http::ParserLimits const &limits,
 	conflux::http1::ParsedRequest &parsed) {
-	switch (conflux::http1::parse_request(raw, limits, parsed)) {
+	auto const status = conflux::http1::parse_request(raw, limits, parsed, conn.http1_header_scan);
+	conn.http1_is_http10 = parsed.version == "HTTP/1.0";
+	switch (status) {
 	case conflux::http1::ParseStatus::Incomplete: return ParseDispatchStatus::Incomplete;
 	case conflux::http1::ParseStatus::UriTooLong:
 		emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::request_line_too_large, ring.alt_svc_header);
@@ -184,17 +190,21 @@ void emit_rejection(
 	return ParseDispatchStatus::Rejected;
 }
 
-[[nodiscard]] bool validate_http1_host_headers(
+[[nodiscard]] bool validate_http1_common_headers(
 	Conn &conn,
 	std::string_view raw,
 	Ring &ring,
 	std::string_view version,
 	CommonHeaderSummary const &common_headers) {
-	if (version != "HTTP/1.1") {
-		return true;
+	if (common_headers.content_type_count > 1 || common_headers.cookie_count > 1) {
+		emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::malformed_request, ring.alt_svc_header);
+		return false;
 	}
 	auto const host_count = common_headers.host_count;
 	if (host_count == 0) {
+		if (version != "HTTP/1.1") {
+			return true;
+		}
 		emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::missing_host, ring.alt_svc_header);
 		return false;
 	}
@@ -221,18 +231,33 @@ void emit_rejection(
 	if (!http_redirect_to_https || conn.is_tls) {
 		return false;
 	}
-	auto host = common_headers.host;
+	auto const host = common_headers.host;
+	auto const requested = conflux::http::split_authority_host_port(host);
 	auto const host_bare = conflux::http::host_without_port_or_ipv6_brackets(host);
-	std::string_view canonical_host;
+	std::string canonical_host;
 	for (auto const &h: https_redirect_hosts) {
-		if (conflux::http::ascii_iequals(h, host_bare)) {
-			canonical_host = h;
-			break;
+		std::string bracketed;
+		std::string_view authority = h;
+		if (!h.starts_with('[') && std::ranges::count(h, ':') > 1) {
+			bracketed = std::format("[{}]", h);
+			authority = bracketed;
 		}
+		if (!conflux::http::is_valid_authority(authority)) {
+			continue;
+		}
+		auto const configured = conflux::http::split_authority_host_port(authority);
+		if (!conflux::http::ascii_iequals(conflux::http::host_without_port_or_ipv6_brackets(authority), host_bare)
+			|| (configured.has_port
+				&& (configured.port.empty() || !requested.has_port || configured.port != requested.port))) {
+			continue;
+		}
+		canonical_host = authority;
+		break;
 	}
 	if (host.empty() || canonical_host.empty()) {
 		auto r = conflux::http::Response::text("Bad Request", conflux::http::kHttpBadRequest);
-		conn.own_response = conflux::http::format_response(r, ring.alt_svc_header, true);
+		r.head_only = raw.starts_with("HEAD ");
+		conn.own_response = conflux::http::format_response(r, ring.alt_svc_header, true, conn.http1_is_http10);
 		conn.has_response = true;
 		conn.close_after_send = true;
 		conn.request_bytes = raw.size();
@@ -240,10 +265,10 @@ void emit_rejection(
 	}
 	std::string redirect_target{path.empty() ? std::string_view{"/"} : path};
 	redirect_target += redirect_query;
-	conn.own_response = conflux::http::format_response(
-		conflux::http::Response::redirect(std::format("https://{}{}", canonical_host, redirect_target), 308),
-		ring.alt_svc_header,
-		true);
+	auto response =
+		conflux::http::Response::redirect(std::format("https://{}{}", canonical_host, redirect_target), 308);
+	response.head_only = raw.starts_with("HEAD ");
+	conn.own_response = conflux::http::format_response(response, ring.alt_svc_header, true, conn.http1_is_http10);
 	conn.has_response = true;
 	conn.close_after_send = true;
 	conn.request_bytes = raw.size();
@@ -263,6 +288,7 @@ void queue_expect_continue_response(
 [[nodiscard]] BodyDispatchResult resolve_http1_body_view(
 	Conn &conn,
 	std::string_view raw,
+	std::string_view version,
 	Ring &ring,
 	std::size_t body_start,
 	std::size_t max_body_size,
@@ -293,7 +319,8 @@ void queue_expect_continue_response(
 			ring.alt_svc_header);
 		return {.status = BodyDispatchStatus::Rejected};
 	}
-	if (transfer_encoding_count != 0 && !conflux::http::has_valid_chunked_transfer_encoding(headers)) {
+	if (transfer_encoding_count != 0
+		&& (version != "HTTP/1.1" || !conflux::http::has_valid_chunked_transfer_encoding(headers))) {
 		emit_rejection(
 			conn,
 			raw,
@@ -326,7 +353,12 @@ void queue_expect_continue_response(
 			return {.status = BodyDispatchStatus::Rejected};
 		}
 		auto const content_length = *parsed_content_length;
+		if (content_length > std::numeric_limits<std::size_t>::max() - body_start) {
+			emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::body_too_large, ring.alt_svc_header);
+			return {.status = BodyDispatchStatus::Rejected};
+		}
 		if (raw.size() - body_start < content_length) {
+			conn.http1_pending_body_bytes = body_start + content_length;
 			if (expect_state == conflux::http::ExpectState::continue_100 && !conn.expect_continue_sent) {
 				queue_expect_continue_response(conn);
 			} else if (expect_state == conflux::http::ExpectState::continue_100) {
@@ -448,6 +480,8 @@ void install_response_state(
 	std::shared_ptr<std::string> request_storage,
 	std::shared_ptr<std::vector<conflux::http::UploadedFile>> request_files);
 
+void finish_http1_upload(Conn &conn, Ring &ring);
+
 [[nodiscard]] bool dispatch_http1_upload_request(
 	Conn &conn,
 	std::string_view raw,
@@ -463,6 +497,9 @@ void install_response_state(
 	conflux::http::HttpFieldsView &cookies,
 	CommonHeaderSummary const &common_headers,
 	std::shared_ptr<std::string> const &request_storage) {
+	if (!ring.has_context_routes()) {
+		return false;
+	}
 	auto const content_length_count = common_headers.content_length_count;
 	auto const transfer_encoding_count = common_headers.transfer_encoding_count;
 	if (content_length_count != 0 && transfer_encoding_count != 0) {
@@ -487,7 +524,8 @@ void install_response_state(
 			ring.alt_svc_header);
 		return true;
 	}
-	if (transfer_encoding_count != 0 && !conflux::http::has_valid_chunked_transfer_encoding(headers)) {
+	if (transfer_encoding_count != 0
+		&& (version != "HTTP/1.1" || !conflux::http::has_valid_chunked_transfer_encoding(headers))) {
 		emit_rejection(
 			conn,
 			raw,
@@ -529,7 +567,19 @@ void install_response_state(
 	std::span<conflux::http::UploadedFile const> upload_files;
 	std::vector<conflux::http::UploadedFile> ignored_files;
 	std::string_view const body;
-	conflux::http::populate_request_parts(target, headers, body, query, upload_form, cookies, ignored_files);
+	if (!conflux::http::populate_request_parts(
+			target,
+			headers,
+			body,
+			query,
+			upload_form,
+			cookies,
+			ignored_files,
+			ring.parser_limits.max_parameter_fields,
+			false)) {
+		emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::malformed_request, ring.alt_svc_header);
+		return true;
+	}
 	conflux::http::RequestView const upload_req{
 		method,
 		path,
@@ -543,13 +593,16 @@ void install_response_state(
 		upload_form,
 		cookies,
 		upload_files,
-		{}};
+		{},
+		target.has_query()};
 	auto upload_body =
 		std::make_shared<conflux::http::detail::UploadBodyState>(content_length, ring.upload_stream_queue_capacity);
 	conflux::http::Response resp;
 	try {
 		auto dispatched = ring.try_dispatch_context(upload_req, upload_body);
 		if (!dispatched) {
+			query.clear();
+			cookies.clear();
 			return false;
 		}
 		resp = std::move(*dispatched);
@@ -558,7 +611,7 @@ void install_response_state(
 	conn.request_bytes = body_start;
 	auto storage = request_storage;
 	if (!storage) {
-		storage = conn.partial.cut_prefix(body_start, ring.acquire_request_buffer(), ring.request_tail_scratch);
+		storage = conn.partial.cut_prefix(body_start, std::make_shared<std::string>(), ring.request_tail_scratch);
 	}
 	conn.request_bytes = 0;
 	conn.http1_upload_request_storage = storage;
@@ -577,12 +630,19 @@ void install_response_state(
 		std::scoped_lock lk{ring.metrics_mu_};
 		++ring.upload_counters_.streams_started;
 	}
-	bool const cancel_upload_for_final_response = !resp.is_deferred();
+	if (content_length && *content_length == 0) {
+		finish_http1_upload(conn, ring);
+	}
+	bool const final_response = !resp.is_deferred();
+	bool const cancel_upload_for_final_response = final_response && conn.http1_upload_body;
 	if (cancel_upload_for_final_response) {
 		upload_body->abandon_consumer();
+		conn.close_after_send = true;
 	}
-	bool const send_expect_continue =
-		expect_state == conflux::http::ExpectState::continue_100 && resp.is_deferred() && !conn.expect_continue_sent;
+	bool const send_expect_continue = expect_state == conflux::http::ExpectState::continue_100
+								   && resp.is_deferred()
+								   && conn.http1_upload_body
+								   && !conn.expect_continue_sent;
 	install_response_state(conn, std::move(resp), ring, upload_req, std::move(storage), {});
 	if (conn.is_deferred && conn.deferred_response) {
 		if (auto ready = conn.deferred_response->take_ready()) {
@@ -590,18 +650,19 @@ void install_response_state(
 			return true;
 		}
 	}
-	if (cancel_upload_for_final_response) {
-		{
-			std::scoped_lock lk{ring.metrics_mu_};
-			++ring.upload_counters_.canceled_by_handler;
+	if (final_response) {
+		if (cancel_upload_for_final_response) {
+			{
+				std::scoped_lock lk{ring.metrics_mu_};
+				++ring.upload_counters_.canceled_by_handler;
+			}
+			conn.partial.clear();
+			conn.http1_upload_body.reset();
+			conn.http1_upload_request_storage.reset();
+			conn.http1_upload_content_length.reset();
+			conn.http1_upload_line.clear();
+			conn.http1_upload_chunk_phase = Http1UploadChunkPhase::done;
 		}
-		conn.close_after_send = true;
-		conn.partial.clear();
-		conn.http1_upload_body.reset();
-		conn.http1_upload_request_storage.reset();
-		conn.http1_upload_content_length.reset();
-		conn.http1_upload_line.clear();
-		conn.http1_upload_chunk_phase = Http1UploadChunkPhase::done;
 		ring.start_response_send(conn.fd, conn);
 		return true;
 	}
@@ -615,35 +676,6 @@ void install_response_state(
 	return true;
 }
 
-[[nodiscard]] bool maybe_stabilize_request_storage(
-	Conn &conn,
-	Ring &ring,
-	std::size_t max_body_size,
-	bool http_redirect_to_https,
-	std::vector<std::string> const &https_redirect_hosts,
-	conflux::http::ParserLimits const &limits,
-	std::shared_ptr<std::string> const &request_storage) {
-	if (request_storage) {
-		return false;
-	}
-	auto storage =
-		conn.partial.cut_prefix(conn.request_bytes, ring.acquire_request_buffer(), ring.request_tail_scratch);
-	std::string_view const raw_request{*storage};
-	dispatch_request(
-		conn,
-		raw_request,
-		ring,
-		max_body_size,
-		http_redirect_to_https,
-		https_redirect_hosts,
-		limits,
-		std::move(storage));
-	conn.expect_continue_sent = false;
-	conn.chunked_decode.reset();
-	conn.request_bytes = 0;
-	return true;
-}
-
 void install_response_state(
 	Conn &conn,
 	conflux::http::Response &&resp,
@@ -651,7 +683,8 @@ void install_response_state(
 	conflux::http::RequestView const &req,
 	std::shared_ptr<std::string> request_storage,
 	std::shared_ptr<std::vector<conflux::http::UploadedFile>> request_files) {
-	resp.head_only = resp.head_only || req.method == "HEAD";
+	resp.head_only =
+		resp.head_only || req.method == "HEAD" || resp.status == 205 || conflux::http::must_not_have_body(resp.status);
 	if (resp.is_deferred()) {
 #if CONFLUX_HAS_HTTP2
 		if (conn.is_h2) {
@@ -663,6 +696,10 @@ void install_response_state(
 			return;
 		}
 #endif
+		if (req.method == "GET" && conflux::http::ascii_iequals(req.headers["upgrade"], "websocket")) {
+			conn.saved_req = req.to_owned();
+			conn.ws_work_pool = ring.resolve_ws_work_pool(req);
+		}
 		conn.is_deferred = true;
 		conn.deferred_head_only = resp.head_only;
 		auto deferred_response = resp.deferred_response_ptr();
@@ -687,15 +724,17 @@ void install_response_state(
 		conn.close_after_send = false;
 		conn.own_response = conflux::http::format_response(resp);
 		conn.has_response = true;
-	} else if (resp.is_sse() && !resp.head_only) {
+	} else if (resp.is_sse() && !resp.head_only && !conflux::http::must_not_have_body(resp.status)) {
 		conn.close_after_send = true;
 		conn.is_sse = true;
 		conn.sse_efd = resp.sse_channel_ptr()->eventfd_fd();
 		conn.sse_channel = resp.take_sse_channel();
-		conn.own_response = std::string{conflux::http::format_sse_headers(conn.close_after_send)};
+		conn.own_response =
+			conflux::http::format_response(resp, ring.alt_svc_header, conn.close_after_send, conn.http1_is_http10);
 		conn.has_response = true;
 	} else if (resp.is_mapped_file()) {
-		conn.own_response = conflux::http::format_response(resp, ring.alt_svc_header, conn.close_after_send);
+		conn.own_response =
+			conflux::http::format_response(resp, ring.alt_svc_header, conn.close_after_send, conn.http1_is_http10);
 		if (resp.head_only) {
 			conn.has_response = true;
 		} else {
@@ -709,7 +748,8 @@ void install_response_state(
 			}
 		}
 	} else if (resp.is_streamed_file()) {
-		conn.own_response = conflux::http::format_response(resp, ring.alt_svc_header, conn.close_after_send);
+		conn.own_response =
+			conflux::http::format_response(resp, ring.alt_svc_header, conn.close_after_send, conn.http1_is_http10);
 		if (resp.head_only) {
 			conn.has_response = true;
 		} else {
@@ -724,7 +764,8 @@ void install_response_state(
 			}
 		}
 	} else {
-		conn.own_response = conflux::http::format_response(resp, ring.alt_svc_header, conn.close_after_send);
+		conn.own_response =
+			conflux::http::format_response(resp, ring.alt_svc_header, conn.close_after_send, conn.http1_is_http10);
 		conn.has_response = true;
 	}
 }
@@ -739,6 +780,35 @@ void dispatch_request(
 	std::vector<std::string> const &https_redirect_hosts,
 	conflux::http::ParserLimits const &limits,
 	std::shared_ptr<std::string> request_storage) {
+	if (conn.http1_pending_body_bytes != 0) {
+		if (raw.size() < conn.http1_pending_body_bytes) {
+			return;
+		}
+		conn.http1_pending_body_bytes = 0;
+	}
+	if (conn.chunked_decode.active && conn.chunked_decode.phase != conflux::http::ChunkedDecodePhase::Complete) {
+		auto const body_start = conn.chunked_decode.body_start;
+		auto const result = conflux::http::decode_chunked_incremental(
+			raw,
+			body_start,
+			max_body_size,
+			limits.max_chunks,
+			conn.chunked_decode);
+		if (result == 0) {
+			compact_chunked_request_buffer(conn, body_start);
+			return;
+		}
+		if (result < 0) {
+			emit_rejection(
+				conn,
+				raw,
+				ring,
+				result == -2 ? conflux::http::HttpRejectReason::body_too_large :
+							   conflux::http::HttpRejectReason::invalid_chunk,
+				ring.alt_svc_header);
+			return;
+		}
+	}
 	reset_http1_response_state(conn);
 
 	conflux::http1::ParsedRequest parsed;
@@ -748,11 +818,11 @@ void dispatch_request(
 	}
 	auto const header_end = parsed.header_end_offset;
 
-	std::string_view const method = parsed.method;
-	auto const target = conflux::http::split_path_query(parsed.target);
+	std::string_view method = parsed.method;
+	auto target = conflux::http::split_path_query(parsed.target);
 	std::string_view path = conflux::http::origin_form_path_from_target(target.path);
 	std::string_view const redirect_query = target.query_suffix;
-	std::string_view const version = parsed.version;
+	std::string_view version = parsed.version;
 	conflux::http::HttpFieldsView const params;
 	conflux::http::HttpFieldsView headers{true};
 	conflux::http::HttpFieldsView query;
@@ -768,11 +838,13 @@ void dispatch_request(
 		note_common_header(common_headers, name, field_value);
 	}
 
-	if (!validate_http1_host_headers(conn, raw, ring, version, common_headers)) {
+	if (!validate_http1_common_headers(conn, raw, ring, version, common_headers)) {
 		return;
 	}
 
-	if (parsed.target.starts_with("http://") || parsed.target.starts_with("https://")) {
+	bool const absolute_form = conflux::http::ascii_iequals(parsed.target.substr(0, 7), "http://")
+							|| conflux::http::ascii_iequals(parsed.target.substr(0, 8), "https://");
+	if (absolute_form) {
 		auto const scheme_end = parsed.target.find("://") + 3;
 		auto const authority_end = parsed.target.find_first_of("/?", scheme_end);
 		auto const authority = parsed.target.substr(
@@ -826,28 +898,69 @@ void dispatch_request(
 		return;
 	}
 	auto body_result =
-		resolve_http1_body_view(conn, raw, ring, body_start, max_body_size, limits, headers, common_headers);
+		resolve_http1_body_view(conn, raw, version, ring, body_start, max_body_size, limits, headers, common_headers);
 	if (body_result.status != BodyDispatchStatus::Ready) {
 		if (body_result.status == BodyDispatchStatus::Incomplete && common_headers.transfer_encoding_count != 0) {
 			compact_chunked_request_buffer(conn, body_start);
 		}
 		return;
 	}
-	body = body_result.body;
-
+	std::shared_ptr<std::string> decoded_body;
+	if (common_headers.transfer_encoding_count != 0) {
+		decoded_body = std::make_shared<std::string>(std::move(conn.chunked_decode.body));
+		body = *decoded_body;
+	} else {
+		body = body_result.body;
+	}
+	conn.request_bytes = header_end + 4 + body_result.stream_bytes;
+	if (!request_storage) {
+		struct ViewOffset {
+			std::string_view *view{};
+			std::size_t offset{};
+		};
+		std::vector<ViewOffset> offsets;
+		offsets.reserve(headers.size() * 2 + 6);
+		auto const remember = [&](std::string_view &view) {
+			if (view.data() != nullptr) {
+				offsets.push_back({.view = &view, .offset = static_cast<std::size_t>(view.data() - raw.data())});
+			}
+		};
+		remember(method);
+		remember(version);
+		remember(target.path);
+		remember(target.query);
+		remember(target.query_suffix);
+		for (auto &[name, value]: headers) {
+			if (!absolute_form || !conflux::http::ascii_iequals(name, "host")) {
+				remember(name);
+			}
+			remember(value);
+		}
+		if (!decoded_body) {
+			remember(body);
+		}
+		request_storage =
+			conn.partial.cut_prefix(conn.request_bytes, std::make_shared<std::string>(), ring.request_tail_scratch);
+		raw = *request_storage;
+		for (auto const &[view, offset]: offsets) {
+			*view = raw.substr(offset, view->size());
+		}
+		path = conflux::http::origin_form_path_from_target(target.path);
+	}
+	conn.request_bytes = 0;
+	conn.chunked_decode.reset();
 	conn.expect_continue_sent = false;
 
-	conflux::http::populate_request_parts(target, headers, body, query, form, cookies, files);
-
-	conn.request_bytes = header_end + 4 + body_result.stream_bytes;
-	if (maybe_stabilize_request_storage(
-			conn,
-			ring,
-			max_body_size,
-			http_redirect_to_https,
-			https_redirect_hosts,
-			limits,
-			request_storage)) {
+	if (!conflux::http::populate_request_parts(
+			target,
+			headers,
+			body,
+			query,
+			form,
+			cookies,
+			files,
+			limits.max_parameter_fields)) {
+		emit_rejection(conn, raw, ring, conflux::http::HttpRejectReason::malformed_request, ring.alt_svc_header);
 		return;
 	}
 
@@ -870,7 +983,8 @@ void dispatch_request(
 		form,
 		cookies,
 		file_views,
-		body};
+		body,
+		target.has_query()};
 	conflux::http::Response resp;
 	if (!ring.has_context_routes()) {
 		resp = invoke_http1_handler(ring, req, req, method, path);
@@ -890,7 +1004,8 @@ void dispatch_request(
 			upload_form,
 			cookies,
 			upload_files,
-			{}};
+			{},
+			target.has_query()};
 		auto upload_body = std::make_shared<conflux::http::detail::UploadBodyState>(
 			common_headers.has_content_length ? std::optional<std::uint64_t>{body.size()} : std::nullopt,
 			ring.upload_stream_queue_capacity);
@@ -899,6 +1014,9 @@ void dispatch_request(
 		}
 		upload_body->finish();
 		resp = invoke_http1_handler(ring, upload_req, req, method, path, std::move(upload_body));
+	}
+	if (decoded_body && resp.is_deferred()) {
+		resp.deferred_response_ptr()->keep_alive(std::move(decoded_body));
 	}
 	install_response_state(conn, std::move(resp), ring, req, std::move(request_storage), std::move(request_files));
 }
@@ -911,6 +1029,7 @@ void fail_http1_upload(
 	conflux::http::UploadError error) {
 	auto const kind = error.kind;
 	auto response = conflux::http::upload_error_response(error);
+	response.head_only = conn.deferred_head_only;
 	if (conn.http1_upload_body) {
 		conn.http1_upload_body->fail(std::move(error));
 	}
@@ -922,7 +1041,7 @@ void fail_http1_upload(
 	conn.deferred_request_files.reset();
 	conn.deferred_head_only = false;
 	conn.http1_continue_final_close_after_send = false;
-	conn.own_response = conflux::http::format_response(response, ring.alt_svc_header, true);
+	conn.own_response = conflux::http::format_response(response, ring.alt_svc_header, true, conn.http1_is_http10);
 	conn.has_response = true;
 	conn.close_after_send = true;
 	conn.request_bytes = 0;
@@ -1023,7 +1142,11 @@ void finish_http1_upload(
 	Ring &ring,
 	char c) {
 	conn.partial.consume(1);
-	if (conn.http1_upload_line.size() >= conflux::http::kMaxChunkSizeLineBytes) {
+	auto const limit =
+		conn.http1_upload_chunk_phase == Http1UploadChunkPhase::trailer_line ?
+			std::max(std::size_t{2}, conflux::http::kMaxChunkTrailerBytes - conn.http1_upload_trailer_bytes) :
+			conflux::http::kMaxChunkSizeLineBytes + 2;
+	if (conn.http1_upload_line.size() >= limit) {
 		fail_http1_upload(
 			conn,
 			ring,
@@ -1147,9 +1270,9 @@ void finish_http1_upload(
 						upload_error(conflux::http::UploadErrorKind::malformed_body, "chunk trailer missing CRLF"));
 					return false;
 				}
-				auto const line_bytes = conn.http1_upload_line.size();
+				auto const line = std::string_view{conn.http1_upload_line}.substr(0, conn.http1_upload_line.size() - 2);
 				if (!conflux::http::accept_chunk_trailer_line(
-						line_bytes,
+						line,
 						conn.http1_upload_trailer_lines,
 						conn.http1_upload_trailer_bytes)) {
 					fail_http1_upload(

@@ -9,6 +9,165 @@ import conflux.net.http.server_types;
 
 namespace chttp = conflux::http;
 
+TEST_CASE(
+	"http core: malformed URL hosts fail during parsing and fallible setup",
+	"[http.core][uri]") {
+	for (std::string_view const input:
+		 {"http://::1/",
+		  "http://2001:db8::1/",
+		  "http://[]/",
+		  "http://[::1/",
+		  "http://[not-an-ip]/",
+		  "http://[1:2:3]/",
+		  "http://exa[mple.com/",
+		  "http://example.com]/",
+		  "http://exa|mple.com/",
+		  "http://exa\\mple.com/",
+		  "http://user@example.com/",
+		  "http://exa%7cmple.com/"}) {
+		CAPTURE(input);
+		auto const parsed = chttp::Url::parse(input);
+		REQUIRE_FALSE(parsed);
+		CHECK(parsed.error().kind == chttp::UrlErrorKind::invalid_host);
+		auto const builder = chttp::try_get(input);
+		REQUIRE_FALSE(builder);
+		CHECK(builder.error().kind == chttp::UrlErrorKind::invalid_host);
+		auto mutable_builder = chttp::ClientRequest::get("http://example.com/original");
+		auto const changed = mutable_builder.try_url(input);
+		REQUIRE_FALSE(changed);
+		CHECK(changed.error().kind == chttp::UrlErrorKind::invalid_host);
+		CHECK(std::move(mutable_builder).build().url().str() == "http://example.com/original");
+		CHECK_THROWS_AS(chttp::ClientRequest::get(input), std::invalid_argument);
+	}
+	for (std::string_view const input:
+		 {"http://[::1]/",
+		  "https://[2001:db8::1]:/path?",
+		  "http://%65xample.com:/path?",
+		  "http://xn--bcher-kva.example/"}) {
+		CAPTURE(input);
+		REQUIRE(chttp::try_get(input));
+	}
+	for (std::string_view const input: {"http://example.com:bad/", "http://[::1]:bad/"}) {
+		auto const parsed = chttp::Url::parse(input);
+		REQUIRE_FALSE(parsed);
+		CHECK(parsed.error().kind == chttp::UrlErrorKind::invalid_port);
+	}
+}
+
+TEST_CASE(
+	"http core: qvalues require the HTTP decimal grammar",
+	"[http.core][qvalue]") {
+	for (auto const &[parameters, expected]: std::array<std::pair<std::string_view, float>, 10>{
+			 {{"q=0", 0.0F},
+			  {"q=0.", 0.0F},
+			  {"q=0.000", 0.0F},
+			  {"q=0.001", 0.001F},
+			  {"Q= 0.5 ", 0.5F},
+			  {"q=0.999", 0.999F},
+			  {"q=1", 1.0F},
+			  {"q=1.", 1.0F},
+			  {"q=1.0", 1.0F},
+			  {"q=1.000", 1.0F}}
+    }) {
+		CAPTURE(parameters);
+		auto const q = chttp::parse_http_q(chttp::header_params(parameters));
+		REQUIRE(q);
+		CHECK(*q == expected);
+	}
+	for (std::string_view const parameters:
+		 {"q=1e0",
+		  "q=0e0",
+		  "q=.5",
+		  "q=0.1234",
+		  "q=1.0000",
+		  "q=1.001",
+		  "q=+0.5",
+		  "q=-0",
+		  "q=00",
+		  "q=01",
+		  "q=0..1",
+		  "q=",
+		  "q=\"0.5\"",
+		  "q=nan",
+		  "q=inf",
+		  "q=0.5 x"}) {
+		CAPTURE(parameters);
+		CHECK_FALSE(chttp::parse_http_q(chttp::header_params(parameters)));
+		CHECK(chttp::parse_accept_encoding_qs(std::format("gzip;{}", parameters)).gzip == 0.0F);
+	}
+	CHECK_FALSE(chttp::parse_http_q(chttp::header_params("level=1")));
+	CHECK(chttp::parse_accept_encoding_qs("gzip").gzip == 1.0F);
+}
+
+TEST_CASE(
+	"http core: URI parsing preserves empty query presence and default empty ports",
+	"[http.core][uri]") {
+	for (std::string_view const target: {"/path", "/path?", "/?", "/path?x=1"}) {
+		auto const url = chttp::Url::parse(std::format("http://example.com{}", target));
+		REQUIRE(url);
+		auto const parts = chttp::split_path_query(target);
+		CHECK(url->query_present == parts.has_query());
+		CHECK(url->has_query() == parts.has_query());
+		CHECK(url->str() == std::format("http://example.com{}", target));
+		std::string rendered;
+		url->append_origin_form_target(rendered);
+		CHECK(rendered == target);
+		CHECK(url->origin_form_target_size() == rendered.size());
+	}
+	for (std::string_view const scheme: {"http", "https"}) {
+		for (std::string_view const host: {"example.com", "[::1]"}) {
+			auto const url = chttp::Url::parse(std::format("{}://{}:/path?", scheme, host));
+			REQUIRE(url);
+			CHECK(url->port == (scheme == "http" ? 80 : 443));
+			CHECK(url->str() == std::format("{}://{}/path?", scheme, host));
+		}
+	}
+	auto const base = chttp::Url::parse("https://example.com/a/b?old=1");
+	REQUIRE(base);
+	for (auto const &[reference, expected]: std::array<std::pair<std::string_view, std::string_view>, 6>{
+			 {{"?", "https://example.com/a/b?"},
+			  {"c?", "https://example.com/a/c?"},
+			  {"c", "https://example.com/a/c"},
+			  {"#fragment", "https://example.com/a/b?old=1"},
+			  {"//example.com:/c?", "https://example.com/c?"},
+			  {"http://example.com:/c?", "http://example.com/c?"}}
+    }) {
+		auto const resolved = chttp::resolve_url_reference(*base, reference);
+		REQUIRE(resolved);
+		CHECK(resolved->str() == expected);
+	}
+}
+
+TEST_CASE(
+	"http core: URI host escapes normalize ASCII and reject unsupported encodings",
+	"[http.core][uri]") {
+	for (auto const &[input, host]: std::array<std::pair<std::string_view, std::string_view>, 3>{
+			 {{"http://%65xample%2ecom/", "example.com"},
+			  {"https://%6cocalhost/", "localhost"},
+			  {"http://xn--bcher-kva.example/", "xn--bcher-kva.example"}}
+    }) {
+		auto const url = chttp::Url::parse(input);
+		REQUIRE(url);
+		CHECK(url->host == host);
+	}
+	for (std::string_view const input:
+		 {"http://%/",
+		  "http://%GG/",
+		  "http://%00example.com/",
+		  "http://%20example.com/",
+		  "http://%7fexample.com/",
+		  "http://exa%2fmple.com/",
+		  "http://exa%3ample.com/",
+		  "http://%2541.example/",
+		  "http://b%C3%BCcher.example/",
+		  "http://b\xc3\xbc"
+		  "cher.example/"}) {
+		auto const url = chttp::Url::parse(input);
+		REQUIRE_FALSE(url);
+		CHECK(url.error().kind == chttp::UrlErrorKind::invalid_host);
+	}
+}
+
 #ifndef ASSERT_PROBE_BIN
 	#error "ASSERT_PROBE_BIN must be defined by CMake"
 #endif
@@ -447,6 +606,8 @@ TEST_CASE(
 	CHECK(conflux::http::entity_tag_matches("\"other\", W/\"a,b\"", "\"a,b\""));
 	CHECK(conflux::http::entity_tag_matches("\"a,b\", \"tag\"", "W/\"tag\""));
 	CHECK_FALSE(conflux::http::entity_tag_matches("W/\"tag\"", "\"tag\"", false));
+	CHECK_FALSE(conflux::http::entity_tag_matches("W/\"tag\"", "W/\"tag\"", false));
+	CHECK(conflux::http::entity_tag_matches("*", "W/\"tag\"", false));
 	CHECK(conflux::http::entity_tag_matches("\"tag\"", "\"tag\"", false));
 	CHECK_FALSE(conflux::http::entity_tag_matches("\"wrong\"", "\"tag\""));
 }

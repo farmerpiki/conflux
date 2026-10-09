@@ -61,50 +61,68 @@ using namespace conflux::socket_io;
 #endif
 
 void Ring::handle_sse_poll(
-	int fd,
+	int slot,
 	int res,
 	std::uint32_t gen) {
-	in_flight_read_bufs.erase(pack(Op::SsePoll, gen, fd));
+	in_flight_read_bufs.erase(pack(Op::SsePoll, gen, slot));
+	auto it = sse_waits.find(slot);
+	if (it == sse_waits.end() || it->second.conn_gen != gen) {
+		return;
+	}
+	auto wait = std::move(it->second);
+	sse_waits.erase(it);
+	auto const fd = wait.conn_fd;
 	auto const ufd = static_cast<std::size_t>(fd);
-	if (ufd >= fd_table.size() || fd_table[ufd].gen != gen) {
+	if (ufd >= fd_table.size() || fd_table[ufd].gen != gen || fd_table[ufd].fd < 0) {
 		return;
 	}
 	auto &conn = fd_table[ufd];
 
-	// res == sizeof(std::uint64_t) == 8 → io_uring read the eventfd counter;
-	// res < 0 → error (fd closed, cancelled, etc.) → tear down.
+#if CONFLUX_HAS_HTTP2
+	if (conn.is_h2 && wait.stream_id >= 0) {
+		auto stream = conn.h2_streams.find(wait.stream_id);
+		if (stream == conn.h2_streams.end() || stream->second.sse_poll_slot != slot) {
+			return;
+		}
+		stream->second.sse_poll_slot = -1;
+		if (res <= 0) {
+			h2_reject_stream(*conn.h2_ctx, conn.h2_session.get(), stream->second, wait.stream_id, NGHTTP2_CANCEL);
+			h2_do_send(conn);
+			return;
+		}
+		if (conn.h2_session != nullptr) {
+			int const r = nghttp2_session_resume_data(conn.h2_session.get(), wait.stream_id);
+			if (r == 0) {
+				h2_do_send(conn);
+			}
+		}
+		queue_sse_wait(fd, wait.stream_id);
+		return;
+	}
+#endif
+	if (conn.sse_poll_slot != slot) {
+		return;
+	}
+	conn.sse_poll_slot = -1;
 	if (res <= 0) {
 		queue_close(fd);
 		return;
 	}
 
-	// io_uring already read (and reset) the eventfd counter into sse_read_buf.
-
-#if CONFLUX_HAS_HTTP2
-	// H2 SSE: resume the deferred data stream and drive the nghttp2 send loop.
-	if (conn.is_h2 && conn.h2_sse_stream_id >= 0) {
-		if (conn.h2_session != nullptr) {
-			int const r = nghttp2_session_resume_data(conn.h2_session.get(), conn.h2_sse_stream_id);
-			if (r == 0) {
-				h2_do_send(conn);
-			}
-		}
-		// Re-arm if the channel is still open.
-		if (conn.sse_channel && !conn.sse_channel->is_closed() && conn.h2_sse_stream_id >= 0) {
-			queue_sse_wait(fd);
-		}
-		return;
-	}
-#endif
-
 	auto data = conn.sse_channel->drain();
 	if (!data.empty()) {
-		conn.own_response = conflux::http::format_http_chunk(data);
+		conn.own_response = conn.http1_is_http10 ? std::move(data) : conflux::http::format_http_chunk(data);
 		conn.has_response = true;
 		conn.written = 0;
 		start_response_send(fd, conn);
 		// handle_send will re-arm wait or close after chunk is delivered.
 	} else if (conn.sse_channel->is_closed()) {
+		if (conn.http1_is_http10) {
+			conn.is_sse = false;
+			conn.has_response = false;
+			queue_close(fd);
+			return;
+		}
 		conn.own_response = "0\r\n\r\n";
 		conn.has_response = true;
 		conn.written = 0;
@@ -117,12 +135,19 @@ void Ring::handle_sse_poll(
 }
 
 void Ring::handle_deferred_poll(
-	int deferred_efd,
+	int poll_slot,
 	int res,
 	std::uint32_t gen) {
-	in_flight_read_bufs.erase(pack(Op::DeferredPoll, gen, deferred_efd));
+	auto const ud = pack(Op::DeferredPoll, gen, poll_slot);
+	in_flight_read_bufs.erase(ud);
+	auto response = in_flight_deferred_responses.find(ud);
+	if (response == in_flight_deferred_responses.end()) {
+		return;
+	}
+	auto const deferred_efd = response->second->eventfd_fd();
+	in_flight_deferred_responses.erase(response);
 	auto it = deferred_waits.find(deferred_efd);
-	if (it == deferred_waits.end()) {
+	if (it == deferred_waits.end() || it->second.conn_gen != gen || it->second.user_data != ud) {
 		return;
 	}
 
@@ -182,10 +207,6 @@ void Ring::handle_deferred_poll(
 		stream_it->second.deferred_request_storage.reset();
 		h2_submit_response(conn, stream_id, std::move(*ready));
 		h2_do_send(conn);
-		if (conn.h2_sse_pending_wait) {
-			conn.h2_sse_pending_wait = false;
-			queue_sse_wait(fd);
-		}
 #endif
 		return;
 	}
@@ -251,7 +272,7 @@ void Ring::install_http1_deferred_response(
 	conn.deferred_response.reset();
 	conn.deferred_request_storage.reset();
 	conn.deferred_request_files.reset();
-	if (conn.deferred_head_only) {
+	if (conn.deferred_head_only || ready.status == 205 || conflux::http::must_not_have_body(ready.status)) {
 		ready.head_only = true;
 	}
 	conn.deferred_head_only = false;
@@ -259,8 +280,30 @@ void Ring::install_http1_deferred_response(
 		conn.close_after_send = true;
 		conn.http1_continue_final_close_after_send = false;
 	}
-	if (ready.is_mapped_file()) {
-		conn.own_response = conflux::http::format_response(ready, alt_svc_header, conn.close_after_send);
+	if (ready.is_ws_upgrade()) {
+		if (conn.saved_req.method != "GET" || !conn.ws_work_pool) {
+			ready =
+				conflux::http::Response::internal_error("WebSocket upgrade requires an upgrade request and work pool");
+			conn.own_response = conflux::http::format_response(ready, alt_svc_header, true, conn.http1_is_http10);
+			conn.close_after_send = true;
+		} else {
+			conn.is_ws = true;
+			conn.ws_upgrade = ready.ws_upgrade_ptr();
+			conn.close_after_send = false;
+			conn.own_response = conflux::http::format_response(ready);
+		}
+		conn.has_response = true;
+	} else if (
+		ready.is_sse() && !ready.head_only && ready.status != 205 && !conflux::http::must_not_have_body(ready.status)) {
+		conn.close_after_send = true;
+		conn.is_sse = true;
+		conn.sse_efd = ready.sse_channel_ptr()->eventfd_fd();
+		conn.sse_channel = ready.take_sse_channel();
+		conn.own_response = conflux::http::format_response(ready, alt_svc_header, true, conn.http1_is_http10);
+		conn.has_response = true;
+	} else if (ready.is_mapped_file()) {
+		conn.own_response =
+			conflux::http::format_response(ready, alt_svc_header, conn.close_after_send, conn.http1_is_http10);
 		if (ready.head_only) {
 			conn.has_response = true;
 		} else {
@@ -270,7 +313,8 @@ void Ring::install_http1_deferred_response(
 			conn.has_response = false;
 		}
 	} else if (ready.is_streamed_file()) {
-		conn.own_response = conflux::http::format_response(ready, alt_svc_header, conn.close_after_send);
+		conn.own_response =
+			conflux::http::format_response(ready, alt_svc_header, conn.close_after_send, conn.http1_is_http10);
 		if (ready.head_only) {
 			conn.has_response = true;
 		} else {
@@ -281,7 +325,8 @@ void Ring::install_http1_deferred_response(
 			conn.has_response = true;
 		}
 	} else {
-		conn.own_response = conflux::http::format_response(ready, alt_svc_header, conn.close_after_send);
+		conn.own_response =
+			conflux::http::format_response(ready, alt_svc_header, conn.close_after_send, conn.http1_is_http10);
 		conn.has_response = true;
 	}
 	conn.written = 0;
@@ -345,6 +390,11 @@ void Ring::dispatch_cqe(
 	case Op::Shutdown    : handle_shutdown(); break;
 	case Op::FdShutdown  : handle_fd_shutdown(fd, res, gen); break;
 	case Op::Timer       : handle_timer(); break;
+	case Op::TimerUpdate:
+		if (res < 0 && res != -ENOENT && res != -ECANCELED) {
+			conflux::utils::eprintln(std::format("HTTP timer update failed: {}", res));
+		}
+		break;
 	case Op::FileIo:
 		if (file_completions) {
 			file_completions->dispatch(static_cast<std::uint32_t>(fd), gen, res, flg);
@@ -355,6 +405,7 @@ void Ring::dispatch_cqe(
 	case Op::FixedFdInstall : handle_fixed_fd_install(fd, res); break;
 	case Op::DirectSlotClose: handle_direct_slot_close(fd, res); break;
 	case Op::SendZc         : handle_send_zc(fd, res, flg, gen); break;
+	case Op::AbortZc        : handle_zc_abort(fd, res, gen); break;
 	case Op::Nop            : break;
 	}
 }

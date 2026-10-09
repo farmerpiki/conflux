@@ -30,6 +30,9 @@ namespace {
 
 [[nodiscard]] bool incomplete_h1_headers(
 	Conn const &conn) {
+	if (conn.http1_upload_body) {
+		return false;
+	}
 	auto const bytes = conn.partial.view();
 	return !bytes.empty() && bytes.find("\r\n\r\n") == std::string_view::npos;
 }
@@ -39,6 +42,7 @@ void emit_timeout_rejection(
 	Ring &ring,
 	conflux::http::HttpRejectReason reason) {
 	auto r = conflux::http::make_rejection_response(reason);
+	r.head_only = conn.deferred_head_only || conn.partial.view().starts_with("HEAD ");
 	{
 		std::scoped_lock lk{ring.metrics_mu_};
 		conflux::http::note_rejection(ring.rejection_counters_, reason);
@@ -46,14 +50,22 @@ void emit_timeout_rejection(
 	if (ring.observability_hooks_.rejection) {
 		ring.observability_hooks_.rejection(reason, r.status);
 	}
-	conn.own_response = conflux::http::format_response(r, ring.alt_svc_header, true);
+	conn.own_response = conflux::http::format_response(r, ring.alt_svc_header, true, conn.http1_is_http10);
 	conn.has_response = true;
 	conn.close_after_send = true;
 }
 
 } // namespace
 
-void Ring::arm_timer() {
+void Ring::arm_timer(
+	std::chrono::steady_clock::time_point deadline) {
+	if (connection_timer_deadline == std::chrono::steady_clock::time_point{}) {
+		connection_timer_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+	}
+	auto const next = std::max(std::chrono::steady_clock::now(), std::min(connection_timer_deadline, deadline));
+	if (timer_armed && timer_deadline <= next) {
+		return;
+	}
 	if (shutting_down) {
 		bool pending_force_close = false;
 		bool drain_deadline_pending = false;
@@ -69,17 +81,38 @@ void Ring::arm_timer() {
 				break;
 			}
 		}
-		if (!pending_force_close && !drain_deadline_pending && request_timeout_ms == 0 && tls_sniff_timeout_ms == 0) {
+		if (!pending_force_close
+			&& !drain_deadline_pending
+			&& request_timeout_ms == 0
+			&& tls_sniff_timeout_ms == 0
+			&& deferred_waits.empty()) {
 			return;
 		}
-	} else if (request_timeout_ms == 0 && tls_sniff_timeout_ms == 0) {
+	} else if (request_timeout_ms == 0 && tls_sniff_timeout_ms == 0 && deferred_waits.empty()) {
 		return;
 	}
-	timer_ts.tv_sec = 1;
-	timer_ts.tv_nsec = 0;
-	if (!submit_timeout_borrowed(raw_, &timer_ts, pack(Op::Timer, 0, 0))) {
-		defer_op([this] { arm_timer(); });
+	auto *sqe = get_sqe();
+	if (sqe == nullptr) {
+		defer_op([this, deadline] { arm_timer(deadline); });
+		return;
 	}
+	auto const seconds = std::chrono::floor<std::chrono::seconds>(next.time_since_epoch());
+	timer_ts.tv_sec = seconds.count();
+	timer_ts.tv_nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch() - seconds).count();
+	auto operation = conflux::uring::Sqe{sqe};
+	if (timer_armed) {
+		operation
+			.prep_timeout_update(
+				&timer_ts,
+				conflux::uring::UserData{pack(Op::Timer, 0, 0)},
+				conflux::uring::timeout_flags::abs)
+			.user_data(conflux::uring::UserData{pack(Op::TimerUpdate, 0, 0)});
+	} else {
+		operation.prep_timeout(&timer_ts, 0, conflux::uring::timeout_flags::abs)
+			.user_data(conflux::uring::UserData{pack(Op::Timer, 0, 0)});
+		timer_armed = true;
+	}
+	timer_deadline = next;
 }
 
 bool Ring::handle_drain_deadline(
@@ -172,7 +205,7 @@ void Ring::handle_request_timeout(
 			conn.http1_upload_line.clear();
 			conn.http1_upload_chunk_phase = Http1UploadChunkPhase::done;
 			if (conn.deferred_efd >= 0) {
-				deferred_waits.erase(conn.deferred_efd);
+				clear_deferred_wait(conn.deferred_efd);
 			}
 			conn.is_deferred = false;
 			conn.deferred_efd = -1;
@@ -196,9 +229,68 @@ void Ring::handle_connection_timer(
 	if (conn.fd < 0) {
 		return;
 	}
-	if (close_if_shutdown_send_deadline(conn, now) || conn.is_sse) {
+	if (close_if_shutdown_send_deadline(conn, now)) {
 		return;
 	}
+	if (request_timeout_ms != 0 && conn.send_queued && now - conn.send_started > req_limit) {
+		{
+			std::scoped_lock lock{metrics_mu_};
+			++pressure_counters_.connections_closed_for_pressure;
+		}
+		queue_close(conn.fd);
+		return;
+	}
+	if (conn.is_sse) {
+		return;
+	}
+#if CONFLUX_HAS_HTTP2
+	if (conn.is_h2) {
+		if (request_timeout_ms == 0) {
+			return;
+		}
+		if (!conn.h2_prevalidate_pending.empty() && now - conn.h2_frame_started > req_limit) {
+			queue_close(conn.fd);
+			return;
+		}
+		bool timed_out = false;
+		for (auto &[stream_id, stream]: conn.h2_streams) {
+			bool const response_stalled = stream.end_stream_seen
+									   && !stream.sse_channel
+									   && stream.response_progress != std::chrono::steady_clock::time_point{}
+									   && now - stream.response_progress > req_limit;
+			if (stream.rejected
+				|| (!response_stalled && (stream.end_stream_seen || now - stream.request_started <= req_limit))) {
+				continue;
+			}
+			stream.rejected = true;
+			if (stream.upload_body) {
+				stream.upload_body->fail(
+					conflux::http::UploadError{
+						.kind = conflux::http::UploadErrorKind::timeout,
+						.detail = "HTTP/2 request body was not received before the timeout"});
+				stream.upload_body.reset();
+			}
+			auto const submitted =
+				nghttp2_submit_rst_stream(conn.h2_session.get(), NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_CANCEL);
+			if (submitted != 0) {
+				queue_close(conn.fd);
+				return;
+			}
+			{
+				std::scoped_lock lk{metrics_mu_};
+				conflux::http::note_rejection(rejection_counters_, conflux::http::HttpRejectReason::body_timeout);
+			}
+			timed_out = true;
+		}
+		if (timed_out) {
+			h2_do_send(conn);
+		}
+		if (conn.h2_streams.empty() && !conn.send_queued && now - conn.last_activity > req_limit) {
+			queue_close(conn.fd);
+		}
+		return;
+	}
+#endif
 	if (conn.http1_upload_body) {
 		handle_request_timeout(conn, now, req_limit);
 		if (conn.send_queued) {
@@ -227,8 +319,9 @@ void Ring::handle_connection_timer(
 }
 
 void Ring::handle_timer() {
+	timer_armed = false;
 	bool const drain_active = drain_control != nullptr && drain_control->active.load(std::memory_order_acquire);
-	if (request_timeout_ms == 0 && tls_sniff_timeout_ms == 0 && !drain_active) {
+	if (request_timeout_ms == 0 && tls_sniff_timeout_ms == 0 && !drain_active && deferred_waits.empty()) {
 		return;
 	}
 	auto now = std::chrono::steady_clock::now();
@@ -239,10 +332,19 @@ void Ring::handle_timer() {
 	auto req_limit = std::chrono::milliseconds{request_timeout_ms};
 	auto sniff_limit = std::chrono::milliseconds{tls_sniff_timeout_ms};
 	expire_deferred_waits(now);
-	for (auto &conn: fd_table) {
-		handle_connection_timer(conn, now, req_limit, sniff_limit);
+	if (now >= connection_timer_deadline) {
+		for (auto &conn: fd_table) {
+			handle_connection_timer(conn, now, req_limit, sniff_limit);
+		}
+		connection_timer_deadline = now + std::chrono::seconds{1};
 	}
-	arm_timer(); // re-arm for next tick
+	auto next_deadline = std::chrono::steady_clock::time_point::max();
+	for (auto const &[_, wait]: deferred_waits) {
+		if (wait.response && !wait.response->is_ready()) {
+			next_deadline = std::min(next_deadline, wait.response->deadline());
+		}
+	}
+	arm_timer(next_deadline);
 }
 
 void Ring::handle_shutdown() {

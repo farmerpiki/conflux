@@ -209,7 +209,6 @@ public:
 				terminal_error_ =
 					UploadError{.kind = UploadErrorKind::body_too_large, .detail = "upload exceeds body limit"};
 				chunks_.clear();
-				active_chunk_.clear();
 				if (read_pending_) {
 					ready = std::unexpected{*terminal_error_};
 					pending = take_pending_locked();
@@ -266,7 +265,6 @@ public:
 			std::scoped_lock const lk{mutex_};
 			terminal_error_ = std::move(error);
 			chunks_.clear();
-			active_chunk_.clear();
 			if (read_pending_) {
 				ready = std::unexpected{*terminal_error_};
 				pending = take_pending_locked();
@@ -477,8 +475,9 @@ struct MultipartPartBegin {
 	std::string_view name{};
 	std::string_view filename{};
 	std::string_view content_type{"text/plain"};
+	bool has_filename{};
 
-	[[nodiscard]] bool is_file() const noexcept { return !filename.empty(); }
+	[[nodiscard]] bool is_file() const noexcept { return has_filename; }
 };
 
 struct MultipartPartData {
@@ -506,6 +505,7 @@ class MultipartUpload {
 
 	struct BoundaryCandidate {
 		std::size_t pos{};
+		std::size_t consumed{};
 		bool final{};
 	};
 
@@ -522,64 +522,6 @@ class MultipartUpload {
 	ParseState state_{ParseState::preamble};
 	std::size_t part_count_{};
 	bool input_eof_{};
-
-	[[nodiscard]] static std::string_view extract_parameter(
-		std::string_view header,
-		std::string_view name) noexcept {
-		for (auto const param: conflux::http::header_params(header)) {
-			if (!param.has_value || !conflux::http::ascii_iequals(param.name, name)) {
-				continue;
-			}
-			auto value = conflux::utils::trim(param.value);
-			if (value.empty() || value.front() != '"') {
-				return value;
-			}
-			value.remove_prefix(1);
-			bool escaped = false;
-			for (std::size_t i = 0; i < value.size(); ++i) {
-				char const c = value[i];
-				if (escaped) {
-					escaped = false;
-					continue;
-				}
-				if (c == '\\') {
-					escaped = true;
-					continue;
-				}
-				if (c == '"') {
-					return value.substr(0, i);
-				}
-			}
-			return value;
-		}
-		return {};
-	}
-
-	[[nodiscard]] static bool valid_boundary(
-		std::string_view boundary) noexcept {
-		return !boundary.empty()
-			&& boundary.size() <= 70
-			&& boundary.back() != ' '
-			&& std::ranges::all_of(boundary, [](char c) {
-				   auto const u = static_cast<unsigned char>(c);
-				   return u >= 0x20U && u < 0x7fU;
-			   });
-	}
-
-	[[nodiscard]] static bool valid_header_name(
-		std::string_view name) noexcept {
-		if (name.empty()) {
-			return false;
-		}
-		return std::ranges::all_of(name, [](char c) {
-			auto const u = static_cast<unsigned char>(c);
-			return u < 0x80U
-				&& ((c >= '0' && c <= '9')
-					|| (c >= 'a' && c <= 'z')
-					|| (c >= 'A' && c <= 'Z')
-					|| std::string_view{"!#$%&'*+-.^_`|~"}.contains(c));
-		});
-	}
 
 	[[nodiscard]] MultipartUploadReadResult fail(
 		std::string detail) {
@@ -607,99 +549,38 @@ class MultipartUpload {
 		co_return true;
 	}
 
-	[[nodiscard]] std::optional<BoundaryCandidate> find_initial_boundary(
-		bool &incomplete) const noexcept {
+	[[nodiscard]] std::optional<BoundaryCandidate> find_boundary(
+		std::string_view marker,
+		bool initial,
+		bool &incomplete,
+		bool &excessive_padding) const noexcept {
 		incomplete = false;
-		std::size_t search = 0;
+		excessive_padding = false;
+		std::size_t search{};
 		while (search < buffer_.size()) {
-			auto const pos = buffer_.find(delimiter_, search);
+			auto const pos = buffer_.find(marker, search);
 			if (pos == std::string::npos) {
-				return std::nullopt;
+				return {};
 			}
-			bool const at_line_start = pos == 0 || (pos >= 2 && buffer_.substr(pos - 2, 2) == "\r\n");
-			if (!at_line_start) {
+			if (initial && pos != 0 && (pos < 2 || buffer_.compare(pos - 2, 2, "\r\n") != 0)) {
 				search = pos + 1;
 				continue;
 			}
-			auto const after = pos + delimiter_.size();
-			if (buffer_.size() < after + 2) {
-				incomplete = !input_eof_;
-				return std::nullopt;
+			auto const after = pos + marker.size();
+			auto suffix = detail::parse_multipart_boundary_suffix(
+				std::string_view{buffer_}.substr(after),
+				input_eof_,
+				incomplete,
+				excessive_padding);
+			if (suffix) {
+				return BoundaryCandidate{.pos = pos, .consumed = after + suffix->consumed, .final = suffix->final};
 			}
-			if (buffer_.compare(after, 2, "--") == 0) {
-				auto const line_end = after + 2;
-				if (buffer_.size() == line_end) {
-					if (!input_eof_) {
-						incomplete = true;
-						return std::nullopt;
-					}
-					return BoundaryCandidate{.pos = pos, .final = true};
-				}
-				if (buffer_.size() < line_end + 2) {
-					if (!input_eof_) {
-						incomplete = true;
-						return std::nullopt;
-					}
-					search = pos + 1;
-					continue;
-				}
-				if (buffer_.compare(line_end, 2, "\r\n") == 0) {
-					return BoundaryCandidate{.pos = pos, .final = true};
-				}
-				search = pos + 1;
-				continue;
-			}
-			if (buffer_.compare(after, 2, "\r\n") == 0) {
-				return BoundaryCandidate{.pos = pos, .final = false};
+			if (incomplete || excessive_padding) {
+				return {};
 			}
 			search = pos + 1;
 		}
-		return std::nullopt;
-	}
-
-	[[nodiscard]] std::optional<BoundaryCandidate> find_data_boundary(
-		bool &incomplete) const noexcept {
-		incomplete = false;
-		std::size_t search = 0;
-		while (search < buffer_.size()) {
-			auto const pos = buffer_.find(data_marker_, search);
-			if (pos == std::string::npos) {
-				return std::nullopt;
-			}
-			auto const after = pos + data_marker_.size();
-			if (buffer_.size() < after + 2) {
-				incomplete = !input_eof_;
-				return std::nullopt;
-			}
-			if (buffer_.compare(after, 2, "--") == 0) {
-				auto const line_end = after + 2;
-				if (buffer_.size() == line_end) {
-					if (!input_eof_) {
-						incomplete = true;
-						return std::nullopt;
-					}
-					return BoundaryCandidate{.pos = pos, .final = true};
-				}
-				if (buffer_.size() < line_end + 2) {
-					if (!input_eof_) {
-						incomplete = true;
-						return std::nullopt;
-					}
-					search = pos + 1;
-					continue;
-				}
-				if (buffer_.compare(line_end, 2, "\r\n") == 0) {
-					return BoundaryCandidate{.pos = pos, .final = true};
-				}
-				search = pos + 1;
-				continue;
-			}
-			if (buffer_.compare(after, 2, "\r\n") == 0) {
-				return BoundaryCandidate{.pos = pos, .final = false};
-			}
-			search = pos + 1;
-		}
-		return std::nullopt;
+		return {};
 	}
 
 	[[nodiscard]] MultipartUploadReadResult emit_data(
@@ -732,8 +613,8 @@ class MultipartUpload {
 			}
 			auto const name = line.substr(0, colon);
 			auto const value = conflux::utils::trim(line.substr(colon + 1));
-			if (!valid_header_name(name)) {
-				return fail("invalid multipart part header name");
+			if (!is_valid_header_name(name) || !is_valid_header_value(line.substr(colon + 1))) {
+				return fail("invalid multipart part header");
 			}
 			if (++header_count > options_.max_part_headers) {
 				return fail("multipart part header count exceeds limit");
@@ -744,15 +625,31 @@ class MultipartUpload {
 			}
 			pos = line_end + 2;
 		}
+		if (event_headers_.count("content-disposition") != 1
+			|| event_headers_.count("content-type") > 1
+			|| !detail::valid_form_data_disposition(event_headers_["content-disposition"])) {
+			return fail("invalid multipart form-data disposition");
+		}
 		auto const disposition = event_headers_["content-disposition"];
 		auto const part_content_type = event_headers_["content-type"];
+		std::string decoded_name;
+		std::string decoded_filename;
+		auto name = conflux::http::extract_param(disposition, "name", decoded_name).value();
+		auto filename = conflux::http::extract_param(disposition, "filename", decoded_filename);
+		if (!decoded_name.empty()) {
+			name = event_headers_.store_owned(std::move(decoded_name));
+		}
+		if (!decoded_filename.empty()) {
+			filename = event_headers_.store_owned(std::move(decoded_filename));
+		}
 		state_ = ParseState::data;
 		return std::optional<MultipartUploadEvent>{
 			MultipartPartBegin{
 							   .headers = event_headers_,
-							   .name = extract_parameter(disposition, "name"),
-							   .filename = extract_parameter(disposition, "filename"),
-							   .content_type = part_content_type.empty() ? std::string_view{"text/plain"} : part_content_type}
+							   .name = name,
+							   .filename = filename.value_or(std::string_view{}),
+							   .content_type = part_content_type.empty() ? std::string_view{"text/plain"} : part_content_type,
+							   .has_filename = filename.has_value()}
         };
 	}
 
@@ -767,7 +664,8 @@ public:
 		, options_{options} {
 		auto const media_end = content_type.find(';');
 		auto const media_type = conflux::utils::trim(content_type.substr(0, media_end));
-		auto const boundary = extract_parameter(content_type, "boundary");
+		std::string decoded_boundary;
+		auto const boundary = conflux::http::extract_param(content_type, "boundary", decoded_boundary);
 		if (!conflux::http::ascii_iequals(media_type, "multipart/form-data")) {
 			terminal_error_ = UploadError{
 				.kind = UploadErrorKind::malformed_body,
@@ -777,7 +675,7 @@ public:
 			}
 			return;
 		}
-		if (!valid_boundary(boundary)) {
+		if (!boundary || !detail::valid_multipart_boundary(*boundary)) {
 			terminal_error_ = UploadError{
 				.kind = UploadErrorKind::malformed_body,
 				.detail = "multipart boundary is missing or invalid"};
@@ -786,9 +684,9 @@ public:
 			}
 			return;
 		}
-		delimiter_.reserve(boundary.size() + 2);
+		delimiter_.reserve(boundary->size() + 2);
 		delimiter_ = "--";
-		delimiter_ += boundary;
+		delimiter_ += *boundary;
 		data_marker_.reserve(delimiter_.size() + 2);
 		data_marker_ = "\r\n";
 		data_marker_ += delimiter_;
@@ -814,10 +712,13 @@ public:
 			case ParseState::preamble:
 				{
 					bool incomplete = false;
-					auto const candidate = find_initial_boundary(incomplete);
+					bool excessive_padding = false;
+					auto const candidate = find_boundary(delimiter_, true, incomplete, excessive_padding);
+					if (excessive_padding) {
+						co_return fail("multipart boundary padding exceeds limit");
+					}
 					if (candidate) {
-						auto const after = candidate->pos + delimiter_.size();
-						buffer_.erase(0, after + 2);
+						buffer_.erase(0, candidate->consumed);
 						state_ = candidate->final ? ParseState::epilogue : ParseState::headers;
 						continue;
 					}
@@ -845,7 +746,15 @@ public:
 						}
 						co_return parse_part_headers(headers_end);
 					}
-					if (buffer_.size() > options_.max_part_header_bytes || input_eof_) {
+					constexpr std::string_view kHeaderTerminator = "\r\n\r\n";
+					auto header_bytes = buffer_.size();
+					for (auto prefix = std::min(header_bytes, kHeaderTerminator.size() - 1); prefix != 0; --prefix) {
+						if (std::string_view{buffer_}.ends_with(kHeaderTerminator.substr(0, prefix))) {
+							header_bytes -= prefix;
+							break;
+						}
+					}
+					if (header_bytes > options_.max_part_header_bytes || input_eof_) {
 						co_return fail(
 							input_eof_ ? "multipart part headers are truncated" :
 										 "multipart part headers exceed byte limit");
@@ -859,13 +768,16 @@ public:
 			case ParseState::data:
 				{
 					bool incomplete = false;
-					auto const candidate = find_data_boundary(incomplete);
+					bool excessive_padding = false;
+					auto const candidate = find_boundary(data_marker_, false, incomplete, excessive_padding);
+					if (excessive_padding) {
+						co_return fail("multipart boundary padding exceeds limit");
+					}
 					if (candidate) {
 						if (candidate->pos != 0) {
 							co_return emit_data(candidate->pos);
 						}
-						auto const after = data_marker_.size();
-						buffer_.erase(0, after + 2);
+						buffer_.erase(0, candidate->consumed);
 						state_ = candidate->final ? ParseState::epilogue : ParseState::headers;
 						co_return std::optional<MultipartUploadEvent>{MultipartPartEnd{}};
 					}
@@ -1718,6 +1630,8 @@ struct OwnedRequest : HttpRequestFieldAccessors {
 	conflux::http::HttpFields cookies; // parsed from Cookie: header
 	std::vector<conflux::http::UploadedFile> files; // parsed from multipart/form-data body
 	std::string body;
+	bool query_present{false};
+	[[nodiscard]] bool has_query() const noexcept { return query_present || !query_string.empty(); }
 	[[nodiscard]] OwnedRequest to_owned() const { return *this; }
 };
 struct RequestView : HttpRequestFieldAccessors {
@@ -1734,6 +1648,8 @@ struct RequestView : HttpRequestFieldAccessors {
 	conflux::http::HttpFieldsView cookies;
 	std::span<conflux::http::UploadedFile const> files;
 	std::string_view body;
+	bool query_present{false};
+	[[nodiscard]] bool has_query() const noexcept { return query_present || !query_string.empty(); }
 	RequestView(
 		std::string_view method_,
 		std::string_view path_,
@@ -1747,7 +1663,8 @@ struct RequestView : HttpRequestFieldAccessors {
 		conflux::http::HttpFieldsView form_,
 		conflux::http::HttpFieldsView cookies_,
 		std::span<conflux::http::UploadedFile const> files_,
-		std::string_view body_)
+		std::string_view body_,
+		bool query_present_ = false)
 		: method(method_)
 		, path(path_)
 		, query_string(query_string_)
@@ -1760,7 +1677,8 @@ struct RequestView : HttpRequestFieldAccessors {
 		, form(std::move(form_))
 		, cookies(std::move(cookies_))
 		, files(files_)
-		, body(body_) {}
+		, body(body_)
+		, query_present(query_present_ || !query_string_.empty()) {}
 	RequestView(
 		OwnedRequest const &req)
 		: method(req.method)
@@ -1775,7 +1693,8 @@ struct RequestView : HttpRequestFieldAccessors {
 		, form(req.form)
 		, cookies(req.cookies)
 		, files(req.files)
-		, body(req.body) {}
+		, body(req.body)
+		, query_present(req.has_query()) {}
 	[[nodiscard]] OwnedRequest to_owned() const {
 		OwnedRequest owned;
 		owned.method = std::string{method};
@@ -1794,6 +1713,7 @@ struct RequestView : HttpRequestFieldAccessors {
 			return file.to_owned();
 		});
 		owned.body = std::string{body};
+		owned.query_present = has_query();
 		return owned;
 	}
 };

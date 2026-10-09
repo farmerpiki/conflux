@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 import std;
+import conflux.net.http.types;
 import conflux.net.config;
 import conflux.net.response_cache;
 import conflux.net.router;
@@ -8,6 +9,54 @@ import conflux.work;
 import conflux.tests.support;
 
 using namespace conflux::tests;
+
+TEST_CASE(
+	"response_cache: absent and empty queries keep separate entries and invalidation targets",
+	"[response_cache][uri]") {
+	auto counts = std::make_shared<std::array<std::atomic<unsigned>, 2>>();
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/items/{id}", [counts](conflux::http::OwnedRequest const &req) {
+		auto const count = (*counts)[req.has_query() ? 1 : 0].fetch_add(1) + 1;
+		return conflux::http::Response::text(std::format("{}:{}", req.query_present, count));
+	});
+	router.post("/items/{id}", [](conflux::http::RequestView const &) {
+		return conflux::http::Response::text("", 204);
+	});
+	router.post("/mutate", [](conflux::http::RequestView const &req) {
+		auto response = conflux::http::Response::text("", 204);
+		response.headers["Location"] = std::string{req.headers["x-destination"]};
+		return response;
+	});
+	ScopedTestServer origin{mw_config(), std::move(router)};
+	auto body = [&origin](std::string_view path) {
+		auto response = http_get_on(origin.port(), path);
+		auto const separator = response.find("\r\n\r\n");
+		REQUIRE(separator != std::string::npos);
+		return response.substr(separator + 4);
+	};
+	for (unsigned attempt = 0; attempt < 2; ++attempt) {
+		CHECK(body("/items/1") == "false:1");
+		CHECK(body("/items/1?") == "true:1");
+	}
+	REQUIRE(http_post_on(origin.port(), "/items/1", "text/plain", "").starts_with("HTTP/1.1 204"));
+	CHECK(body("/items/1") == "false:2");
+	CHECK(body("/items/1?") == "true:1");
+	for (std::string_view const destination: {"/items/1?", "/items/1"}) {
+		LocalTcpClient mutation{origin.port()};
+		auto const request = std::format(
+			"POST /mutate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nX-Destination: {}\r\nConnection: "
+			"close\r\n\r\n",
+			destination);
+		REQUIRE(mutation.send(request) == static_cast<ssize_t>(request.size()));
+		REQUIRE(mutation.read_one_response().starts_with("HTTP/1.1 204"));
+		CHECK(body("/items/1?") == "true:2");
+		CHECK(body("/items/1") == (destination.ends_with('?') ? "false:2" : "false:3"));
+	}
+	REQUIRE(http_post_on(origin.port(), "/items/1?", "text/plain", "").starts_with("HTTP/1.1 204"));
+	CHECK(body("/items/1?") == "true:3");
+	CHECK(body("/items/1") == "false:3");
+}
 
 namespace {
 
@@ -715,4 +764,735 @@ TEST_CASE(
 		return conflux::http::Response::text(std::to_string(version.load()));
 	};
 	CHECK(middleware(get, current).text_body() == "1");
+}
+
+TEST_CASE(
+	"response_cache: repeated policy fields and general cookies prevent storage") {
+	for (std::string_view const policy:
+		 {"private", "no-store", "no-cache", "vary-star", "set-cookie", "duplicate-age"}) {
+		CAPTURE(policy);
+		std::atomic<int> calls{0};
+		conflux::http::Router router;
+		router.use(conflux::http::response_cache_middleware());
+		router.get("/policy", [&](conflux::http::OwnedRequest const &) {
+			auto response = conflux::http::Response::text(std::to_string(++calls));
+			response.headers.append("Cache-Control", "max-age=60");
+			if (policy == "vary-star") {
+				response.headers.append("Vary", "Accept");
+				response.headers.append("Vary", "*");
+			} else if (policy == "set-cookie") {
+				response.headers.append("Set-Cookie", "session=secret");
+			} else {
+				response.headers.append(
+					"Cache-Control",
+					policy == "duplicate-age" ? "max-age=120" : std::string{policy});
+			}
+			return response;
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		CHECK(extract_body(http_get_on(server.port(), "/policy")) == "1");
+		CHECK(extract_body(http_get_on(server.port(), "/policy")) == "2");
+	}
+}
+
+TEST_CASE(
+	"response_cache: later request no-cache fields bypass a stored response") {
+	std::atomic<int> calls{0};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/policy", [&](conflux::http::OwnedRequest const &) {
+		return conflux::http::Response::text(std::to_string(++calls));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	CHECK(extract_body(http_get_on(server.port(), "/policy")) == "1");
+	CHECK(
+		extract_body(http_get_on(server.port(), "/policy", "Cache-Control: max-age=60\r\nCache-Control: no-cache\r\n"))
+		== "2");
+}
+
+TEST_CASE(
+	"response_cache: repeated and absent request fields partition Vary") {
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/variants", [&](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text(std::to_string(++calls));
+		response.headers["Vary"] = "Accept-Language";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	std::array<std::string_view, 4> const variants{
+		"",
+		"Accept-Language: \r\n",
+		"Accept-Language: en\r\nAccept-Language: de\r\n",
+		"Accept-Language: en\r\nAccept-Language: fr\r\n"};
+	for (int pass = 0; pass < 2; ++pass) {
+		for (std::size_t i = 0; i < variants.size(); ++i) {
+			CHECK(extract_body(http_get_on(server.port(), "/variants", variants[i])) == std::to_string(i + 1));
+		}
+	}
+	CHECK(calls == 4);
+}
+TEST_CASE(
+	"response_cache: cache hits evaluate validators with entity-tag precedence") {
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/conditional", [&](conflux::http::RequestView const &) {
+		++calls;
+		auto response = conflux::http::Response::text("representation");
+		response.headers["ETag"] = "\"current\"";
+		response.headers["Last-Modified"] = "Tue, 14 Nov 2023 22:13:20 GMT";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(http_get_on(server.port(), "/conditional").starts_with("HTTP/1.1 200"));
+	for (std::string_view const headers:
+		 {"If-None-Match: W/\"current\"\r\n", "If-Modified-Since: Tue, 14 Nov 2023 22:13:20 GMT\r\n"}) {
+		auto const response = http_get_on(server.port(), "/conditional", headers);
+		CHECK(response.starts_with("HTTP/1.1 304"));
+		CHECK(extract_body(response).empty());
+		CHECK(response.find("ETag: \"current\"") != std::string::npos);
+	}
+	auto const precedence = http_get_on(
+		server.port(),
+		"/conditional",
+		"If-None-Match: \"other\"\r\nIf-Modified-Since: Tue, 14 Nov 2023 22:13:20 GMT\r\n");
+	CHECK(precedence.starts_with("HTTP/1.1 200"));
+	CHECK(calls == 1);
+}
+
+TEST_CASE(
+	"response_cache: empty and repeated credential fields bypass shared entries") {
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/credentials", [&](conflux::http::RequestView const &) {
+		return conflux::http::Response::text(std::to_string(++calls));
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(extract_body(http_get_on(server.port(), "/credentials")) == "1");
+	for (std::string_view headers:
+		 {"Authorization: \r\n", "Cookie: \r\n", "Authorization: \r\nAuthorization: Bearer private\r\n"}) {
+		auto const response = http_get_on(server.port(), "/credentials", headers);
+		CHECK(response.starts_with("HTTP/1.1 200"));
+		CHECK(extract_body(response) == std::to_string(calls.load()));
+		CHECK(extract_body(response) != "1");
+	}
+	auto const duplicate_cookie = http_get_on(server.port(), "/credentials", "Cookie: \r\nCookie: session=private\r\n");
+	CHECK(duplicate_cookie.starts_with("HTTP/1.1 400"));
+	CHECK(calls == 4);
+	CHECK(extract_body(http_get_on(server.port(), "/credentials")) == "1");
+}
+
+TEST_CASE(
+	"response_cache: forwards origin-only preconditions after warming entries") {
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/precondition", [&](conflux::http::RequestView const &req) {
+		++calls;
+		if (req.headers.count("if-match") != 0 || req.headers.count("if-unmodified-since") != 0) {
+			return conflux::http::Response::text("failed", 412);
+		}
+		auto response = conflux::http::Response::text("cached");
+		response.headers["ETag"] = "\"current\"";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(http_get_on(server.port(), "/precondition").starts_with("HTTP/1.1 200"));
+	for (std::string_view headers:
+		 {"If-Match: \"other\"\r\n",
+		  "If-Unmodified-Since: Tue, 14 Nov 2023 22:13:20 GMT\r\n",
+		  "If-Match: \"other\"\r\nIf-None-Match: \"current\"\r\n"}) {
+		CHECK(http_get_on(server.port(), "/precondition", headers).starts_with("HTTP/1.1 412"));
+	}
+	CHECK(calls == 4);
+}
+
+TEST_CASE(
+	"response_cache: request max-age constrains resident freshness") {
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/freshness", [&](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text(std::to_string(++calls));
+		response.headers["Age"] = "60";
+		response.headers["Cache-Control"] = "max-age=300";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(extract_body(http_get_on(server.port(), "/freshness")) == "1");
+	CHECK(extract_body(http_get_on(server.port(), "/freshness", "Cache-Control: max-age=120\r\n")) == "1");
+	CHECK(extract_body(http_get_on(server.port(), "/freshness", "Cache-Control: max-age=30\r\n")) == "2");
+	CHECK(calls == 2);
+}
+
+TEST_CASE(
+	"response_cache: explicit expired and invalid Expires prevent reuse") {
+	for (std::string_view expires: {"Tue, 14 Nov 2023 22:13:19 GMT", "0"}) {
+		std::atomic<int> calls{};
+		conflux::http::Router router;
+		router.use(conflux::http::response_cache_middleware());
+		router.get("/expires", [&](conflux::http::RequestView const &) {
+			auto response = conflux::http::Response::text(std::to_string(++calls));
+			response.headers["Date"] = std::string{conflux::http::http_date_now()};
+			response.headers["Expires"] = std::string{expires};
+			return response;
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		CHECK(extract_body(http_get_on(server.port(), "/expires")) == "1");
+		CHECK(extract_body(http_get_on(server.port(), "/expires")) == "2");
+	}
+}
+
+TEST_CASE(
+	"response_cache: quoted extension values do not become cache directives") {
+	struct Scenario {
+		std::string_view control;
+		std::chrono::seconds default_ttl;
+		bool cached;
+	};
+	for (auto const scenario: std::array{
+			 Scenario{						R"(extension="a, max-age=3600, b")",  std::chrono::seconds{0}, false},
+			 Scenario{					  R"(extension="a\", max-age=3600, b")",  std::chrono::seconds{0}, false},
+			 Scenario{                R"(extension="a, no-cache, b", max-age=60)",  std::chrono::seconds{0},  true},
+			 Scenario{              R"(extension="a\", no-cache, b", max-age=60)",  std::chrono::seconds{0},  true},
+			 Scenario{               R"(extension="a, max-age=0, b", max-age=60)",  std::chrono::seconds{0},  true},
+			 Scenario{             R"(extension="a, max-age=3600, b", max-age=0)", std::chrono::seconds{60}, false},
+			 Scenario{R"(extension="a\", max-age=3600, b", no-cache, max-age=60)", std::chrono::seconds{60}, false},
+			 Scenario{      R"(extension="a, no-cache, b", no-store, max-age=60)", std::chrono::seconds{60}, false}
+    }) {
+		CAPTURE(scenario.control);
+		std::atomic<int> calls{};
+		conflux::http::Router router;
+		router.use(conflux::http::response_cache_middleware({.default_ttl = scenario.default_ttl}));
+		router.get("/quoted-policy", [&](conflux::http::RequestView const &) {
+			auto response = conflux::http::Response::text(std::to_string(++calls));
+			response.headers["Cache-Control"] = scenario.control;
+			return response;
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		CHECK(extract_body(http_get_on(server.port(), "/quoted-policy")) == "1");
+		CHECK(extract_body(http_get_on(server.port(), "/quoted-policy")) == (scenario.cached ? "1" : "2"));
+		CHECK(calls == (scenario.cached ? 1 : 2));
+	}
+}
+
+TEST_CASE(
+	"response_cache: successful mutations invalidate same-origin named resources") {
+	for (bool const deferred: {false, true}) {
+		std::atomic<int> version{1};
+		conflux::http::Router router;
+		router.use(conflux::http::response_cache_middleware());
+		router.get("/items/1", [&](conflux::http::RequestView const &) {
+			return conflux::http::Response::text(std::to_string(version.load()));
+		});
+		router.post("/items/create", [&](conflux::http::RequestView const &req) {
+			version.store(2);
+			auto response = conflux::http::Response::text("created", 201);
+			response.headers["Location"] = "../items/1";
+			response.headers["Content-Location"] = std::format("http://{}/items/1", req.headers["host"]);
+			if (!deferred) {
+				return response;
+			}
+			auto ready = std::make_shared<conflux::http::DeferredResponse>();
+			ready->complete(std::move(response));
+			return conflux::http::Response::deferred(std::move(ready));
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		auto initial = http_get_on(server.port(), "/items/1");
+		REQUIRE(initial.find("\r\n\r\n1") != std::string::npos);
+		auto mutation = http_post_on(server.port(), "/items/create", "text/plain", "body", "");
+		CHECK(mutation.starts_with("HTTP/1.1 201"));
+		auto updated = http_get_on(server.port(), "/items/1");
+		CHECK(updated.find("\r\n\r\n2") != std::string::npos);
+	}
+}
+
+TEST_CASE(
+	"response_cache: equivalent authority spellings share invalidation") {
+	std::atomic<int> version{1};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/item", [&](conflux::http::RequestView const &) {
+		return conflux::http::Response::text(std::to_string(version.load()));
+	});
+	router.put("/item", [&](conflux::http::RequestView const &) {
+		++version;
+		return conflux::http::Response::no_content();
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (auto const authority: {"EXAMPLE.COM", "example.com:80", "ExAmPlE.cOm:00080"}) {
+		auto const before = extract_body(http_get_on_host(server.port(), "example.com", "/item"));
+		LocalTcpClient client{server.port()};
+		REQUIRE(
+			client.send(
+				std::format(
+					"PUT /item HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+					authority))
+			> 0);
+		CHECK(client.read_one_response().starts_with("HTTP/1.1 204"));
+		auto const after = extract_body(http_get_on_host(server.port(), "example.com", "/item"));
+		CHECK(after != before);
+		CHECK(after == std::to_string(version.load()));
+	}
+}
+
+TEST_CASE(
+	"response_cache: quoted freshness and legacy cache directives") {
+	std::atomic<int> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/policy", [&](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text(std::to_string(++calls));
+		response.headers["Age"] = "59";
+		response.headers["Cache-Control"] = "max-age=\"300\", s-maxage=\"60\"";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(extract_body(http_get_on(server.port(), "/policy")) == "1");
+	CHECK(extract_body(http_get_on(server.port(), "/policy", "Cache-Control: max-age=\"120\"\r\n")) == "1");
+	CHECK(extract_body(http_get_on(server.port(), "/policy", "Cache-Control: min-fresh=\"30\"\r\n")) == "2");
+	CHECK(extract_body(http_get_on(server.port(), "/policy", "Pragma: no-cache\r\n")) == "3");
+	CHECK(
+		extract_body(http_get_on(server.port(), "/policy", "Pragma: no-cache\r\nCache-Control: max-age=120\r\n"))
+		== "1");
+	CHECK(calls == 3);
+}
+
+TEST_CASE(
+	"response_cache: maximal min-fresh bypasses a warm entry without duration overflow") {
+	std::atomic<unsigned> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/fresh", [&](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text(std::to_string(++calls));
+		response.headers["Cache-Control"] = "max-age=3600";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	REQUIRE(extract_body(http_get_on(server.port(), "/fresh")) == "1");
+	auto const response = http_get_on(server.port(), "/fresh", "Cache-Control: min-fresh=9223372036854775807\r\n");
+	CHECK(extract_body(response) == "2");
+	CHECK(extract_body(http_get_on(server.port(), "/fresh")) == "1");
+}
+
+TEST_CASE(
+	"response_cache: only-if-cached never invokes the origin") {
+	std::atomic<unsigned> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/cached", [&](conflux::http::RequestView const &) {
+		auto response = conflux::http::Response::text(std::to_string(++calls));
+		response.headers["Cache-Control"] = "max-age=3600";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	CHECK(http_get_on(server.port(), "/cached", "Cache-Control: only-if-cached\r\n").starts_with("HTTP/1.1 504"));
+	CHECK(calls == 0);
+	REQUIRE(extract_body(http_get_on(server.port(), "/cached")) == "1");
+	CHECK(extract_body(http_get_on(server.port(), "/cached", "Cache-Control: only-if-cached\r\n")) == "1");
+	for (std::string_view const policy:
+		 {"only-if-cached, no-cache", "only-if-cached, min-fresh=9223372036854775807", "only-if-cached, max-age=0"}) {
+		CHECK(http_get_on(server.port(), "/cached", std::format("Cache-Control: {}\r\n", policy))
+				  .starts_with("HTTP/1.1 504"));
+	}
+	CHECK(calls == 1);
+}
+
+TEST_CASE(
+	"response_cache: case-sensitive response fields preserve HTTP freshness and Age semantics") {
+	for (bool const expired: {false, true}) {
+		std::atomic<int> calls{};
+		conflux::http::Router router;
+		router.use(conflux::http::response_cache_middleware());
+		router.get("/casing", [&](conflux::http::RequestView const &) {
+			auto response = conflux::http::Response::text(std::to_string(++calls));
+			response.headers = {
+				{"date", std::string{conflux::http::http_date_now()}},
+				{ "age",										 "7"}
+            };
+			if (expired) {
+				response.headers["expires"] = "Thu, 01 Jan 1970 00:00:00 GMT";
+			} else {
+				response.headers["cache-control"] = "max-age=300";
+			}
+			return response;
+		});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		CHECK(extract_body(http_get_on(server.port(), "/casing")) == "1");
+		auto const second = http_get_on(server.port(), "/casing");
+		CHECK(extract_body(second) == (expired ? "2" : "1"));
+		if (!expired) {
+			CHECK(second.find("age: 7\r\n") == std::string::npos);
+			CHECK(second.find("Age: 7\r\n") != std::string::npos);
+		}
+	}
+}
+
+TEST_CASE(
+	"response_cache: terminal asynchronous GET responses cache variants and preserve HEAD and validators") {
+	std::atomic<unsigned> calls{};
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get(
+		"/async-cache",
+		[&](conflux::http::RequestView const &req) -> conflux::work::root::Task<conflux::http::Response> {
+			auto response = conflux::http::Response::text(std::format("{}:{}", req.headers["x-variant"], ++calls));
+			response.headers["Vary"] = "X-Variant";
+			response.headers["ETag"] = std::format("\"{}\"", req.headers["x-variant"]);
+			co_return response;
+		});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto head = [&](std::string_view variant) {
+		LocalTcpClient client{server.port()};
+		auto const request = std::format(
+			"HEAD /async-cache HTTP/1.1\r\nHost: localhost\r\nX-Variant: {}\r\nConnection: close\r\n\r\n",
+			variant);
+		REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+		return client.read_until_close();
+	};
+	auto const first_head = head("a");
+	CHECK(first_head.starts_with("HTTP/1.1 200"));
+	CHECK(extract_body(first_head).empty());
+	REQUIRE(extract_body(http_get_on(server.port(), "/async-cache", "X-Variant: a\r\n")) == "a:2");
+	CHECK(extract_body(http_get_on(server.port(), "/async-cache", "X-Variant: a\r\n")) == "a:2");
+	REQUIRE(extract_body(http_get_on(server.port(), "/async-cache", "X-Variant: b\r\n")) == "b:3");
+	CHECK(extract_body(http_get_on(server.port(), "/async-cache", "X-Variant: b\r\n")) == "b:3");
+	auto const conditional = http_get_on(server.port(), "/async-cache", "X-Variant: a\r\nIf-None-Match: W/\"a\"\r\n");
+	CHECK(conditional.starts_with("HTTP/1.1 304"));
+	CHECK(extract_body(conditional).empty());
+	auto const cached_head = head("b");
+	CHECK(cached_head.starts_with("HTTP/1.1 200"));
+	CHECK(cached_head.find("Content-Length: 3\r\n") != std::string::npos);
+	CHECK(extract_body(cached_head).empty());
+	CHECK(calls == 3);
+}
+
+TEST_CASE(
+	"response_cache: pending asynchronous GET retains request fields for terminal Vary storage") {
+	std::atomic<unsigned> calls{};
+	auto pending = std::make_shared<conflux::http::DeferredResponse>();
+	std::promise<void> started;
+	auto reading_started = started.get_future();
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/pending-variant", [&](conflux::http::RequestView const &) {
+		if (++calls == 1) {
+			started.set_value();
+			return conflux::http::Response::deferred(pending);
+		}
+		auto response = conflux::http::Response::text("different variant");
+		response.headers["Vary"] = "X-Variant";
+		return response;
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	LocalTcpClient reader{server.port()};
+	std::string_view const request =
+		"GET /pending-variant HTTP/1.1\r\nHost: localhost\r\nX-Variant: a\r\nX-Variant: b\r\nConnection: close\r\n\r\n";
+	REQUIRE(reader.send(request) == static_cast<ssize_t>(request.size()));
+	REQUIRE(reading_started.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+	auto response = conflux::http::Response::text("pending variant");
+	response.headers["Vary"] = "X-Variant";
+	pending->complete(std::move(response));
+	REQUIRE(extract_body(reader.read_until_close()) == "pending variant");
+	CHECK(
+		extract_body(http_get_on(server.port(), "/pending-variant", "X-Variant: a\r\nX-Variant: b\r\n"))
+		== "pending variant");
+	CHECK(calls == 1);
+	CHECK(
+		extract_body(http_get_on(server.port(), "/pending-variant", "X-Variant: a\r\nX-Variant: c\r\n"))
+		== "different variant");
+	CHECK(calls == 2);
+}
+
+TEST_CASE(
+	"response_cache: mutation prevents a pending asynchronous GET from restoring stale data") {
+	std::atomic<unsigned> calls{};
+	std::atomic<unsigned> version{};
+	auto pending = std::make_shared<conflux::http::DeferredResponse>();
+	std::promise<void> started;
+	auto reading_started = started.get_future();
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/pending-cache", [&](conflux::http::RequestView const &) {
+		if (++calls == 1) {
+			started.set_value();
+			return conflux::http::Response::deferred(pending);
+		}
+		return conflux::http::Response::text(std::to_string(version.load()));
+	});
+	router.post("/pending-cache", [&](conflux::http::RequestView const &) {
+		++version;
+		return conflux::http::Response::no_content();
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	LocalTcpClient reader{server.port()};
+	std::string_view const request = "GET /pending-cache HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+	REQUIRE(reader.send(request) == static_cast<ssize_t>(request.size()));
+	REQUIRE(reading_started.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+	REQUIRE(http_post_on(server.port(), "/pending-cache", "text/plain", "").starts_with("HTTP/1.1 204"));
+	pending->complete(conflux::http::Response::text("0"));
+	CHECK(extract_body(reader.read_until_close()) == "0");
+	CHECK(extract_body(http_get_on(server.port(), "/pending-cache")) == "1");
+	CHECK(extract_body(http_get_on(server.port(), "/pending-cache")) == "1");
+	CHECK(calls == 2);
+}
+
+TEST_CASE(
+	"response_cache: terminal asynchronous response policy prevents storage") {
+	for (std::string_view const policy: {"private", "no-store", "no-cache", "vary-star", "set-cookie", "error"}) {
+		CAPTURE(policy);
+		std::atomic<unsigned> calls{};
+		conflux::http::Router router;
+		router.use(conflux::http::response_cache_middleware());
+		router.get(
+			"/async-policy",
+			[&](conflux::http::RequestView const &) -> conflux::work::root::Task<conflux::http::Response> {
+				auto response = conflux::http::Response::text(std::to_string(++calls));
+				if (policy == "vary-star") {
+					response.headers["Vary"] = "*";
+				} else if (policy == "set-cookie") {
+					response.set_cookie("session", "private");
+				} else if (policy == "error") {
+					response.status = 503;
+					response.status_text = "Service Unavailable";
+				} else {
+					response.headers["Cache-Control"] = std::string{policy};
+				}
+				co_return response;
+			});
+		ScopedTestServer server{mw_config(), std::move(router)};
+		CHECK(extract_body(http_get_on(server.port(), "/async-policy")) == "1");
+		CHECK(extract_body(http_get_on(server.port(), "/async-policy")) == "2");
+		CHECK(calls == 2);
+	}
+}
+
+TEST_CASE(
+	"response_cache: case-sensitive request containers retain isolation and conditional semantics") {
+	std::size_t calls = 0;
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	router.get("/entry", [&](conflux::http::RequestView const &request) {
+		auto response = conflux::http::Response::text(
+			std::format(
+				"{}|{}|{}|{}",
+				request.headers.header_value("host"),
+				request.headers.header_value("authorization"),
+				request.headers.header_value("cookie"),
+				++calls));
+		response.headers["ETag"] = "\"entry\"";
+		response.headers["Last-Modified"] = "Wed, 21 Oct 2015 07:28:00 GMT";
+		return response;
+	});
+	router.post("/entry", [](conflux::http::RequestView const &) { return conflux::http::Response::no_content(); });
+	conflux::http::OwnedRequest request;
+	request.method = "GET";
+	request.path = "/entry";
+	request.headers = {
+		{"Host", "first.test"}
+    };
+	CHECK_FALSE(request.headers.case_insensitive());
+	CHECK(router.dispatch(request).text_body() == "first.test|||1");
+	CHECK(router.dispatch(request).text_body() == "first.test|||1");
+	request.headers = {
+		{"Host", "second.test"}
+    };
+	CHECK(router.dispatch(request).text_body() == "second.test|||2");
+	request.headers = {
+		{		 "hOsT", "second.test"},
+		{"Cache-Control",  "max-age=60"},
+		{       "Pragma",    "no-cache"}
+    };
+	CHECK(router.dispatch(request).text_body() == "second.test|||2");
+	for (std::string_view const name: {"Authorization", "Cookie", "If-Match", "If-Unmodified-Since"}) {
+		CAPTURE(name);
+		request.headers = {
+			{           "Host", "first.test"},
+			{std::string{name},    "private"}
+        };
+		auto const before = calls;
+		CHECK(router.dispatch(request).status == 200);
+		CHECK(router.dispatch(request).status == 200);
+		CHECK(calls == before + 2);
+	}
+	request.headers = {
+		{			 "Host",					"first.test"},
+		{"If-Modified-Since", "Wed, 21 Oct 2015 07:28:00 GMT"}
+    };
+	CHECK(router.dispatch(request).status == 304);
+	request.headers.append("If-None-Match", "\"other\"");
+	CHECK(router.dispatch(request).status == 200);
+	request.headers = {
+		{"Host", "second.test"}
+    };
+	request.method = "POST";
+	CHECK(router.dispatch(request).status == 204);
+	request.method = "GET";
+	auto const before = calls;
+	CHECK(router.dispatch(request).text_body() == std::format("second.test|||{}", before + 1));
+	CHECK(calls == before + 1);
+	request.headers = {
+		{"Host", "first.test"}
+    };
+	CHECK(router.dispatch(request).text_body() == "first.test|||1");
+}
+
+TEST_CASE(
+	"response_cache: deferred mutation envelopes invalidate effective same-origin metadata targets") {
+	struct InvalidationCase {
+		std::string_view header;
+		std::string_view destination;
+		bool invalidates{};
+	};
+	std::array const cases{
+		InvalidationCase{.header = "Location", .destination = "../items/1?view=full", .invalidates = true},
+		InvalidationCase{
+						 .header = "lOcAtIoN",
+						 .destination = "http://LOCALHOST:00080/items/1?view=full",
+						 .invalidates = true},
+		InvalidationCase{.header = "Content-Location", .destination = "../items/1?view=full", .invalidates = true},
+		InvalidationCase{.header = "cOnTeNt-LoCaTiOn", .destination = "/items/1?view=full", .invalidates = true},
+		InvalidationCase{.header = "Location", .destination = "http://other.example/items/1?view=full"},
+		InvalidationCase{.header = "lOcAtIoN", .destination = "//other.example/items/1?view=full"},
+		InvalidationCase{.header = "Content-Location", .destination = "https://localhost/items/1?view=full"},
+		InvalidationCase{.header = "cOnTeNt-LoCaTiOn", .destination = "http://localhost:81/items/1?view=full"}
+    };
+	for (auto const scenario: cases) {
+		for (unsigned metadata_depth = 0; metadata_depth < 3; ++metadata_depth) {
+			CAPTURE(scenario.header, scenario.destination, metadata_depth);
+			auto version = std::make_shared<std::atomic<int>>(0);
+			conflux::http::Router router;
+			router.use(conflux::http::response_cache_middleware());
+			for (std::string_view const path: {"/items/1", "/ignored"}) {
+				router.get(path, [version](conflux::http::RequestView const &) {
+					return conflux::http::Response::text(std::to_string(version->load()));
+				});
+			}
+			router.post("/mutations/write", [version, scenario, metadata_depth](conflux::http::RequestView const &) {
+				version->store(1);
+				auto completed = conflux::http::Response::text("updated", 201);
+				completed.headers
+					[conflux::http::ascii_iequals(scenario.header, "location") ? "LOCATION" : "CONTENT-LOCATION"] =
+					"/ignored";
+				auto terminal = std::make_shared<conflux::http::DeferredResponse>();
+				terminal->complete(std::move(completed));
+				auto source = terminal;
+				if (metadata_depth != 0) {
+					auto intermediate = conflux::http::Response::deferred(std::move(terminal));
+					intermediate.headers = {
+						{std::string{scenario.header},
+						 metadata_depth == 2 ? std::string{scenario.destination} : std::string{"/ignored"}}
+                    };
+					source = std::make_shared<conflux::http::DeferredResponse>();
+					source->complete(std::move(intermediate));
+				}
+				auto envelope = conflux::http::Response::deferred(std::move(source));
+				if (metadata_depth != 2) {
+					envelope.headers = {
+						{std::string{scenario.header}, std::string{scenario.destination}}
+                    };
+				}
+				return envelope;
+			});
+			ScopedTestServer server{mw_config(), std::move(router)};
+			for (unsigned attempt = 0; attempt < 2; ++attempt) {
+				CHECK(extract_body(http_get_on(server.port(), "/items/1?view=full")) == "0");
+				CHECK(extract_body(http_get_on(server.port(), "/ignored")) == "0");
+				CHECK(extract_body(http_get_on_host(server.port(), "other.example", "/items/1?view=full")) == "0");
+			}
+			auto const mutation = http_post_on(server.port(), "/mutations/write", "text/plain", "body");
+			REQUIRE(mutation.starts_with("HTTP/1.1 201"));
+			CHECK(mutation.find(std::format("{}: {}\r\n", scenario.header, scenario.destination)) != std::string::npos);
+			CHECK(extract_body(http_get_on(server.port(), "/items/1?view=full")) == (scenario.invalidates ? "1" : "0"));
+			CHECK(extract_body(http_get_on(server.port(), "/ignored")) == "0");
+			CHECK(extract_body(http_get_on_host(server.port(), "other.example", "/items/1?view=full")) == "0");
+		}
+	}
+}
+
+TEST_CASE(
+	"response_cache: equivalent HTTP date forms preserve reuse and apparent Age",
+	"[http.response-cache][review-regression]") {
+	using namespace std::chrono;
+	struct DateCase {
+		std::string date;
+		sys_seconds timestamp;
+		seconds supplied_age{7};
+		seconds lifetime{3600};
+		bool reusable{};
+		std::shared_ptr<std::atomic<int>> calls = std::make_shared<std::atomic<int>>(0);
+	};
+	std::vector<DateCase> cases;
+	auto const now = floor<seconds>(system_clock::now());
+	for (bool const fresh: {true, false}) {
+		auto const timestamp = now - seconds{fresh ? 30 : 7200};
+		std::array const dates{
+			std::format("{:%a, %d %b %Y %T GMT}", timestamp),
+			std::format("{:%A, %d-%b-%y %T GMT}", timestamp),
+			std::format("{:%a %b %e %T %Y}", timestamp)};
+		for (auto const &date: dates) {
+			for (seconds const supplied_age: {seconds{7}, seconds{120}}) {
+				cases.push_back(
+					{.date = date, .timestamp = timestamp, .supplied_age = supplied_age, .reusable = fresh});
+			}
+		}
+	}
+	cases.push_back({.date = "not-an-http-date", .timestamp = now});
+	auto const leap_second = sys_seconds{sys_days{year{2017} / January / 1}};
+	auto const far_future = sys_seconds{sys_days{year{9999} / January / 1}};
+	auto const far_past = sys_seconds{sys_days{year{1} / January / 1}};
+	for (auto const date:
+		 {"Sat, 31 Dec 2016 23:59:60 GMT", "Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
+		cases.push_back({.date = date, .timestamp = leap_second, .lifetime = seconds{1000000000000}, .reusable = true});
+	}
+	for (auto const date:
+		 {"Fri, 01 Jan 9999 00:00:00 GMT", "Fri, 1 Jan 9999 00:00:00 GMT", "Fri Jan  1 00:00:00 9999"}) {
+		cases.push_back({.date = date, .timestamp = far_future, .lifetime = seconds{1000000000000}, .reusable = true});
+	}
+	for (auto const date: {"Mon, 01 Jan 0001 00:00:00 GMT", "Mon Jan  1 00:00:00 0001"}) {
+		cases.push_back({.date = date, .timestamp = far_past, .lifetime = seconds{1000000000000}, .reusable = true});
+	}
+	conflux::http::Router router;
+	router.use(conflux::http::response_cache_middleware());
+	for (std::size_t i = 0; i < cases.size(); ++i) {
+		auto const scenario = cases[i];
+		router.get(std::format("/date/{}", i), [scenario](conflux::http::RequestView const &) {
+			auto response = conflux::http::Response::text(std::format("{}", ++*scenario.calls));
+			response.headers["Date"] = scenario.date;
+			response.headers["Age"] = std::format("{}", scenario.supplied_age.count());
+			response.headers["Cache-Control"] = std::format("max-age={}", scenario.lifetime.count());
+			return response;
+		});
+	}
+	ScopedTestServer server{mw_config(), std::move(router)};
+	for (std::size_t i = 0; i < cases.size(); ++i) {
+		auto const &scenario = cases[i];
+		CAPTURE(scenario.date, scenario.supplied_age.count(), scenario.reusable);
+		auto const path = std::format("/date/{}", i);
+		auto const before = floor<seconds>(system_clock::now());
+		auto const first = http_get_on(server.port(), path);
+		auto const second = http_get_on(server.port(), path);
+		auto const after = floor<seconds>(system_clock::now());
+		REQUIRE(first.starts_with("HTTP/1.1 200"));
+		REQUIRE(second.starts_with("HTTP/1.1 200"));
+		CHECK(extract_body(first) == "1");
+		CHECK(extract_body(second) == (scenario.reusable ? "1" : "2"));
+		CHECK(scenario.calls->load() == (scenario.reusable ? 1 : 2));
+		if (!scenario.reusable) {
+			continue;
+		}
+		auto const start = second.find("\r\nAge: ");
+		REQUIRE(start != std::string::npos);
+		auto const end = second.find("\r\n", start + 7);
+		REQUIRE(end != std::string::npos);
+		seconds::rep observed_age{};
+		auto const [parsed_end, error] = std::from_chars(second.data() + start + 7, second.data() + end, observed_age);
+		REQUIRE(error == std::errc{});
+		REQUIRE(parsed_end == second.data() + end);
+		CHECK(observed_age >= std::max(scenario.supplied_age, before - scenario.timestamp).count());
+		CHECK(observed_age <= (std::max(scenario.supplied_age, after - scenario.timestamp) + (after - before)).count());
+	}
 }

@@ -6,6 +6,7 @@ import conflux.http.extended;
 import conflux.json;
 import conflux.json.boundary;
 import conflux.net.config;
+import conflux.work.root;
 
 namespace http = conflux::http;
 using namespace conflux::http;
@@ -195,6 +196,74 @@ TEST_CASE(
 	REQUIRE(report.issues.size() == 1);
 	CHECK(report.issues[0].message == "invalid route pattern: unknown path parameter type 'decimal'");
 	CHECK(report.issues[0].path == "/users/{id:decimal}");
+}
+
+TEST_CASE(
+	"http facade rejects duplicate capture names with positional and named extractors",
+	"[http.facade][review-regression]") {
+	for (bool const numeric: {false, true}) {
+		CAPTURE(numeric);
+		auto app = http::app();
+		if (numeric) {
+			app.get("/a/{id:u64}/b/{id:string}", [](http::PathAt<1, std::uint64_t>) { return http::text("bad"); });
+		} else {
+			app.get("/a/{id:u64}/b/{id:string}", [](http::PathAt<1, std::string>) { return http::text("bad"); });
+		}
+		auto const report = app.validate();
+		REQUIRE_FALSE(report.ok());
+		CHECK(std::ranges::any_of(report.issues, [](auto const &issue) {
+			return issue.code == "http.route.invalid_pattern"
+				&& issue.message == "invalid route pattern: duplicate path parameter name 'id'";
+		}));
+	}
+	auto app = http::app();
+	app.get("/a/{id}/b/{*id}", [](http::Path<"id">) { return http::text("bad"); });
+	auto const report = app.validate();
+	REQUIRE_FALSE(report.ok());
+	CHECK(std::ranges::any_of(report.issues, [](auto const &issue) {
+		return issue.code == "http.route.invalid_pattern"
+			&& issue.message == "invalid route pattern: duplicate path parameter name 'id'";
+	}));
+}
+
+TEST_CASE(
+	"http facade retains invalid patterns for validation across handler forms",
+	"[http.facade][review-regression]") {
+	for (int kind = 0; kind < 9; ++kind) {
+		CAPTURE(kind);
+		auto app = http::app();
+		std::string_view const path = "/a/{id}/b/{id}";
+		switch (kind) {
+		case 0: app.get(path, [](http::RequestView const &) { return http::text("bad"); }); break;
+		case 1: app.get(path, [](http::OwnedRequest const &) { return http::text("bad"); }); break;
+		case 2:
+			app.get(path, [](http::RequestView const &) -> conflux::work::root::Task<http::Response> {
+				co_return http::text("bad");
+			});
+			break;
+		case 3:
+			app.get(path, [](http::OwnedRequest const &) -> conflux::work::root::Task<http::Response> {
+				co_return http::text("bad");
+			});
+			break;
+		case 4:
+			app.get_context(
+				path,
+				[](http::RequestView const &, http::RequestContext const &)
+					-> conflux::work::root::Task<http::Response> { co_return http::text("bad"); });
+			break;
+		case 5: app.sse(path, [](http::RequestView const &, std::shared_ptr<http::SseChannel>) {}); break;
+		case 6: app.ws(path, [](http::RequestView const &, http::WsConn &) {}); break;
+		case 7: app.get<"/a/{id}/b/{id}">([](std::string, std::string) { return http::text("bad"); }); break;
+		case 8: app.post_body<FacadeAnswer>(path, [](http::Json<FacadeAnswer>) { return http::text("bad"); }); break;
+		}
+		auto const report = app.validate();
+		REQUIRE_FALSE(report.ok());
+		CHECK(std::ranges::any_of(report.issues, [](auto const &issue) {
+			return issue.code == "http.route.invalid_pattern"
+				&& issue.message == "invalid route pattern: duplicate path parameter name 'id'";
+		}));
+	}
 }
 
 TEST_CASE(

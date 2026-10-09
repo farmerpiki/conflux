@@ -5,6 +5,7 @@ import std;
 import conflux.types;
 import conflux.work;
 import conflux.net.router;
+import conflux.net.client;
 import conflux.socket_io;
 
 namespace wroot = conflux::work::root;
@@ -20,9 +21,12 @@ struct ProxyOptions {
 	bool preserve_host{false};
 	bool upstream_tls{false};
 	int timeout_sec{10};
+	std::string via_pseudonym{"conflux"};
 };
 
 conflux::http::Response blocking_proxy(conflux::http::RequestView const &req, ProxyOptions const &opts);
+conflux::http::Response
+blocking_proxy(conflux::http::RequestView const &req, ProxyOptions const &opts, HttpClient &client);
 
 wroot::Task<conflux::http::Response>
 async_proxy(conflux::http::RequestView const &req, ProxyOptions const &opts, SocketTaskRing &ring);

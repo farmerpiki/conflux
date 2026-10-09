@@ -23,13 +23,21 @@ struct AppRouteRateLimit {
 	std::optional<conflux::http::detail::ShardedRateLimitStore<Bucket>> buckets;
 };
 
+[[nodiscard]] std::optional<std::string_view> parse_bearer_auth(
+	conflux::http::RequestView const &req) noexcept {
+	if (req.headers.header_count("authorization") != 1) {
+		return std::nullopt;
+	}
+	return credentials_for_auth_scheme(req.headers.header_value("authorization"), "Bearer");
+}
+
 [[nodiscard]] std::optional<Response> route_auth_failure(
 	std::string_view policy,
 	conflux::http::RequestView const &req) {
 	if (policy.empty()) {
 		return std::nullopt;
 	}
-	auto token = credentials_for_auth_scheme(req.header("authorization"), "Bearer");
+	auto token = parse_bearer_auth(req);
 	if (!token || token->empty()) {
 		return Response::unauthorized("Bearer");
 	}
@@ -38,7 +46,10 @@ struct AppRouteRateLimit {
 
 [[nodiscard]] std::optional<BasicAuth> parse_basic_auth(
 	conflux::http::RequestView const &req) {
-	auto credentials = conflux::http::parse_basic_credentials(req.header("authorization"));
+	if (req.headers.header_count("authorization") != 1) {
+		return std::nullopt;
+	}
+	auto credentials = conflux::http::parse_basic_credentials(req.headers.header_value("authorization"));
 	if (!credentials) {
 		return std::nullopt;
 	}

@@ -5,6 +5,7 @@ import conflux.net.auth;
 import conflux.net.config;
 import conflux.net.rate_limit;
 import conflux.net.router;
+import conflux.work;
 import conflux.tests.support;
 
 using namespace conflux::tests;
@@ -142,6 +143,70 @@ TEST_CASE(
 	auto resp = http_get_on(port, "/");
 	REQUIRE(resp.starts_with("HTTP/1.1 401"));
 	REQUIRE(resp.find(R"(WWW-Authenticate: Basic realm="My Realm")") != std::string::npos);
+}
+
+TEST_CASE(
+	"basic_auth: custom realms remain quoted on every challenge path",
+	"[auth][security]") {
+	for (auto const &[realm, expected]: std::array<std::pair<std::string_view, std::string_view>, 3>{
+			 {{R"(Area "A"\restricted)", R"(Basic realm="Area \"A\"\\restricted")"},
+			  {"", R"(Basic realm="")"},
+			  {"Area\tA", "Basic realm=\"Area\tA\""}}
+    }) {
+		INFO(realm);
+		conflux::http::Router router;
+		router.use(
+			conflux::http::basic_auth_middleware(
+				[](std::string_view username, std::string_view password) {
+					return username == "testuser" && password == "testpass";
+				},
+				std::string{realm}));
+		router.get("/", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("secret"); });
+		ScopedTestServer server{mw_config(), std::move(router)};
+		for (std::string_view const headers:
+			 {"",
+			  "Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\nAuthorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n",
+			  "Authorization: Basic bm9jb2xvbg==\r\n",
+			  "Authorization: Basic YmFkOmNyZWRz\r\n"}) {
+			auto const response = http_get_on(server.port(), "/", headers);
+			REQUIRE(response.starts_with("HTTP/1.1 401"));
+			CHECK(extract_header(response, "WWW-Authenticate") == expected);
+		}
+		auto const response = http_get_on(server.port(), "/", "Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n");
+		CHECK(response.starts_with("HTTP/1.1 200 OK"));
+		auto const header_end = response.find("\r\n\r\n");
+		REQUIRE(header_end != std::string::npos);
+		CHECK(response.substr(header_end + 4) == "secret");
+	}
+}
+
+TEST_CASE(
+	"basic_auth: forbidden realm controls reject configuration before middleware installation",
+	"[auth][security]") {
+	conflux::http::Router router;
+	for (unsigned byte = 0; byte <= 0x7f; ++byte) {
+		if (byte == '\t' || (byte >= 0x20 && byte != 0x7f)) {
+			continue;
+		}
+		INFO(byte);
+		auto realm = std::string{"Area"};
+		realm.push_back(static_cast<char>(byte));
+		realm += "A";
+		REQUIRE_THROWS_AS(
+			router.use(
+				conflux::http::basic_auth_middleware(
+					[](std::string_view, std::string_view) { return false; },
+					conflux::http::BasicAuthOptions{.realm = std::move(realm)})),
+			std::invalid_argument);
+	}
+	router.get("/", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("ok"); });
+	ScopedTestServer server{mw_config(), std::move(router)};
+	auto const response = http_get_on(server.port(), "/");
+	CHECK(response.starts_with("HTTP/1.1 200 OK"));
+	auto const header_end = response.find("\r\n\r\n");
+	REQUIRE(header_end != std::string::npos);
+	CHECK(response.substr(header_end + 4) == "ok");
+	CHECK(extract_header(response, "WWW-Authenticate").empty());
 }
 
 TEST_CASE(
@@ -409,4 +474,47 @@ TEST_CASE(
 	CHECK_THROWS_AS(
 		conflux::http::rate_limit_middleware({.requests = std::numeric_limits<unsigned>::max(), .burst = 1}),
 		std::invalid_argument);
+}
+
+TEST_CASE(
+	"auth throttle: deferred failures count toward admission") {
+	conflux::http::AuthFailureLimiter limiter{
+		{.max_failures = 1,
+		 .window = std::chrono::seconds{60},
+		 .lockout = std::chrono::seconds{60},
+		 .max_subjects = 4}
+    };
+	conflux::http::Router router;
+	router.use(conflux::http::auth_throttle_middleware(limiter, [](conflux::http::RequestView const &) {
+		return std::string{"login"};
+	}));
+	router.get("/login", [](conflux::http::OwnedRequest const &) -> conflux::work::root::Task<conflux::http::Response> {
+		auto [task, source] = conflux::work::root::make_task_source<conflux::http::Response>();
+		auto const _ = source.try_set_value(
+			conflux::work::root::Success<conflux::http::Response>{conflux::http::Response::text("failed", 401)});
+		return std::move(task);
+	});
+	ScopedTestServer server{mw_config(), std::move(router)};
+	CHECK(http_get_on(server.port(), "/login").starts_with("HTTP/1.1 401"));
+	CHECK(http_get_on(server.port(), "/login").starts_with("HTTP/1.1 429"));
+	CHECK(limiter.snapshot().failures_recorded == 1);
+}
+
+TEST_CASE(
+	"auth: duplicate Authorization fields are rejected regardless of order") {
+	ensure_auth_server();
+	ensure_bearer_server();
+	for (auto const &[port, valid]: {
+			 std::pair{  g_auth_port, std::string_view{"Basic dGVzdHVzZXI6dGVzdHBhc3M="}},
+			 std::pair{g_bearer_port,         std::string_view{"Bearer valid-token-123"}}
+    }) {
+		CHECK(http_get_on(port, "/protected", std::format("Authorization: {}\r\n", valid)).starts_with("HTTP/1.1 200"));
+		for (bool const valid_first: {false, true}) {
+			auto const headers = std::format(
+				"Authorization: {}\r\naUtHoRiZaTiOn: {}\r\n",
+				valid_first ? valid : "invalid",
+				valid_first ? "invalid" : valid);
+			CHECK(http_get_on(port, "/protected", headers).starts_with("HTTP/1.1 401"));
+		}
+	}
 }

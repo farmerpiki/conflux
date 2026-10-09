@@ -28,7 +28,7 @@ materialize `http::OwnedRequest`.
 | `http::JsonDocument` | Yes | Parsed request body document | Object lifetime | Yes | Yes, subject to normal document/thread-safety rules | Yes | Yes, from parsing request body | Yes |
 | `http::Json<T>` | Depends on `T` and provider options | Request body and/or provider-owned document | Borrowed values follow input/document lifetime; owned values follow object lifetime | Only after owning decode/document materialization | Only when decoded value is thread-safe and no borrowed input escapes | Only if decoded value owns its referenced data | Provider and `T` dependent | Provider and `T` dependent |
 | `http::State<T>` | No; reference/shared access to app state | Application-owned state | State object lifetime | Yes if the state access remains valid | Yes if `T` is safe for that use | Store handles only when their ownership semantics allow it | No by default | No by default |
-| `UploadedFile` | No for `RequestView`; yes after `to_owned()` | Multipart request body and header storage | End of synchronous handler call, unless converted with `to_owned()` | No when borrowed | No when borrowed | Only after `to_owned()` or manual copy | `to_owned()` copies fields and bytes | `to_owned()` allocates |
+| `UploadedFile` | Payload borrowed for `RequestView`; decoded quoted-pair metadata owned; fully owned after `to_owned()` | Multipart request body and header storage | End of synchronous handler call, unless converted with `to_owned()` | No when borrowed | No when borrowed | Only after `to_owned()` or manual copy | `to_owned()` copies fields and bytes | `to_owned()` allocates |
 | `http::UploadBody` | Owns a handle to bounded transport state; each chunk is borrowed | Transport-owned upload queue | Chunk bytes remain valid until the next `read()` | Yes; async handlers only | No | Store only the move-only stream while its request is active; copy chunk data to retain it | Transport payload is copied into bounded queue chunks | Queue/task state allocates |
 | `http::MultipartUpload` | Owns a parser and raw upload handle; events are borrowed | Parser-owned header/data scratch backed by the transport upload stream | Event headers, metadata, and bytes remain valid until the next `read()` | Yes; async handlers only | No | Store only the move-only stream while its request is active; copy event data to retain it | Incremental parsing copies at most bounded header/data scratch, never the whole multipart body | Parser buffers and event/header views allocate within documented limits |
 
@@ -43,6 +43,20 @@ task lifetime and keep the view object in the coroutine chain. Raw caller-owned
 `RequestView` task dispatch has the caller's lifetime contract: keep the backing
 storage alive until the deferred response completes, or use `http::OwnedRequest`
 / copy the fields the task needs.
+
+Async router middleware retains the routing tables, middleware callables, and
+fallback handlers until its task chain completes. A pending dispatch can finish
+through `next` after the originating `Router` is destroyed or move-assigned.
+Synchronous dispatch borrows that state without acquiring shared ownership;
+async middleware acquires shared ownership without copying the route tables.
+Route registration and middleware configuration must finish before dispatch.
+
+The retained routing state does not own the router's `WorkPool`. SSE submission
+borrows the pool under a guard that is detached before the router releases its
+pool ownership. A pending middleware chain that falls through to SSE after
+router destruction receives a closed channel because submission is rejected.
+Caller-owned resources captured by handlers retain their existing lifetime and
+executor ownership requirements.
 
 ## HTTP response costs
 
