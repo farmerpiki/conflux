@@ -202,7 +202,7 @@ public:
 		for (auto &callback: callbacks) {
 			try {
 				callback();
-			} catch (...) {}
+			} catch (...) { conflux::utils::eprintln("SseChannel::send: close callback threw"); }
 		}
 		if (wake) {
 			std::uint64_t v = 1;

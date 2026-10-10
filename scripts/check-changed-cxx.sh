@@ -29,7 +29,7 @@ while IFS= read -r -d '' path; do
 		SEEN["${path}"]=1
 		CHANGED_CXX+=("${path}")
 	fi
-done < <(git -C "${ROOT_DIR}" diff --name-only -z --diff-filter=ACMR -- '*.cxx')
+done < <(git -C "${ROOT_DIR}" diff HEAD --name-only -z --diff-filter=ACMR -- '*.cxx')
 
 while IFS= read -r -d '' path; do
 	if [[ -n "${path}" && -z "${SEEN["${path}"]+x}" ]]; then

@@ -11,6 +11,7 @@ export module conflux.file_watch;
 
 import std;
 import conflux.types;
+import conflux.utils;
 import conflux.file_io;
 import conflux.work;
 import conflux.uring.completion;
@@ -78,7 +79,7 @@ export class FileWatcher {
 						self->emit_error(
 							std::make_exception_ptr(
 								std::system_error{-r.res, std::generic_category(), "inotify cancel"}));
-					} catch (...) {}
+					} catch (...) { conflux::utils::eprintln("FileWatcher::cancel_poll: error callback threw"); }
 				}
 			});
 			::io_uring_sqe_set_data64(sqe, reader->encode_ud(slot, gen));
@@ -329,7 +330,7 @@ public:
 						} catch (...) {
 							try {
 								self->emit_error(std::current_exception());
-							} catch (...) {}
+							} catch (...) { conflux::utils::eprintln("FileWatcher::stop: error callback threw"); }
 						}
 					}
 				})) {
@@ -338,7 +339,7 @@ public:
 		} catch (...) {
 			try {
 				impl_->emit_error(std::current_exception());
-			} catch (...) {}
+			} catch (...) { conflux::utils::eprintln("FileWatcher::stop: error callback threw"); }
 		}
 	}
 };

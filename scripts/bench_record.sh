@@ -177,8 +177,17 @@ fi
 
 RUN_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 safe_run_name="$(printf '%s' "$NAME" | tr -c 'A-Za-z0-9_.-' '_')"
-BENCH_ARTIFACT_DIR="${BENCH_ARTIFACT_DIR:-/tmp/$(basename "$REPO_ROOT")/bench-artifacts/${RUN_STAMP}-${safe_run_name}}"
+BENCH_ARTIFACT_DIR="${BENCH_ARTIFACT_DIR:-${TMPDIR:-/tmp}/$(basename "$REPO_ROOT")/bench-artifacts/${RUN_STAMP}-${safe_run_name}}"
 mkdir -p "$BENCH_ARTIFACT_DIR" "$BENCH_ARTIFACT_DIR/info" "$BENCH_ARTIFACT_DIR/raw" "$BENCH_ARTIFACT_DIR/logs"
+
+BENCH_SCRATCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/conflux-bench-record.XXXXXXXXXX")
+CURRENT_BUILD_DIR=""
+cleanup_exit() {
+  rm -rf "$BENCH_SCRATCH_DIR"
+  [[ -n "$CURRENT_BUILD_DIR" ]] && clean_build "$CURRENT_BUILD_DIR"
+  return 0
+}
+trap cleanup_exit EXIT
 
 # ---------------------------------------------------------------------------
 # Pre-flight: abort if any core is already saturated
@@ -289,17 +298,6 @@ write_manifest() {
 }
 
 write_manifest
-
-# ---------------------------------------------------------------------------
-# Pre-bench cleanup: remove debug trees to free tmpfs RAM before any builds
-# ---------------------------------------------------------------------------
-mapfile -t DEBUG_PRESETS < <(jq -r '.configurePresets[]?.name | select(startswith("debug-"))' CMakePresets.json)
-for preset in "${DEBUG_PRESETS[@]}"; do
-  tree="$(python3 "$REPO_ROOT/scripts/cmake-preset-build-dir.py" "$REPO_ROOT" "$preset")"
-  [[ "$tree" == /tmp/* && -d "$tree" ]] || continue
-  echo "removing debug tree: $tree"
-  rm -rf "$tree"
-done
 
 # ---------------------------------------------------------------------------
 # Bench launcher — wraps with taskset if BENCH_PIN_CPUS is set
@@ -503,12 +501,16 @@ calibrate_once() {
   mapfile -t probe_args < <(rewrite_args_set_value --warmup 0 "${probe_args[@]}")
 
   local tmpf
-  tmpf=$(mktemp /tmp/bench_calibrate_XXXXXX.ndjson)
+  tmpf=$(mktemp "$BENCH_SCRATCH_DIR/bench_calibrate_XXXXXX.ndjson")
   if ! run_bench "$binary" "${probe_args[@]}" --json 2>/dev/null > "$tmpf"; then
     rm -f "$tmpf"
     return 1
   fi
-  require_result_rows "$tmpf" "$binary"
+  if ! require_result_rows "$tmpf" "$binary"; then
+    rm -f "$tmpf"
+    return 1
+  fi
+  local status=0
   jq -Rsc --argjson iterations "$iterations" '
     [split("\n")[] | select(length > 0) | try fromjson catch empty] as $rows
     | [$rows[] | .ns_per_iter? // empty] as $ns
@@ -526,12 +528,13 @@ calibrate_once() {
         timer_sample_ns: (($timer_samples | max) // 0),
         min_estimated_op_ns: (([$timed[] | ([.ns - (.timer / .batch), 1] | max)] | min) // 0),
         sample_ns: ((($ns | add) // 0) * $iterations)
-      }' "$tmpf"
+      }' "$tmpf" || status=$?
   rm -f "$tmpf"
+  return "$status"
 }
 
 CALIBRATION_EXTRA='{}'
-CALIBRATION_EXTRA_FILE=$(mktemp /tmp/bench_calibration_extra_XXXXXX.json)
+CALIBRATION_EXTRA_FILE=$(mktemp "$BENCH_SCRATCH_DIR/bench_calibration_extra_XXXXXX.json")
 printf '{}\n' > "$CALIBRATION_EXTRA_FILE"
 
 set_calibration_extra() {
@@ -672,7 +675,8 @@ rewrite_args_for_target_runtime() {
     fi
   fi
 
-  local final_probe_json="${final_probe:-{}}" batch_plan samples batch final_iterations
+  local final_probe_json="${final_probe:-}" batch_plan samples batch final_iterations
+  [[ -n "$final_probe_json" ]] || final_probe_json='{}'
   batch_plan=$(compute_calibrated_batch_plan "$calibrated" "$target_ms" "$final_probe_json")
   samples=$(jq -r '.samples' <<< "$batch_plan")
   batch=$(jq -r '.batch' <<< "$batch_plan")
@@ -828,15 +832,14 @@ standard_rows_jq='try (fromjson
 record_with_reps() {
   local run_id="$1" bench="$2" reps="$3"; shift 3
   local tmpf rawf
-  tmpf=$(mktemp /tmp/bench_reps_XXXXXX.ndjson)
-  trap 'rm -f "$tmpf"' RETURN
+  tmpf=$(mktemp "$BENCH_SCRATCH_DIR/bench_reps_XXXXXX.ndjson")
   rawf="$BENCH_ARTIFACT_DIR/raw/run_${run_id}_$(artifact_slug "$bench").ndjson"
 
   local i; for i in $(seq 1 "$reps"); do
     "$@" 2>/dev/null >> "$tmpf"
   done
-  require_result_rows "$tmpf" "$bench"
   cp "$tmpf" "$rawf"
+  require_result_rows "$rawf" "$bench"
 
   while IFS=$'\t' read -r variant iters total ns_pi ex; do
     insert_metric_row "$run_id" "$bench" "$variant" "$iters" "$total" "$ns_pi" ns_per_iter "$ns_pi" ns 1 "$ex"
@@ -879,6 +882,7 @@ record_with_reps() {
            med, mad, p50, p99, best, p10,
            '{\"kind\":\"summary\"}'::jsonb
     FROM mad_raw;" >/dev/null
+  rm -f "$tmpf"
 }
 
 want() { [[ -z "${ONLY_BENCH:-}" || "${ONLY_BENCH}" == "$1" ]]; }
@@ -963,11 +967,11 @@ run_compare() {
       echo "  running $p (round=$round pos=$pos)..."
 
       local tmpf rawf
-      tmpf=$(mktemp /tmp/compare_work_XXXXXX.ndjson)
+      tmpf=$(mktemp "$BENCH_SCRATCH_DIR/compare_work_XXXXXX.ndjson")
       rawf="$BENCH_ARTIFACT_DIR/raw/run_${rid}_work_$(artifact_slug "$p")_r${round}.ndjson"
       run_bench "$binary" --json 2>/dev/null > "$tmpf"
-      require_result_rows "$tmpf" work
       cp "$tmpf" "$rawf"
+      require_result_rows "$rawf" work
       while IFS=$'\t' read -r variant iters total ns_pi raw_ex; do
         local ex
         ex=$(jq -c --argjson raw "$raw_ex" --argjson round "$round" --argjson pos "$pos" \
@@ -1035,12 +1039,12 @@ run_compare() {
 _compare_bins_insert_row() {
   local rid="$1" bench="$2" label="$3" round="$4" pos="$5"; shift 5
   local tmpf rawf
-  tmpf=$(mktemp /tmp/compare_bins_XXXXXX.ndjson)
+  tmpf=$(mktemp "$BENCH_SCRATCH_DIR/compare_bins_XXXXXX.ndjson")
   rawf="$BENCH_ARTIFACT_DIR/raw/run_${rid}_$(artifact_slug "$bench")_$(artifact_slug "$label")_r${round}.ndjson"
 
   run_bench "$@" --json 2>/dev/null >> "$tmpf"
-  require_result_rows "$tmpf" "$bench"
   cp "$tmpf" "$rawf"
+  require_result_rows "$rawf" "$bench"
 
   while IFS=$'\t' read -r variant iters total ns_pi raw_ex; do
     local ex
@@ -1184,11 +1188,11 @@ run_file_copy() {
   local RID tmpf rawf
   RID=$(new_run "$bench" "$cfg_name" "$extra")
   echo "+ $bench [$cfg_name] run_id=$RID"
-  tmpf=$(mktemp /tmp/file_copy_XXXXXX.ndjson)
+  tmpf=$(mktemp "$BENCH_SCRATCH_DIR/file_copy_XXXXXX.ndjson")
   rawf="$BENCH_ARTIFACT_DIR/raw/run_${RID}_$(artifact_slug "$bench")_$(artifact_slug "$cfg_name").ndjson"
   run_bench "$binary" "${args[@]}" --json 2>/dev/null > "$tmpf"
-  require_result_rows "$tmpf" "$bench"
   cp "$tmpf" "$rawf"
+  require_result_rows "$rawf" "$bench"
   jq -r -R 'try (fromjson | [.variant, .iterations, .total_ns, .ns_per_iter, (.avg_mib_per_s // 0), (.best_mib_per_s // 0), (.best_ns // 0)] | @tsv)' "$tmpf" \
     | while IFS=$'\t' read -r variant iters total_ns ns_pi avg_mibs best_mibs best_ns; do
         local ex
@@ -1208,14 +1212,6 @@ clean_build() {
     echo "cleaned $dir"
   fi
 }
-
-CURRENT_BUILD_DIR=""
-cleanup_exit() {
-  rm -f "$CALIBRATION_EXTRA_FILE"
-  [[ -n "$CURRENT_BUILD_DIR" ]] && clean_build "$CURRENT_BUILD_DIR"
-  return 0
-}
-trap cleanup_exit EXIT
 
 if $COMPARE_MODE; then
   run_compare "${COMPARE_PRESETS[@]}"

@@ -139,6 +139,7 @@ conflux_add_module_library(conflux_file_watch
 )
 target_link_libraries(conflux_file_watch
     PRIVATE conflux_options
+    PRIVATE conflux_utils
     PUBLIC  conflux_file_io
     PUBLIC  conflux_work
 )

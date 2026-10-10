@@ -1293,9 +1293,11 @@ def check_preset_build_dir_usage_contracts() -> None:
             'cmake-preset-build-dir.py" "$root" "$preset"': "release artifact staging must resolve default build dir from CMake presets",
         },
         "scripts/bench_record.sh": {
-            'select(startswith("debug-"))': "benchmark recorder debug cleanup must derive debug presets from CMakePresets.json",
-            'cmake-preset-build-dir.py" "$REPO_ROOT" "$preset"': "benchmark recorder debug cleanup must resolve build dirs from CMake presets",
+            'cmake-preset-build-dir.py" "$REPO_ROOT" "$1"': "benchmark recorder must resolve configured build dirs from CMake presets",
             'validate_bench_preset "$preset"': "benchmark recorder must validate configured benchmark presets",
+            'BENCH_SCRATCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/': "benchmark recorder scratch directory must respect TMPDIR",
+            'rm -rf "$BENCH_SCRATCH_DIR"': "benchmark recorder must remove its scratch directory",
+            'trap cleanup_exit EXIT': "benchmark recorder must clean scratch files on exit",
         },
         "scripts/json_perf_build_profiles.sh": {
             'validate_profile_preset "$src" "$profile"': "JSON perf profile builder must validate configured presets",
@@ -1368,6 +1370,8 @@ def check_preset_build_dir_usage_contracts() -> None:
         },
         "scripts/bench_record.sh": {
             'PROJECT_TMP="/tmp/$(basename "$REPO_ROOT")"': "benchmark recorder debug cleanup must not hardcode /tmp/<repo>",
+            "DEBUG_PRESETS": "benchmark recorder must not remove unrelated debug builds",
+            'rm -rf "$tree"': "benchmark recorder must not remove unrelated build trees",
         },
         "benchmarks/README.md": {
             "/tmp/<repo>/perf-clang-libcxx": "benchmark README must not hardcode perf preset build dirs",
