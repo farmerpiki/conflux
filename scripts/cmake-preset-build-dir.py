@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,12 +11,17 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def load_preset_file(path: Path, seen: set[Path] | None = None) -> list[dict[str, Any]]:
+def load_preset_file(path: Path, seen: set[Path] | None = None, loaded=None) -> list[dict[str, Any]]:
     path = path.resolve()
     if seen is None:
         seen = set()
     if path in seen:
         fail(f"cyclic preset include involving {path}")
+    if loaded is None:
+        loaded = set()
+    if path in loaded:
+        return []
+    loaded.add(path)
     seen.add(path)
 
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -23,8 +29,8 @@ def load_preset_file(path: Path, seen: set[Path] | None = None) -> list[dict[str
     for include in data.get("include", []):
         if not isinstance(include, str):
             fail(f"{path} has non-string preset include")
-        presets.extend(load_preset_file(path.parent / include, seen.copy()))
-    presets.extend(data.get("configurePresets", []))
+        presets.extend(load_preset_file(path.parent / include, seen.copy(), loaded))
+    presets.extend({**preset, "_file_dir": str(path.parent)} for preset in data.get("configurePresets", []))
     return presets
 
 
@@ -78,18 +84,18 @@ def resolve_field(
     return None
 
 
-def expand_binary_dir(template: str, source_dir: Path, preset_name: str) -> str:
+def expand_binary_dir(template: str, source_dir: Path, preset_name: str, file_dir: str) -> str:
     source_dir = source_dir.resolve()
     replacements = {
         "${sourceDir}": str(source_dir),
         "${sourceParentDir}": str(source_dir.parent),
         "${sourceDirName}": source_dir.name,
         "${presetName}": preset_name,
-        "${fileDir}": str(source_dir),
+        "${fileDir}": file_dir,
     }
     for key, value in replacements.items():
         template = template.replace(key, value)
-    return template
+    return os.path.normpath(source_dir / template)
 
 
 def main() -> None:
@@ -102,7 +108,7 @@ def main() -> None:
     binary_dir = resolve_field(presets, preset_name, "binaryDir")
     if binary_dir is None:
         fail(f"preset {preset_name} does not define binaryDir through inheritance")
-    print(expand_binary_dir(binary_dir, source_dir, preset_name))
+    print(expand_binary_dir(binary_dir, source_dir, preset_name, presets[preset_name]["_file_dir"]))
 
 
 if __name__ == "__main__":

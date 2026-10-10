@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,10 @@ def main() -> None:
     {
       "name": "direct",
       "binaryDir": "${sourceDir}/out/${presetName}"
+    },
+    {
+      "name": "relative",
+      "binaryDir": "out/../build/${presetName}"
     }
   ]
 }
@@ -79,6 +84,43 @@ def main() -> None:
             fail(direct.stderr.strip() or direct.stdout.strip())
         if direct.stdout.strip() != expected:
             fail(f"expected direct binaryDir {expected}, got {direct.stdout.strip()}")
+
+        relative = run(source, "relative")
+        expected = f"{source}/build/relative"
+        if relative.returncode != 0:
+            fail(relative.stderr.strip() or relative.stdout.strip())
+        if relative.stdout.strip() != expected:
+            fail(f"expected relative binaryDir {expected}, got {relative.stdout.strip()}")
+
+        included_dir = source / "presets"
+        included_dir.mkdir()
+        write(included_dir / "left.json", json.dumps({
+            "version": 10,
+            "include": ["../base.json"],
+            "configurePresets": [
+                {"name": "included", "binaryDir": "${fileDir}/out/${presetName}"},
+                {"name": "file-base", "hidden": True, "binaryDir": "${fileDir}/out/${presetName}"},
+            ],
+        }))
+        write(included_dir / "right.json", json.dumps({"version": 10, "include": ["../base.json"]}))
+        write(source / "CMakePresets.json", json.dumps({
+            "version": 10,
+            "include": ["presets/left.json", "presets/right.json"],
+            "configurePresets": [
+                {"name": "shared-derived", "inherits": "base"},
+                {"name": "file-derived", "inherits": "file-base"},
+            ],
+        }))
+        for name, expected in (
+            ("shared-derived", f"{source.parent}/project-shared-derived"),
+            ("included", f"{included_dir}/out/included"),
+            ("file-derived", f"{source}/out/file-derived"),
+        ):
+            resolved = run(source, name)
+            if resolved.returncode != 0:
+                fail(resolved.stderr.strip() or resolved.stdout.strip())
+            if resolved.stdout.strip() != expected:
+                fail(f"expected {name} binaryDir {expected}, got {resolved.stdout.strip()}")
 
         write(
             source / "CMakePresets.json",

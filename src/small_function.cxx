@@ -47,7 +47,7 @@ class small_move_only_function<R(Args...), InlineBytes> {
 	static R invoke_inline(
 		void *obj,
 		Args &&...args) {
-		return std::invoke(*reinterpret_cast<F *>(obj), std::forward<Args>(args)...);
+		return std::invoke_r<R>(*reinterpret_cast<F *>(obj), std::forward<Args>(args)...);
 	}
 	template<typename F>
 	static void manage_inline(
@@ -66,7 +66,7 @@ class small_move_only_function<R(Args...), InlineBytes> {
 	static R invoke_heap(
 		void *obj,
 		Args &&...args) {
-		return std::invoke(*reinterpret_cast<F *>(obj), std::forward<Args>(args)...);
+		return std::invoke_r<R>(*reinterpret_cast<F *>(obj), std::forward<Args>(args)...);
 	}
 	template<typename F>
 	static void manage_heap(
@@ -151,8 +151,13 @@ public:
 		requires(!std::same_as<std::remove_cvref_t<F>, small_move_only_function>)
 	small_move_only_function(
 		F &&fn) {
-		using fn_t = std::remove_cvref_t<F>;
+		using fn_t = std::decay_t<F>;
 		static_assert(std::is_move_constructible_v<fn_t>);
+		if constexpr (std::is_pointer_v<std::remove_cvref_t<F>> || std::is_member_pointer_v<std::remove_cvref_t<F>>) {
+			if (fn == nullptr) {
+				return;
+			}
+		}
 
 		if constexpr (
 			sizeof(fn_t) <= InlineBytes

@@ -261,6 +261,9 @@ annotates JSON rows with a parsed `perf_stat` object plus normalized
 `perf_derived` counters such as `cycles_per_op`, `instructions_per_op`,
 `cycles_per_instruction`, branch/cache/TLB miss rates, context switches, and
 selected syscall counts when those events are available.
+Counters cover the whole process. Per-operation counters are emitted only when
+the command produces one JSON row; commands with multiple rows retain process
+counters and ratios without attributing them to individual variants.
 
 ```sh
 scripts/bench_perf_stat.py -- \

@@ -26,6 +26,7 @@ conflux_add_module_library(conflux_template_watch
 )
 target_link_libraries(conflux_template_watch
     PRIVATE conflux_options
+    PRIVATE conflux_utils
     PUBLIC  conflux_template
     PUBLIC  conflux_file_watch
 )

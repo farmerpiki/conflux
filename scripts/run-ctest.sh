@@ -82,7 +82,8 @@ fi
 : "${PG_TEST_CONNINFO:=postgresql:///conflux_test?user=postgres}"
 : "${PG_CONNINFO:=postgresql:///conflux_bench?user=postgres}"
 
-exec env "${env_args[@]}" \
+exec env \
 	PG_TEST_CONNINFO="$PG_TEST_CONNINFO" \
 	PG_CONNINFO="$PG_CONNINFO" \
+	"${env_args[@]}" \
 	ctest --test-dir "$test_dir" "$@"

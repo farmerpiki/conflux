@@ -439,7 +439,7 @@ rewrite_args_set_value() {
     if [[ "${args[$i]}" == "$flag" ]]; then
       out+=("$flag" "$value")
       saw=true
-      ((i++))
+      ((++i))
     else
       out+=("${args[$i]}")
     fi
@@ -708,6 +708,7 @@ COMPARE_BENCH_NAME=""
 COMPARE_CFG_NAME=""
 COMPARE_BIN_ARGS=()
 COMPARE_BENCH_INFO=""
+COMPARE_CFG_JSON='{}'
 load_bench_info_args() {
   local binary="$1"
   local info cfg_json
@@ -726,6 +727,8 @@ load_bench_info_args() {
   else
     cfg_json=$(jq -c '.configs[0] // empty' <<< "$info")
   fi
+  COMPARE_CFG_JSON="${cfg_json:-}"
+  [[ -n "$COMPARE_CFG_JSON" ]] || COMPARE_CFG_JSON='{}'
   if [[ -z "$cfg_json" ]]; then
     COMPARE_CFG_NAME="default"
     COMPARE_BIN_ARGS=()
@@ -1134,8 +1137,9 @@ run_compare_bins() {
   local run_ids=()
   for ((i=0; i<n; i++)); do
     PRESET="${labels[$i]}"
-    local rid
-    rid=$(new_run "$bench_name" "compare-bins" "{\"compare\":true,\"label\":\"${labels[$i]}\"}")
+    local rid extra
+    extra=$(jq -nc --arg label "${labels[$i]}" '{compare:true,label:$label}')
+    rid=$(new_run "$bench_name" "$cfg_name" "$extra")
     run_ids+=("$rid")
     echo "  ${labels[$i]} → run_id=$rid"
   done
@@ -1160,9 +1164,7 @@ run_compare_bins() {
       if [[ -n "$BENCH_ITERATIONS_FROM_RUN_ID" ]]; then
         mapfile -t args < <(rewrite_args_for_iterations "$COMPARE_BENCH_NAME" "$COMPARE_CFG_NAME" "${args[@]}")
       fi
-      local cfg_json
-      cfg_json=$(jq -c '.configs[0] // {}' <<< "$COMPARE_BENCH_INFO")
-      mapfile -t args < <(rewrite_args_for_target_runtime "$bin" "$COMPARE_BENCH_NAME" "$COMPARE_CFG_NAME" "$cfg_json" "${args[@]}")
+      mapfile -t args < <(rewrite_args_for_target_runtime "$bin" "$COMPARE_BENCH_NAME" "$COMPARE_CFG_NAME" "$COMPARE_CFG_JSON" "${args[@]}")
       read_calibration_extra
       _compare_bins_insert_row "$rid" "$bench_name" "$label" "$round" "$pos" "$bin" "${args[@]}"
     done

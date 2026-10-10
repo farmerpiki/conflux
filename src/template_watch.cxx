@@ -2,6 +2,7 @@ export module conflux.templates.watch;
 
 import std;
 import conflux.types;
+import conflux.utils;
 import conflux.templates;
 import conflux.file_watch;
 
@@ -154,11 +155,17 @@ struct TemplateWatcher::Impl {
 				break;
 			}
 			lk.unlock();
-			auto result = env->blocking_reload_all_checked();
-			if (result) {
-				emit_reload();
-			} else {
-				emit_reload_failed(result.error());
+			try {
+				auto result = env->blocking_reload_all_checked();
+				if (result) {
+					emit_reload();
+				} else {
+					emit_reload_failed(result.error());
+				}
+			} catch (...) {
+				try {
+					emit_watch_error(std::current_exception());
+				} catch (...) { conflux::utils::eprintln("TemplateWatcher::reload_loop: error callback threw"); }
 			}
 			lk.lock();
 		}

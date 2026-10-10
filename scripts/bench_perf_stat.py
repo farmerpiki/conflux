@@ -71,9 +71,9 @@ def parse_perf_csv(text: str) -> dict[str, Any]:
     return out
 
 
-def add_derived(row: dict[str, Any], perf: dict[str, Any]) -> dict[str, Any]:
+def add_derived(row: dict[str, Any], perf: dict[str, Any], single_row=True) -> dict[str, Any]:
     events = perf.get("events", {})
-    denom = row.get("total_ops") or row.get("iterations")
+    denom = (row.get("total_ops") or row.get("iterations")) if single_row else None
     derived: dict[str, Any] = {}
     if isinstance(denom, int | float) and denom > 0:
         for source, dest in (
@@ -122,6 +122,7 @@ def add_derived(row: dict[str, Any], perf: dict[str, Any]) -> dict[str, Any]:
 
 def annotate_stdout(stdout: str, perf: dict[str, Any]) -> list[str]:
     out: list[str] = []
+    parsed = []
     for line in stdout.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -129,11 +130,13 @@ def annotate_stdout(stdout: str, perf: dict[str, Any]) -> list[str]:
         try:
             row = json.loads(stripped)
         except json.JSONDecodeError:
-            out.append(line)
-            continue
+            row = None
+        parsed.append((line, row))
+    single_row = sum(isinstance(row, dict) for _, row in parsed) == 1
+    for line, row in parsed:
         if isinstance(row, dict):
             row["perf_stat"] = perf
-            add_derived(row, perf)
+            add_derived(row, perf, single_row)
             out.append(json.dumps(row, sort_keys=True, separators=(",", ":")))
         else:
             out.append(line)

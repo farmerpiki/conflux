@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <liburing.h>
 #include <unistd.h>
 
@@ -167,6 +168,65 @@ TEST_CASE(
 	auto &self = watcher;
 	watcher = std::move(self);
 	watcher.stop();
+}
+
+TEST_CASE(
+	"template: throwing reload callbacks are reported and the worker continues",
+	"[template][review-regression]") {
+	bool fail_reload = false;
+	bool fail_reporting = false;
+	SECTION("reload callback") {}
+	SECTION("failed reload callback") {
+		fail_reload = true;
+	}
+	SECTION("error callback also throws") {
+		fail_reporting = true;
+	}
+	RingContext context;
+	REQUIRE(::io_uring_queue_init(16, &context.ring, 0) == 0);
+	context.initialized = true;
+	conflux::file_io::FileReader reader{
+		&context.ring,
+		&context.completions,
+		[](std::uint32_t slot, std::uint32_t gen) noexcept { return (static_cast<std::uint64_t>(gen) << 32U) | slot; }};
+	conflux::file_io::CurrentFileReaderScope const scope{&reader};
+	WatchDir directory;
+	if (fail_reload) {
+		std::ofstream broken{directory.path + "/broken.html"};
+		broken << "{% if ok %}broken";
+		REQUIRE(broken.good());
+	}
+	conflux::templates::Environment env{directory.path};
+	std::promise<std::exception_ptr> first_error;
+	auto reported = first_error.get_future();
+	std::promise<void> second_error;
+	auto continued = second_error.get_future();
+	std::atomic<unsigned> errors{};
+	using conflux::templates::watch::TemplateWatcher;
+	using conflux::templates::watch::TemplateWatchOptions;
+	TemplateWatcher watcher{env, directory.path, TemplateWatchOptions{.debounce = std::chrono::milliseconds{0}}};
+	watcher.on_reload([] { throw std::runtime_error{"reload callback failed"}; });
+	watcher.on_reload_failed(
+		[](conflux::templates::TemplateBuildReport const &) { throw std::runtime_error{"reload callback failed"}; });
+	watcher.on_watch_error([&](std::exception_ptr error) {
+		auto const count = errors.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (count == 1) {
+			first_error.set_value(error);
+		} else if (count == 2) {
+			second_error.set_value();
+		}
+		if (fail_reporting) {
+			throw std::runtime_error{"error callback failed"};
+		}
+	});
+	watcher.start();
+	watcher.request_reload();
+	REQUIRE(reported.wait_for(std::chrono::seconds{2}) == std::future_status::ready);
+	CHECK_THROWS_WITH(std::rethrow_exception(reported.get()), "reload callback failed");
+	watcher.request_reload();
+	REQUIRE(continued.wait_for(std::chrono::seconds{2}) == std::future_status::ready);
+	watcher.stop();
+	CHECK(errors == 2);
 }
 
 TEST_CASE(

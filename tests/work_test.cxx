@@ -21,13 +21,33 @@ using conflux::work::WorkPoolOptions;
 using conflux::work::WorkPoolQueueMode;
 
 TEST_CASE(
+	"work: queued jobs accept function references",
+	"[work][review-regression]") {
+	WorkPool pool{WorkPoolOptions{.threads = 1}};
+	REQUIRE(pool.enqueue(std::this_thread::yield));
+	pool.drain_and_stop();
+}
+
+TEST_CASE(
+	"work: queued jobs discard callable return values",
+	"[work][review-regression]") {
+	WorkPool pool{WorkPoolOptions{.threads = 1}};
+	std::atomic<unsigned> calls{};
+	REQUIRE(pool.enqueue([&] { return calls.fetch_add(1, std::memory_order_relaxed); }));
+	auto payload = std::array<std::byte, 128>{};
+	REQUIRE(pool.enqueue([&, payload] { return payload.size() + calls.fetch_add(1, std::memory_order_relaxed); }));
+	pool.drain_and_stop();
+	CHECK(calls == 2);
+}
+
+TEST_CASE(
 	"work: join_all accepts values without move assignment",
 	"[work][review-regression]") {
 	struct Value {
 		int number;
 		explicit Value(
 			int n) noexcept
-			: number{n} {}
+			: number{n} { }
 		Value(Value &&) noexcept = default;
 		Value &operator =(Value &&) = delete;
 	};
@@ -108,7 +128,7 @@ TEST_CASE(
 	WorkPool pool{
 		WorkPoolOptions{.threads = 1, .max_inject_queue = 0}
     };
-	CHECK_FALSE(pool.enqueue([] {}));
+	CHECK_FALSE(pool.enqueue([] { }));
 }
 TEST_CASE(
 	"work: WorkPool max_inject_queue is exact for non power of two",
@@ -130,10 +150,10 @@ TEST_CASE(
 		std::unique_lock lk{mtx};
 		REQUIRE(cv.wait_for(lk, std::chrono::seconds{5}, [&] { return blocker_started; }));
 	}
-	CHECK(pool.enqueue([] {}));
-	CHECK(pool.enqueue([] {}));
-	CHECK(pool.enqueue([] {}));
-	CHECK_FALSE(pool.enqueue([] {}));
+	CHECK(pool.enqueue([] { }));
+	CHECK(pool.enqueue([] { }));
+	CHECK(pool.enqueue([] { }));
+	CHECK_FALSE(pool.enqueue([] { }));
 	{
 		std::scoped_lock const lk{mtx};
 		release_blocker = true;
@@ -170,7 +190,7 @@ TEST_CASE(
 			REQUIRE(first_started);
 		}
 	}
-	REQUIRE(pool.enqueue([] {}));
+	REQUIRE(pool.enqueue([] { }));
 	REQUIRE(pool.enqueue([&] {
 		std::unique_lock lk{mtx};
 		running = 2;
@@ -194,7 +214,7 @@ TEST_CASE(
 		}
 	}
 
-	bool const queued_on_alternate_shard = pool.enqueue([] {});
+	bool const queued_on_alternate_shard = pool.enqueue([] { });
 	{
 		std::scoped_lock const lk{mtx};
 		release_third = true;
@@ -446,7 +466,7 @@ TEST_CASE(
 	"work: join_all maps void tasks to monostate",
 	"[work]") {
 	WorkPool pool;
-	auto [v, i] = sync_wait(join_all(async_run_on(pool, [] {}), async_run_on(pool, [] { return 7; })));
+	auto [v, i] = sync_wait(join_all(async_run_on(pool, [] { }), async_run_on(pool, [] { return 7; })));
 	CHECK(i == 7);
 	static_assert(std::is_same_v<decltype(v), std::monostate>);
 }

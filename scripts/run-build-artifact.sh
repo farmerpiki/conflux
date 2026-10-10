@@ -6,7 +6,7 @@ usage() {
 	printf '       %s [NAME=VALUE ...] ./build/<preset>/{tests,benchmarks,examples,fuzz}/<exe> [args...]\n' "$0" >&2
 	printf '       %s [NAME=VALUE ...] /tmp/conflux/<preset>/{tests,benchmarks,examples,fuzz}/<exe> [args...]\n' "$0" >&2
 	printf '       %s [NAME=VALUE ...] <configured-preset-build-root>/<preset>/conflux_<example> [args...]\n' "$0" >&2
-	printf '       defaults: PG_TEST_CONNINFO=postgresql:///postgres?user=postgres, PG_CONNINFO=postgresql:///conflux_bench?user=postgres\n' >&2
+	printf '       defaults: PG_TEST_CONNINFO=postgresql:///conflux_test?user=postgres, PG_CONNINFO=postgresql:///conflux_bench?user=postgres\n' >&2
 }
 
 valid_profile() {

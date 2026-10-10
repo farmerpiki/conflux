@@ -997,6 +997,32 @@ TEST_CASE(
 	CHECK(out.value() == 42);
 }
 TEST_CASE(
+	"work.root: null function pointers are empty ready callbacks",
+	"[work.root][r2]") {
+	auto check_empty = [](auto fn) {
+		auto [task, src] = root::make_task_source<int>();
+		auto ctrl = task.control();
+		auto result = ctrl.try_set_on_ready(fn);
+		auto cleared = ctrl.clear_on_ready();
+		REQUIRE(src.try_set_value(root::Success<int>{42}));
+		CHECK(root::value(std::move(task)) == 42);
+		CHECK(result.status == root::ReadyRegistration::empty);
+		CHECK_FALSE(result.rejected_fn);
+		CHECK(cleared == root::ClearOnReadyStatus::not_armed);
+	};
+	SECTION("function pointer") {
+		void (*fn)() = nullptr;
+		check_empty(fn);
+	}
+	SECTION("noexcept function pointer") {
+		void (*fn)() noexcept = nullptr;
+		check_empty(fn);
+	}
+	SECTION("nullptr") {
+		check_empty(nullptr);
+	}
+}
+TEST_CASE(
 	"work.root: R2 try_set_on_ready already_ready returns rejected_fn and fires immediately",
 	"[work.root][r2]") {
 	auto [task, src] = root::make_task_source<int>();
