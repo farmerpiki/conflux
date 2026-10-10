@@ -392,9 +392,6 @@ struct FpStringView {
 	std::string_view expected,
 	std::size_t max_string,
 	bool *consumed_colon = nullptr) noexcept {
-	if (!json_member_raw_name_fast_path_safe(expected)) {
-		return false;
-	}
 	if (expected.size() > max_string || c.remaining() <= expected.size()) {
 		return false;
 	}
@@ -1343,8 +1340,13 @@ template<class T, std::size_t I = 0>
 		return false;
 	} else {
 		if (idx == I) {
-			auto const members = conflux::json::JsonMembers<T>::members();
-			return fp_match_plain_key(c, jm_member(get<I>(members)).name, max_string, consumed_colon);
+			constexpr auto members = conflux::json::JsonMembers<T>::members();
+			constexpr std::string_view name = jm_member(get<I>(members)).name;
+			if constexpr (json_member_raw_name_fast_path_safe(name)) {
+				return fp_match_plain_key(c, name, max_string, consumed_colon);
+			} else {
+				return false;
+			}
 		}
 		return fp_match_member_key_by_index<T, I + 1U>(idx, c, max_string, consumed_colon);
 	}
