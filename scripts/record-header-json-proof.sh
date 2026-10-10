@@ -71,7 +71,8 @@ if [[ -n "$scan_output" ]]; then
     exit 1
 fi
 
-clang_version="$(/usr/lib/llvm/21/bin/clang++ --version | head -1)"
+compiler_bin="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$build_dir/CMakeCache.txt")"
+clang_version="$("$compiler_bin" --version | head -1)"
 
 rm -rf "$proof_dir"
 mkdir -p "$logs_dir"
@@ -98,7 +99,7 @@ cp "$ctest_log" "$logs_dir/ctest.log"
     printf 'variant=clang-header\n'
     printf 'mkdir -p /tmp/gcc-16\n'
     printf 'rm -rf %q\n' "$build_dir"
-    printf 'cmake -Wno-dev -S . -B %q -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=/usr/lib/llvm/21/bin/clang++ -DCMAKE_CXX_FLAGS=%q -DCMAKE_EXE_LINKER_FLAGS=%q -DCMAKE_SHARED_LINKER_FLAGS=%q -DCONFLUX_INTERFACE_MODE=HEADER_INTERFACE -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH > %q 2>&1\n' \
+    printf 'cmake -Wno-dev -S . -B %q -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS=%q -DCMAKE_EXE_LINKER_FLAGS=%q -DCMAKE_SHARED_LINKER_FLAGS=%q -DCONFLUX_INTERFACE_MODE=HEADER_INTERFACE -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH > %q 2>&1\n' \
         "$build_dir" \
         '-stdlib=libc++ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' \
         '-stdlib=libc++' \

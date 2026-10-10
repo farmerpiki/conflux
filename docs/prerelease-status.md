@@ -48,7 +48,9 @@ compiler presets. The project files may accept older CMake versions for local
 experiments, but older versions are not supported unless a green
 configure/build/package smoke lane is attached to the release evidence.
 
-The intended compiler floor for the preview is GCC 15, GCC 16, and Clang 21.
+The module compiler floors are GCC 15 and Clang 21, with no upper version
+bound. Newer versions are accepted when the required feature checks and builds
+succeed; release evidence records the versions actually tested.
 GCC 15 is the no-LTO release lane; GCC 16 and Clang 21 are the LTO-capable
 release lanes; GCC 16 is the current reflection lane.
 

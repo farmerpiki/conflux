@@ -102,7 +102,8 @@ json_testsuite_commit="$(git -C "$build_dir/_deps/jsontestsuite-src" rev-parse H
 catch2_commit="$(git -C "$build_dir/_deps/catch2-src" rev-parse HEAD)"
 node_version="$(node --version 2>/dev/null || printf 'not_available')"
 python_version="$(python3 --version 2>&1)"
-clang_version="$(/usr/lib/llvm/21/bin/clang++ --version | head -1)"
+compiler_bin="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$build_dir/CMakeCache.txt")"
+clang_version="$("$compiler_bin" --version | head -1)"
 
 {
     printf 'json_proof=JSONTestSuite_and_differential_smoke\n'
@@ -123,7 +124,7 @@ clang_version="$(/usr/lib/llvm/21/bin/clang++ --version | head -1)"
 {
     printf '# Set SCRATCH_DIR and EVIDENCE_DIR env vars before running.\n'
     printf 'rm -rf "$SCRATCH_DIR/json-proof"\n'
-    printf 'cmake -Wno-dev -S . -B "$SCRATCH_DIR/json-proof" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=/usr/lib/llvm/21/bin/clang++ -DCMAKE_CXX_FLAGS=%q -DCMAKE_EXE_LINKER_FLAGS=%q -DCMAKE_SHARED_LINKER_FLAGS=%q -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH -DCONFLUX_ENABLE_JSON_TESTSUITE=ON > "$SCRATCH_DIR/json-proof-run-configure.log" 2>&1\n' \
+    printf 'cmake -Wno-dev -S . -B "$SCRATCH_DIR/json-proof" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS=%q -DCMAKE_EXE_LINKER_FLAGS=%q -DCMAKE_SHARED_LINKER_FLAGS=%q -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH -DCONFLUX_ENABLE_JSON_TESTSUITE=ON > "$SCRATCH_DIR/json-proof-run-configure.log" 2>&1\n' \
         '-stdlib=libc++ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' \
         '-stdlib=libc++' \
         '-stdlib=libc++'

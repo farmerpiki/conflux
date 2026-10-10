@@ -18,6 +18,7 @@ include("${_conflux_cmake_dir}/ConfluxProviderSelection.cmake")
 
 include("${_conflux_cmake_dir}/CompilerOptions.cmake")
 include("${_conflux_cmake_dir}/ConfluxCompilerWorkarounds.cmake")
+conflux_apply_module_compiler_workarounds()
 include("${_conflux_cmake_dir}/ConfluxModuleLibrary.cmake")
 include("${_conflux_cmake_dir}/ConfluxSimd.cmake")
 include(GNUInstallDirs)

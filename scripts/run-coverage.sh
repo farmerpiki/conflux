@@ -34,18 +34,21 @@ resolve_llvm_tool() {
         command -v "$requested"
         return
     fi
-    if command -v "$fallback" >/dev/null 2>&1; then
-        command -v "$fallback"
+    local compiler
+    compiler="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$build_dir/CMakeCache.txt")"
+    compiler="$(readlink -f "$compiler")"
+    if [[ -x "$(dirname "$compiler")/$fallback" ]]; then
+        command -v "$(dirname "$compiler")/$fallback"
         return
     fi
-    command -v "/usr/lib/llvm/21/bin/$fallback"
+    command -v "$fallback"
 }
-
-llvm_profdata="$(resolve_llvm_tool "${LLVM_PROFDATA:-}" llvm-profdata)"
-llvm_cov="$(resolve_llvm_tool "${LLVM_COV:-}" llvm-cov)"
 
 cmake --preset "$PRESET" -S "$source_dir"
 cmake --build --preset "$PRESET"
+
+llvm_profdata="$(resolve_llvm_tool "${LLVM_PROFDATA:-}" llvm-profdata)"
+llvm_cov="$(resolve_llvm_tool "${LLVM_COV:-}" llvm-cov)"
 
 rm -rf "$profile_dir" "$report_dir"
 rm -f "$merged_profile"

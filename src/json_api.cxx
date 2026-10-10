@@ -3024,7 +3024,7 @@ namespace detail::simd {
 	return n;
 }
 
-[[nodiscard]] inline std::size_t scan_str_until_special(
+[[nodiscard]] std::size_t scan_str_until_special(
 	char const *p,
 	std::size_t n) noexcept {
 	std::size_t i = 0;

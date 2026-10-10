@@ -1457,8 +1457,7 @@ def check_cmake_extraction_contracts() -> None:
             "CONFLUX_BUILD_FILE_IO_SYNC": "component validation module must validate file_io_sync requirements",
         },
         "cmake/ConfluxOptions.cmake": {
-            "MODULE_INTERFACE preview support is limited to the checked": "module-interface configure must fail early on unsupported preview toolchains",
-            "GCC 15, GCC 16, and Clang 21": "module-interface toolchain guard must name the preview evidence lanes",
+            "MODULE_INTERFACE requires GCC 15+ or Clang 21+": "module-interface configure must enforce minimum compiler versions without an upper bound",
         },
         "cmake/ConfluxCompilerWorkarounds.cmake": {
             'set_source_files_properties("${source}" PROPERTIES COMPILE_OPTIONS "-O0")': "template compiler workaround must stay source-file scoped",
@@ -2834,7 +2833,15 @@ def check_install_and_dependency_contracts() -> None:
             if f"conflux_register_header_public_hpp({profile})" in text:
                 errors.append(f"{path} must not register {profile}.hpp unconditionally")
 
+    options = read("cmake/ConfluxOptions.cmake")
+    toolchain_guard = options.split('if(CONFLUX_INTERFACE_MODE STREQUAL "MODULE_INTERFACE")', 1)[1].split('set(_conflux_api_surface_input', 1)[0]
+    if "VERSION_LESS" in toolchain_guard or "VERSION_EQUAL" in toolchain_guard:
+        errors.append("module compiler requirements must not impose an upper bound or exact version")
     dependencies = read("cmake/Dependencies.cmake")
+    if 'GIT_TAG        ${CONFLUX_CATCH2_GIT_TAG}' not in dependencies:
+        errors.append("Catch2 fetch must allow an upstream branch or caller-selected revision")
+    if re.search(r"find_package\(Catch2\s+\d", dependencies + read("tests/TestHelpers.cmake")):
+        errors.append("Catch2 discovery must allow newer major versions")
     match = re.search(
         r"FetchContent_Declare\(\s*JSONTestSuite(?P<body>.*?)\)",
         dependencies,
@@ -2846,16 +2853,11 @@ def check_install_and_dependency_contracts() -> None:
         body = match.group("body")
         if "GIT_REPOSITORY https://github.com/nst/JSONTestSuite.git" not in body:
             errors.append("JSONTestSuite fetch must name the upstream repository explicitly")
-        tag = re.search(r"\bGIT_TAG\s+([^\s\)]+)", body)
-        if tag is None:
-            errors.append("JSONTestSuite fetch must pin a full commit SHA")
-        elif tag.group(1) in {"master", "main"}:
-            errors.append("JSONTestSuite fetch must not use a floating branch")
-        elif not re.fullmatch(r"[0-9a-f]{40}", tag.group(1)):
-            errors.append("JSONTestSuite fetch must pin a full commit SHA")
+        if "GIT_TAG        ${CONFLUX_JSON_TESTSUITE_GIT_TAG}" not in body:
+            errors.append("JSONTestSuite fetch must allow an upstream branch or caller-selected revision")
         shallow = re.search(r"\bGIT_SHALLOW\s+([^\s\)]+)", body)
         if shallow is None or shallow.group(1) != "FALSE":
-            errors.append("JSONTestSuite full SHA fetch must not be shallow")
+            errors.append("JSONTestSuite fetch must support caller-selected full commit revisions")
     if errors:
         fail("\n".join(errors))
 

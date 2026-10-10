@@ -1,6 +1,23 @@
-find_package(Catch2 3 REQUIRED)
 find_package(CURL QUIET)
 include(Catch)
+
+file(READ "${_CATCH_DISCOVER_TESTS_SCRIPT}" _conflux_catch_discovery)
+set(_conflux_catch_broken_args [=[    "${extra_args}"
+    "${reporter_arg}"
+    "--order decl"]=])
+string(FIND "${_conflux_catch_discovery}" "${_conflux_catch_broken_args}" _conflux_catch_broken_offset)
+if(NOT _conflux_catch_broken_offset EQUAL -1)
+    # hack: Catch2 3.16.1 discovery emits argument lists as single CLI tokens.
+    string(REPLACE "${_conflux_catch_broken_args}" [=[    ${extra_args}
+    ${reporter_arg}]=] _conflux_catch_discovery "${_conflux_catch_discovery}")
+    string(REPLACE [=[set(reporter_arg "--reporter ${reporter}")]=]
+        [=[set(reporter_arg --reporter "${reporter}")]=]
+        _conflux_catch_discovery "${_conflux_catch_discovery}")
+    set(_CATCH_DISCOVER_TESTS_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/ConfluxCatchAddTests.cmake")
+    file(WRITE "${_CATCH_DISCOVER_TESTS_SCRIPT}.in" "${_conflux_catch_discovery}")
+    configure_file("${_CATCH_DISCOVER_TESTS_SCRIPT}.in" "${_CATCH_DISCOVER_TESTS_SCRIPT}" COPYONLY)
+    file(REMOVE "${_CATCH_DISCOVER_TESTS_SCRIPT}.in")
+endif()
 
 option(CONFLUX_BUILD_LIBCURL_EXTERNAL_TESTS
        "Build libcurl-based external HTTP tests"
@@ -18,6 +35,7 @@ endfunction()
 
 function(conflux_discover_tests target)
     conflux_catch_extra_args(extra_args)
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_CATCH_DISCOVER_TESTS_SCRIPT}")
     catch_discover_tests(${target}
         ${ARGN}
         EXTRA_ARGS ${extra_args}
@@ -28,6 +46,7 @@ endfunction()
 
 function(conflux_discover_stress_tests target)
     conflux_catch_extra_args(extra_args)
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_CATCH_DISCOVER_TESTS_SCRIPT}")
     catch_discover_tests(${target}
         ${ARGN}
         EXTRA_ARGS ${extra_args}
@@ -57,6 +76,7 @@ endfunction()
 
 function(conflux_discover_db_integration_tests target)
     conflux_catch_extra_args(extra_args)
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_CATCH_DISCOVER_TESTS_SCRIPT}")
     set(env_props "")
     if(NOT CONFLUX_PG_TEST_CONNINFO STREQUAL "")
         list(APPEND env_props ENVIRONMENT "PG_TEST_CONNINFO=${CONFLUX_PG_TEST_CONNINFO}")

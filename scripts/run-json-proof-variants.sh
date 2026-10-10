@@ -84,7 +84,7 @@ run_variant() {
         clang-header)
             cmake -Wno-dev -S "$source_root" -B "$build_dir" -G Ninja \
                 -DCMAKE_BUILD_TYPE=Debug \
-                -DCMAKE_CXX_COMPILER=/usr/lib/llvm/21/bin/clang++ \
+                -DCMAKE_CXX_COMPILER=clang++ \
                 -DCMAKE_CXX_FLAGS="-stdlib=libc++ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" \
                 -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++" \
                 -DCMAKE_SHARED_LINKER_FLAGS="-stdlib=libc++" \

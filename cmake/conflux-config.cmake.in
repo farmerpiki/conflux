@@ -41,7 +41,8 @@ function(_conflux_find_external_dep token)
             REQUIRED IMPORTED_TARGET
             ${CONFLUX_EXTERNAL_DEPENDENCY_PACKAGES_${token}})
     elseif(CONFLUX_EXTERNAL_DEPENDENCY_KIND_${token} STREQUAL "FIND_PACKAGE")
-        find_dependency(${CONFLUX_EXTERNAL_DEPENDENCY_PACKAGES_${token}} REQUIRED)
+        find_dependency(${CONFLUX_EXTERNAL_DEPENDENCY_PACKAGES_${token}}
+            ${CONFLUX_EXTERNAL_DEPENDENCY_MIN_VERSION_${token}} REQUIRED)
     else()
         message(FATAL_ERROR
             "conflux package has unknown external dependency kind '${CONFLUX_EXTERNAL_DEPENDENCY_KIND_${token}}' for token '${token}'")

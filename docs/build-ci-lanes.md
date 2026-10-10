@@ -36,10 +36,11 @@ preset:
 For a normal package-oriented configure, prefer `cmake --preset core`,
 `cmake --preset json`, `cmake --preset http-api`, `cmake --preset web-server`,
 or `cmake --preset full`. For library development, use the explicit compiler
-presets below. Release support is attached to the exact compiler versions and
-CMake/Ninja versions recorded by the evidence manifest; today that means GCC
-15, GCC 16, Clang 21, and CMake 4.2+ unless a release branch proves a lower
-floor.
+presets below. Module builds accept GCC 15+ and Clang 21+, including newer
+major versions. CI uses rolling compiler packages. Release evidence records the
+exact compiler and CMake/Ninja versions tested, with CMake 4.2+ as its current
+baseline. See [the dependency inventory](#dependency-version-inventory)
+for library minimums and source revision selection.
 
 ## Correctness lane
 
@@ -320,3 +321,52 @@ dependency availability and the explicit `*_PROVIDER` setting. Pin the matching
 provider option, for example `CONFLUX_TLS_PROVIDER=OPENSSL` or
 `CONFLUX_POSTGRES_PROVIDER=LIBPQ`, when packaging requires a hard failure instead
 of AUTO fallback.
+
+## Dependency version inventory
+
+All entries allow newer versions. Minimums are shared by source discovery and
+installed package discovery through the external dependency registry. Optional
+providers are enabled only when their dependencies and feature checks succeed.
+
+| Dependency | Version requirement | Compatibility basis |
+|---|---|---|
+| CMake | 3.30+ project floor; 4.2+ release evidence baseline | module scanning and import-std integration; experimental import-std UUID follows the CMake version |
+| Ninja | no numeric constraint | CMake's module dependency support must work with the installed generator |
+| libc++ / libstdc++ | no numeric constraint | compiler, module, reflection, and SIMD feature probes |
+| liburing | 2.13+ | mandatory mixed CQE/SQE flags and `io_uring_prep_nop128`; newer runtime capabilities remain probed |
+| xxHash | 0.8.0+ | stable XXH3 API used by JSON object hashing; internal hash provider remains available |
+| libpq | 14+ | pipeline API used by the PostgreSQL component |
+| OpenSSL | 1.1.1+; HTTP/3 requires 3.5+ | TLS 1.3 ciphersuite API; existing OpenSSL QUIC provider requirement |
+| zlib | no numeric constraint | selected provider must compile with the zlib API in use |
+| libdeflate | no numeric constraint | selected provider must compile with the compression API in use |
+| zlib-ng | no numeric constraint | native zlib-ng API required by the selected provider |
+| ISA-L | no numeric constraint | selected provider must compile with the ISA-L API in use |
+| Brotli encoder / decoder | no numeric constraint | both provider packages must supply the APIs in use |
+| Zstandard | no numeric constraint | selected provider must compile with the streaming API in use |
+| nghttp2 | no numeric constraint | HTTP/2 provider must compile with the callbacks and session API in use |
+| ngtcp2 / ngtcp2_crypto_ossl / nghttp3 | no numeric constraint | experimental HTTP/3 requires all three provider packages and OpenSSL 3.5+ |
+| Argon2 | no numeric constraint | selected password provider must compile with the Argon2 API in use |
+| Catch2 | 3+ | separate compiled library and v3 test headers; newer major versions are not rejected by package lookup |
+| JSONTestSuite | upstream `master` by default | conformance corpus; resolved commit recorded in proof evidence |
+| Python / Node / protocol conformance tools | no numeric constraint | optional tooling must support the invoked scripts and command interfaces |
+
+The liburing floor follows the [2.13 public API](https://github.com/axboe/liburing/blob/liburing-2.13/src/include/liburing.h).
+XXH3 became stable in [xxHash 0.8.0](https://github.com/Cyan4973/xxHash/releases/tag/v0.8.0).
+The [libpq pipeline API](https://www.postgresql.org/docs/14/libpq-pipeline-mode.html)
+was introduced in version 14; this client-library requirement does not impose the
+same server-version floor.
+
+Clang 22 module builds use full BMIs to avoid the known
+[allocation lookup bug](https://github.com/llvm/llvm-project/issues/184957).
+This compiler workaround is limited to Clang 22; newer compilers retain their
+default BMI behavior.
+
+Developer presets select `clang++` or `g++` from PATH. CMake caches the compiler
+for an existing build tree; use `cmake --fresh --preset <preset>` after an upgrade.
+
+Fetched Catch2 follows upstream `devel` by default. `CONFLUX_CATCH2_GIT_TAG` and
+`CONFLUX_JSON_TESTSUITE_GIT_TAG` allow a caller to select another branch, tag, or
+commit when reproducing evidence. Local source overrides remain supported.
+Release proof scripts record resolved dependency commits instead of freezing the
+project's defaults. GitHub Action major references select workflow interfaces;
+they do not impose compiler or library version ceilings.

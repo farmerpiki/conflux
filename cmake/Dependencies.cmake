@@ -158,22 +158,33 @@ if(CONFLUX_BUILD_TESTS)
         FetchContent_Declare(
             Catch2
             GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-            GIT_TAG        v3.12.0
-            GIT_SHALLOW    TRUE
+            GIT_TAG        ${CONFLUX_CATCH2_GIT_TAG}
+            GIT_SHALLOW    FALSE
             OVERRIDE_FIND_PACKAGE
         )
         FetchContent_MakeAvailable(Catch2)
         FetchContent_GetProperties(Catch2 SOURCE_DIR _conflux_catch2_source_dir)
+        get_directory_property(_conflux_catch2_version DIRECTORY "${_conflux_catch2_source_dir}"
+            DEFINITION Catch2_VERSION)
+        if(_conflux_catch2_version VERSION_LESS 3)
+            message(FATAL_ERROR "conflux: tests require Catch2 3+; got ${_conflux_catch2_version}")
+        endif()
         set(CONFLUX_CATCH2_EXTRAS_DIR "${_conflux_catch2_source_dir}/extras" PARENT_SCOPE)
         message(STATUS "conflux: tests using source-built Catch2")
     endfunction()
 
     if(CONFLUX_TEST_CATCH2_PROVIDER_UPPER STREQUAL "SYSTEM")
-        find_package(Catch2 3 REQUIRED)
+        find_package(Catch2 REQUIRED)
+        if(Catch2_VERSION VERSION_LESS 3)
+            message(FATAL_ERROR "conflux: tests require Catch2 3+; got ${Catch2_VERSION}")
+        endif()
         message(STATUS "conflux: tests using system Catch2")
     elseif(CONFLUX_TEST_CATCH2_PROVIDER_UPPER STREQUAL "AUTO")
-        find_package(Catch2 3 QUIET)
+        find_package(Catch2 QUIET)
         if(Catch2_FOUND)
+            if(Catch2_VERSION VERSION_LESS 3)
+                message(FATAL_ERROR "conflux: tests require Catch2 3+; got ${Catch2_VERSION}")
+            endif()
             message(STATUS "conflux: tests using system Catch2")
         else()
             conflux_fetch_catch2()
@@ -204,7 +215,7 @@ if(CONFLUX_BUILD_TESTS)
             FetchContent_Declare(
                 JSONTestSuite
                 GIT_REPOSITORY https://github.com/nst/JSONTestSuite.git
-                GIT_TAG        1ef36fa01286573e846ac449e8683f8833c5b26a
+                GIT_TAG        ${CONFLUX_JSON_TESTSUITE_GIT_TAG}
                 GIT_SHALLOW    FALSE
             )
             FetchContent_MakeAvailable(JSONTestSuite)

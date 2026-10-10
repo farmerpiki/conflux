@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 360
     services:
       postgres:
-        image: postgres:16
+        image: postgres:latest
         env:
           POSTGRES_DB: conflux_test
           POSTGRES_HOST_AUTH_METHOD: trust

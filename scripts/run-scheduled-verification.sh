@@ -26,7 +26,7 @@ trap cleanup EXIT
     python3 --version
     clang++ --version | head -1
     clang-scan-deps --version | head -1
-    g++-16 --version | head -1
+    g++ --version | head -1
     pkg-config --modversion \
         liburing \
         openssl \

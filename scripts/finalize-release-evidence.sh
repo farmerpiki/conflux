@@ -130,7 +130,7 @@ pkg_version() {
         printf 'ram_bytes=unknown\n'
         printf 'ram_human=unknown\n'
     fi
-    compiler_version clang /usr/lib/llvm/21/bin/clang++
+    compiler_version clang clang++
     compiler_version gcc16 g++-16
     printf 'cmake_version=%s\n' "$(cmake --version | sed -n '1p')"
     printf 'ninja_version=%s\n' "$(ninja --version)"

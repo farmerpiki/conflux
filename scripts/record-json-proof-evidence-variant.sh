@@ -40,21 +40,18 @@ case "$variant" in
         compiler_bin="g++-16"
         cmake_cxx_compiler="g++-16"
         cmake_extra_flags="-DCONFLUX_USE_IMPORT_STD=OFF"
-        compiler_version_cmd="g++-16 --version | head -1"
         ;;
     clang-header)
         proof_subdir="json-proof-clang-header"
-        compiler_bin="/usr/lib/llvm/21/bin/clang++"
-        cmake_cxx_compiler="/usr/lib/llvm/21/bin/clang++"
+        compiler_bin="clang++"
+        cmake_cxx_compiler="clang++"
         cmake_extra_flags="-DCMAKE_CXX_FLAGS='-stdlib=libc++ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' -DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -DCMAKE_SHARED_LINKER_FLAGS=-stdlib=libc++ -DCONFLUX_INTERFACE_MODE=HEADER_INTERFACE"
-        compiler_version_cmd="/usr/lib/llvm/21/bin/clang++ --version | head -1"
         ;;
     gcc15)
         proof_subdir="json-proof-gcc15"
         compiler_bin="g++"
         cmake_cxx_compiler="g++"
         cmake_extra_flags="-DCONFLUX_USE_IMPORT_STD=OFF"
-        compiler_version_cmd="g++ --version | head -1"
         ;;
     *)
         printf 'record-json-proof-evidence-variant: unknown variant: %s\n' "$variant" >&2
@@ -143,7 +140,8 @@ json_testsuite_commit="$(git -C "$build_dir/_deps/jsontestsuite-src" rev-parse H
 catch2_commit="$(git -C "$build_dir/_deps/catch2-src" rev-parse HEAD)"
 node_version="$(node --version 2>/dev/null || printf 'not_available')"
 python_version="$(python3 --version 2>&1)"
-compiler_version="$(eval "$compiler_version_cmd")"
+compiler_bin="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$build_dir/CMakeCache.txt")"
+compiler_version="$("$compiler_bin" --version | head -1)"
 
 {
     printf 'json_proof=JSONTestSuite_and_differential_smoke\n'
@@ -171,7 +169,7 @@ compiler_version="$(eval "$compiler_version_cmd")"
             printf 'cmake -Wno-dev -S . -B %q -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-16 -DCONFLUX_USE_IMPORT_STD=OFF -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH -DCONFLUX_ENABLE_JSON_TESTSUITE=ON > %q 2>&1\n' \
                 "$build_dir" "$configure_log" ;;
         clang-header)
-            printf 'cmake -Wno-dev -S . -B %q -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=/usr/lib/llvm/21/bin/clang++ -DCMAKE_CXX_FLAGS=%q -DCMAKE_EXE_LINKER_FLAGS=%q -DCMAKE_SHARED_LINKER_FLAGS=%q -DCONFLUX_INTERFACE_MODE=HEADER_INTERFACE -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH -DCONFLUX_ENABLE_JSON_TESTSUITE=ON > %q 2>&1\n' \
+            printf 'cmake -Wno-dev -S . -B %q -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS=%q -DCMAKE_EXE_LINKER_FLAGS=%q -DCMAKE_SHARED_LINKER_FLAGS=%q -DCONFLUX_INTERFACE_MODE=HEADER_INTERFACE -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH -DCONFLUX_ENABLE_JSON_TESTSUITE=ON > %q 2>&1\n' \
                 "$build_dir" \
                 '-stdlib=libc++ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' \
                 '-stdlib=libc++' \

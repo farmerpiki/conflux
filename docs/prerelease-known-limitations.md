@@ -5,8 +5,9 @@ repository.
 
 - Runtime and benchmark evidence live in separate release artifacts.
 - Module and import-std support remains sensitive to the compiler, standard
-  library, and CMake import-std support. The preview support matrix is limited
-  to the checked GCC 15, GCC 16, and Clang 21 lanes with CMake 4.2+ and Ninja.
+  library, and CMake import-std support. Module builds accept GCC 15+ and
+  Clang 21+ without an upper version bound. Release evidence records the exact
+  compiler versions checked with CMake 4.2+ and Ninja.
   Optional reflection currently belongs to the GCC 16 P2996 lane; optional
   standard-SIMD targets are C++26-gated.
 - Runtime-facing components require a host that can configure and run against

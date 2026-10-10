@@ -93,6 +93,14 @@ versions may work if they happen to support the required module/header artifact
 shape, but they are opportunistic compatibility and are not release blockers
 unless they are promoted into the evidence matrix.
 
+Version constraints are minimum requirements, with no upper version bounds.
+Newer compiler and dependency versions must be allowed through feature probes,
+builds, and tests. Lower bounds must reflect required APIs, features, or versions
+whose compatibility cannot be established; raise them only with that
+justification. Record tested versions in release evidence instead of pinning
+normal builds, dependency fetches, or CI to those versions. Explicit revisions
+may be selected by callers to reproduce evidence.
+
 ## Supported compiler matrix
 
 Consumer presets are `core`, `json`, `http-api`, `web-server`, and `full`. They
@@ -101,17 +109,18 @@ FetchContent downloads off, and select only the requested stable feature set. A
 consumer preset is supported for a release only when the compiler it resolves to
 is one of that release's tested compiler families.
 
-Developer and CI presets use named compilers and the full development feature
-set because the module-first development lane uses `import std` and optional
-reflection experiments. Public consumer requirements are still per-target, as
-described in the language standard policy above, but public support is limited
-to the concrete compiler versions captured in release evidence.
+Developer and CI presets use PATH-selected compilers and the full development
+feature set because the module-first development lane uses `import std` and
+optional reflection experiments. Public consumer requirements are still
+per-target, as described in the language standard policy above, but public support is limited
+to compiler configurations validated by builds and tests. Newer versions are
+accepted without a configure-time maximum; evidence records those actually tested.
 
 | Preset family | Expected compiler for the preview | Standard library | Current role |
 |---|---|---|---|
-| `debug-clang-libcxx`, `release-clang-libcxx`, `tsan-clang-libcxx` | Clang 21 through `clang++` | libc++ | primary Clang lane; ThinLTO release coverage |
-| `debug-clang-stdcxx`, `release-clang-stdcxx`, `fuzz-clang-stdcxx` | Clang 21 through `clang++` | libstdc++ | parser/fuzz and mixed-stdlib coverage |
-| `debug-gcc-stdcxx`, `release-gcc-stdcxx` | GCC 15 through `g++` | libstdc++ | GCC 15 / `import std` lane; release LTO is intentionally disabled for this lane |
+| `debug-clang-libcxx`, `release-clang-libcxx`, `tsan-clang-libcxx` | Clang 21+ through `clang++` | libc++ | primary Clang lane; ThinLTO release coverage |
+| `debug-clang-stdcxx`, `release-clang-stdcxx`, `fuzz-clang-stdcxx` | Clang 21+ through `clang++` | libstdc++ | parser/fuzz and mixed-stdlib coverage |
+| `debug-gcc-stdcxx`, `release-gcc-stdcxx` | GCC 15+ through `g++` | libstdc++ | GCC 15 / `import std` lane; release LTO is intentionally disabled for this lane |
 | `debug-gcc16-stdcxx`, `release-gcc16-stdcxx` | GCC 16 through `g++-16` | libstdc++ | GCC 16 / `import std` lane; GCC LTO coverage |
 | `debug-p2996-gcc`, `release-p2996-gcc` | GCC 16 through `g++-16` with `-freflection` | libstdc++ | experimental JSON reflection lane |
 | `debug-p2996-clang` | local P2996 Clang through `clang++` with reflection enabled | libc++ | experimental JSON reflection compatibility lane |
@@ -198,8 +207,8 @@ experimental correctness/sanity evidence.
 `docs/release-checklist.md` is the operational checklist for collecting release
 evidence. Before v1, every release candidate should at minimum have:
 
-- full test pass on the primary Clang 21, GCC 15, and GCC 16 preset families
-  available to the maintainer;
+- full test pass on the primary Clang and GCC preset families, recording resolved
+  versions available to the maintainer;
 - ASan/UBSan or fuzz smoke coverage for parser-facing code;
 - HTTP parser/security corpus run when HTTP code changed;
 - benchmark comparison for claimed performance changes;

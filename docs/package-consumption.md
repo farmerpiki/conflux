@@ -8,9 +8,11 @@ install, and consume header and module packages as separate lanes.
 `MODULE_INTERFACE` is the primary source-consumption and development mode for
 the preview. It uses C++ module imports and remains toolchain-sensitive: use the
 checked compiler/CMake presets, and expect strict configure failures when the
-selected toolchain cannot provide the required module support. The release
-support contract is intentionally narrow: GCC 15, GCC 16, and Clang 21 with
-CMake 4.2+ and Ninja unless a release evidence manifest says otherwise.
+selected toolchain cannot provide the required module support. Module mode accepts
+GCC 15+ and Clang 21+ without a compiler upper bound.
+CMake 4.2+ and Ninja are the release evidence baseline. Newer versions are
+accepted when their required module and library features work; the release
+evidence manifest records the exact versions tested.
 
 ```cpp
 import conflux.json;

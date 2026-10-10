@@ -115,7 +115,7 @@ require_structure_guard_markers <<'EOF'
 check_cmake_extraction_contracts|package-config structure guard must verify CMake extraction contracts
 compiler workaround must keep its GCC ICE motivation|package-config structure guard must keep compiler workaround motivations
 check_install_and_dependency_contracts|package-config structure guard must verify install and dependency contracts
-JSONTestSuite fetch must pin a full commit SHA|package-config structure guard must keep JSONTestSuite pin validation
+JSONTestSuite fetch must allow an upstream branch or caller-selected revision|package-config structure guard must keep JSONTestSuite revision selection validation
 check_package_metadata_generator_contract|package-config structure guard must verify package metadata generator validation
 package metadata generator must reject component partition drift|package-config structure guard must keep package metadata partition validation
 check_build_docs_guard_contracts|package-config structure guard must verify build/docs guard contracts

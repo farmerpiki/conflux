@@ -19,8 +19,8 @@ compatibility clutter or fixes an incorrect contract.
   lanes. Older CMake versions may continue to configure opportunistically when
   the project files allow it, but they are not part of the release support
   contract until a green evidence lane is recorded for them.
-- One of the tested compiler families from the support matrix: GCC 15, GCC 16,
-  or Clang 21. Optional reflection currently requires the GCC 16 P2996 lane;
+- GCC 15+ or Clang 21+ for module builds, with no upper version bound. Optional
+  reflection currently requires the GCC 16 P2996 lane;
   optional standard-SIMD feature targets require a C++26-capable toolchain with
   the matching library feature probe.
 
@@ -179,8 +179,8 @@ setup.
 - `io_uring` and `liburing` are required for runtime-facing components.
 - Containers or seccomp policy can block runtime setup.
 - Optional protocol/storage dependencies are feature-gated.
-- Module and import-std support is toolchain-sensitive and supported only for
-  the tested GCC 15, GCC 16, and Clang 21 lanes named in release evidence;
+- Module and import-std support is toolchain-sensitive. GCC 15+ and Clang 21+
+  are accepted, and release evidence records the exact versions tested;
   optional reflection and standard-SIMD targets are C++26-gated.
 - Runtime and benchmark evidence are release artifacts, not tracked source-tree
   payloads.

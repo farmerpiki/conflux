@@ -35,21 +35,18 @@ endif()
 if(CONFLUX_INTERFACE_MODE STREQUAL "MODULE_INTERFACE")
     set(_conflux_supported_module_toolchain OFF)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-            AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "15"
-            AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "17")
+            AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "15")
         set(_conflux_supported_module_toolchain ON)
     elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-            AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "21"
-            AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "22")
+            AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "21")
         set(_conflux_supported_module_toolchain ON)
     endif()
     if(NOT _conflux_supported_module_toolchain)
         message(FATAL_ERROR
-            "conflux: MODULE_INTERFACE preview support is limited to the checked "
-            "GCC 15, GCC 16, and Clang 21 lanes; got "
+            "conflux: MODULE_INTERFACE requires GCC 15+ or Clang 21+; got "
             "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}. "
             "Use HEADER_INTERFACE for best-effort generated headers, or configure "
-            "one of the checked module presets.")
+            "a compiler meeting the module minimum requirements.")
     endif()
 endif()
 set(_conflux_api_surface_input "${CONFLUX_API_SURFACE}")
@@ -439,6 +436,8 @@ set(CONFLUX_TEST_CATCH2_PROVIDER "SYSTEM" CACHE STRING
     "Catch2 provider for tests: FETCH builds Catch2 with the active stdlib, SYSTEM uses find_package, AUTO tries SYSTEM then FETCH")
 set_property(CACHE CONFLUX_TEST_CATCH2_PROVIDER PROPERTY STRINGS FETCH SYSTEM AUTO)
 set(CONFLUX_CATCH2_SOURCE_DIR "" CACHE PATH "Path to a local Catch2 source tree for CONFLUX_TEST_CATCH2_PROVIDER=FETCH")
+set(CONFLUX_CATCH2_GIT_TAG "devel" CACHE STRING "Catch2 source branch, tag, or commit")
+set(CONFLUX_JSON_TESTSUITE_GIT_TAG "master" CACHE STRING "JSONTestSuite source branch, tag, or commit")
 option(CONFLUX_ENABLE_JSON_TESTSUITE "Build nst/JSONTestSuite conformance gate when JSONTestSuite is available" OFF)
 option(CONFLUX_ENABLE_THIRD_PARTY_TESTS
     "Register optional third-party protocol conformance tests such as h2spec and Autobahn" OFF)
