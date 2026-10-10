@@ -50,8 +50,10 @@ struct Tokenizer {
 	}
 	template<ParseMode Mode>
 	void skip_ws() {
-		if (unterminated_block_comment) {
-			return;
+		if constexpr (Mode == ParseMode::json5) {
+			if (unterminated_block_comment) {
+				return;
+			}
 		}
 		for (;;) {
 			while (pos < src.size()) {
@@ -630,18 +632,18 @@ struct TreeBuilder {
 		std::string msg) const {
 		return tok.mk_err(code, std::move(msg));
 	}
-	[[nodiscard]] std::expected<void, JsonError> skip_ws_checked() {
+	[[nodiscard]] bool skip_ws_checked() {
 		tok.template skip_ws<Mode>();
-		if (tok.unterminated_block_comment) [[unlikely]] {
-			return std::unexpected(tok.whitespace_error());
+		if constexpr (Mode == ParseMode::json5) {
+			return !tok.unterminated_block_comment;
 		}
-		return {};
+		return true;
 	}
 	// NOLINTNEXTLINE(misc-no-recursion)
 	[[nodiscard]] std::expected<std::size_t, JsonError> parse_value(
 		std::size_t depth) {
-		if (auto ok = skip_ws_checked(); !ok) {
-			return std::unexpected(std::move(ok).error());
+		if (!skip_ws_checked()) {
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos >= tok.src.size()) [[unlikely]] {
 			return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "std::unexpected end of input"));
@@ -702,8 +704,8 @@ struct TreeBuilder {
 	// NOLINTNEXTLINE(misc-no-recursion,readability-function-cognitive-complexity)
 	[[nodiscard]] std::expected<void, JsonError> skip_value(
 		std::size_t depth) {
-		if (auto ok = skip_ws_checked(); !ok) {
-			return std::unexpected(std::move(ok).error());
+		if (!skip_ws_checked()) {
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos >= tok.src.size()) [[unlikely]] {
 			return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "std::unexpected end of input"));
@@ -778,8 +780,8 @@ struct TreeBuilder {
 	[[nodiscard]] std::expected<void, JsonError> skip_array(
 		std::size_t depth) {
 		tok.adv(); // '['
-		if (auto ok = skip_ws_checked(); !ok) {
-			return std::unexpected(std::move(ok).error());
+		if (!skip_ws_checked()) {
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos < tok.src.size() && tok.src[tok.pos] == ']') {
 			tok.adv();
@@ -789,8 +791,8 @@ struct TreeBuilder {
 			if (auto child = skip_value(depth + 1); !child) [[unlikely]] {
 				return child;
 			}
-			if (auto ok = skip_ws_checked(); !ok) {
-				return std::unexpected(std::move(ok).error());
+			if (!skip_ws_checked()) {
+				return std::unexpected(tok.whitespace_error());
 			}
 			if (tok.pos >= tok.src.size()) [[unlikely]] {
 				return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in array"));
@@ -804,8 +806,8 @@ struct TreeBuilder {
 			}
 			tok.adv();
 			if constexpr (Mode == ParseMode::json5) {
-				if (auto ok = skip_ws_checked(); !ok) {
-					return std::unexpected(std::move(ok).error());
+				if (!skip_ws_checked()) {
+					return std::unexpected(tok.whitespace_error());
 				}
 				if (tok.pos < tok.src.size() && tok.src[tok.pos] == ']') {
 					tok.adv();
@@ -818,16 +820,16 @@ struct TreeBuilder {
 	[[nodiscard]] std::expected<void, JsonError> skip_object(
 		std::size_t depth) {
 		tok.adv(); // '{'
-		if (auto ok = skip_ws_checked(); !ok) {
-			return std::unexpected(std::move(ok).error());
+		if (!skip_ws_checked()) {
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos < tok.src.size() && tok.src[tok.pos] == '}') {
 			tok.adv();
 			return {};
 		}
 		while (true) {
-			if (auto ok = skip_ws_checked(); !ok) {
-				return std::unexpected(std::move(ok).error());
+			if (!skip_ws_checked()) {
+				return std::unexpected(tok.whitespace_error());
 			}
 			if (tok.pos >= tok.src.size()) [[unlikely]] {
 				return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in object"));
@@ -857,8 +859,8 @@ struct TreeBuilder {
 					return std::unexpected(mk_err(JsonIssueCode::syntax_error, "std::expected string key"));
 				}
 			}
-			if (auto ok = skip_ws_checked(); !ok) {
-				return std::unexpected(std::move(ok).error());
+			if (!skip_ws_checked()) {
+				return std::unexpected(tok.whitespace_error());
 			}
 			if (tok.pos >= tok.src.size() || tok.src[tok.pos] != ':') {
 				return std::unexpected(mk_err(JsonIssueCode::syntax_error, "std::expected ':'"));
@@ -867,8 +869,8 @@ struct TreeBuilder {
 			if (auto val = skip_value(depth + 1); !val) [[unlikely]] {
 				return val;
 			}
-			if (auto ok = skip_ws_checked(); !ok) {
-				return std::unexpected(std::move(ok).error());
+			if (!skip_ws_checked()) {
+				return std::unexpected(tok.whitespace_error());
 			}
 			if (tok.pos >= tok.src.size()) [[unlikely]] {
 				return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in object"));
@@ -882,8 +884,8 @@ struct TreeBuilder {
 			}
 			tok.adv();
 			if constexpr (Mode == ParseMode::json5) {
-				if (auto ok = skip_ws_checked(); !ok) {
-					return std::unexpected(std::move(ok).error());
+				if (!skip_ws_checked()) {
+					return std::unexpected(tok.whitespace_error());
 				}
 				if (tok.pos < tok.src.size() && tok.src[tok.pos] == '}') {
 					tok.adv();
@@ -932,8 +934,8 @@ struct TreeBuilder {
 	[[nodiscard]] std::expected<std::size_t, JsonError> parse_array(
 		std::size_t depth) {
 		tok.adv(); // '['
-		if (auto ok = skip_ws_checked(); !ok) {
-			return std::unexpected(std::move(ok).error());
+		if (!skip_ws_checked()) {
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos < tok.src.size() && tok.src[tok.pos] == ']') {
 			tok.adv();
@@ -948,8 +950,8 @@ struct TreeBuilder {
 				return std::unexpected(std::move(child).error());
 			}
 			staging.push_back(static_cast<std::uint32_t>(*child));
-			if (auto ok = skip_ws_checked(); !ok) {
-				return std::unexpected(std::move(ok).error());
+			if (!skip_ws_checked()) {
+				return std::unexpected(tok.whitespace_error());
 			}
 			if (tok.pos >= tok.src.size()) [[unlikely]] {
 				return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in array"));
@@ -964,8 +966,8 @@ struct TreeBuilder {
 			}
 			tok.adv();
 			if constexpr (Mode == ParseMode::json5) {
-				if (auto ok = skip_ws_checked(); !ok) {
-					return std::unexpected(std::move(ok).error());
+				if (!skip_ws_checked()) {
+					return std::unexpected(tok.whitespace_error());
 				}
 				if (tok.pos < tok.src.size() && tok.src[tok.pos] == ']') {
 					tok.adv();
@@ -1086,9 +1088,9 @@ struct TreeBuilder {
 		std::optional<MemberNameIndex> &seen_hash,
 		DuplicateKeyPolicy dup_policy,
 		std::size_t depth) {
-		if (auto ok = skip_ws_checked(); !ok) {
+		if (!skip_ws_checked()) {
 			staging_members.resize(members_start);
-			return std::unexpected(std::move(ok).error());
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos >= tok.src.size()) [[unlikely]] {
 			staging_members.resize(members_start);
@@ -1117,9 +1119,9 @@ struct TreeBuilder {
 				mk_err(JsonIssueCode::duplicate_member, std::format("duplicate member: {}", name_sv)));
 		}
 
-		if (auto ok = skip_ws_checked(); !ok) {
+		if (!skip_ws_checked()) {
 			staging_members.resize(members_start);
-			return std::unexpected(std::move(ok).error());
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos >= tok.src.size() || tok.src[tok.pos] != ':') {
 			staging_members.resize(members_start);
@@ -1176,9 +1178,9 @@ struct TreeBuilder {
 
 	[[nodiscard]] std::expected<ObjectMemberSeparator, JsonError> parse_object_member_separator(
 		std::size_t members_start) {
-		if (auto ok = skip_ws_checked(); !ok) {
+		if (!skip_ws_checked()) {
 			staging_members.resize(members_start);
-			return std::unexpected(std::move(ok).error());
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos >= tok.src.size()) [[unlikely]] {
 			staging_members.resize(members_start);
@@ -1194,9 +1196,9 @@ struct TreeBuilder {
 		}
 		tok.adv();
 		if constexpr (Mode == ParseMode::json5) {
-			if (auto ok = skip_ws_checked(); !ok) {
+			if (!skip_ws_checked()) {
 				staging_members.resize(members_start);
-				return std::unexpected(std::move(ok).error());
+				return std::unexpected(tok.whitespace_error());
 			}
 			if (tok.pos < tok.src.size() && tok.src[tok.pos] == '}') {
 				tok.adv();
@@ -1210,8 +1212,8 @@ struct TreeBuilder {
 	[[nodiscard]] std::expected<std::size_t, JsonError> parse_object(
 		std::size_t depth) {
 		tok.adv(); // '{'
-		if (auto ok = skip_ws_checked(); !ok) {
-			return std::unexpected(std::move(ok).error());
+		if (!skip_ws_checked()) {
+			return std::unexpected(tok.whitespace_error());
 		}
 		if (tok.pos < tok.src.size() && tok.src[tok.pos] == '}') {
 			tok.adv();
@@ -1290,8 +1292,8 @@ template<ParseMode Mode>
 		.staging = {},
 		.staging_members = {}
     };
-	if (auto ok = tb.skip_ws_checked(); !ok) {
-		return std::unexpected(std::move(ok).error());
+	if (!tb.skip_ws_checked()) {
+		return std::unexpected(tb.tok.whitespace_error());
 	}
 	if (tb.tok.pos >= store.input_view.size()) {
 		return std::unexpected(
@@ -1302,8 +1304,8 @@ template<ParseMode Mode>
 		return std::unexpected(std::move(root).error());
 	}
 	store.root_node = static_cast<std::uint32_t>(*root);
-	if (auto ok = tb.skip_ws_checked(); !ok) {
-		return std::unexpected(std::move(ok).error());
+	if (!tb.skip_ws_checked()) {
+		return std::unexpected(tb.tok.whitespace_error());
 	}
 	if (tb.tok.pos < store.input_view.size()) {
 		return std::unexpected(
@@ -1354,8 +1356,8 @@ template<ParseMode Mode>
 		.staging = {},
 		.staging_members = {}
     };
-	if (auto ok = tb.skip_ws_checked(); !ok) {
-		return std::unexpected(std::move(ok).error());
+	if (!tb.skip_ws_checked()) {
+		return std::unexpected(tb.tok.whitespace_error());
 	}
 	if (tb.tok.pos >= storage_ref.input_view.size()) {
 		return std::unexpected(
@@ -1368,8 +1370,8 @@ template<ParseMode Mode>
 	}
 	storage->root_node = static_cast<std::uint32_t>(*root);
 
-	if (auto ok = tb.skip_ws_checked(); !ok) {
-		return std::unexpected(std::move(ok).error());
+	if (!tb.skip_ws_checked()) {
+		return std::unexpected(tb.tok.whitespace_error());
 	}
 	if (tb.tok.pos < storage_ref.input_view.size()) {
 		return std::unexpected(
