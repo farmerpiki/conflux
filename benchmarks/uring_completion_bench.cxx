@@ -40,23 +40,6 @@ struct LargeCapture {
 	}
 };
 
-void run_warmup(
-	std::size_t warmup) {
-	if (warmup == 0) {
-		return;
-	}
-	conflux::uring::CompletionTable completions{64};
-	std::uint64_t sink = 0;
-	for (std::size_t i = 0; i < warmup; ++i) {
-		auto [slot, gen] = completions.reserve(
-			[&sink](conflux::uring::IoResult r) noexcept { sink += static_cast<std::uint64_t>(r.res); });
-		completions.dispatch(slot, gen, 1, conflux::uring::CqeFlags{});
-	}
-	if (sink == 0) {
-		std::println(std::cerr, "unexpected zero warmup sink");
-	}
-}
-
 BenchStats bench_small_callback(
 	BenchSamplePlan const &plan) {
 	conflux::uring::CompletionTable completions{64};
@@ -68,7 +51,7 @@ BenchStats bench_small_callback(
 			completions.dispatch(slot, gen, 1, conflux::uring::CqeFlags{});
 		},
 		plan);
-	if (sink != plan.iterations) {
+	if (sink != plan.iterations + plan.warmup_iterations) {
 		std::println(std::cerr, "bad small sink: {}", sink);
 		std::exit(1);
 	}
@@ -87,7 +70,7 @@ BenchStats bench_shared_callback(
 			completions.dispatch(slot, gen, 1, conflux::uring::CqeFlags{});
 		},
 		plan);
-	if (*sink != plan.iterations) {
+	if (*sink != plan.iterations + plan.warmup_iterations) {
 		std::println(std::cerr, "bad shared sink: {}", *sink);
 		std::exit(1);
 	}
@@ -143,7 +126,7 @@ BenchStats bench_multishot_dispatch_depth(
 			}
 		},
 		plan);
-	std::size_t const ops = plan.iterations * depth;
+	std::size_t const ops = (plan.iterations + plan.warmup_iterations) * depth;
 	if (sink != ops) {
 		std::println(std::cerr, "bad multishot sink depth {}: {} != {}", depth, sink, ops);
 		std::exit(1);
@@ -151,8 +134,14 @@ BenchStats bench_multishot_dispatch_depth(
 	auto _ = completions.cancel_all();
 	stats.config = dc.config;
 	stats.variant = dc.variant;
-	stats.iterations = ops;
+	stats.iterations *= depth;
 	stats.ns_per_iter /= static_cast<double>(depth);
+	stats.best_ns_per_iter /= static_cast<double>(depth);
+	stats.p10_ns_per_iter /= static_cast<double>(depth);
+	stats.p50_ns_per_iter /= static_cast<double>(depth);
+	stats.p99_ns_per_iter /= static_cast<double>(depth);
+	stats.batch *= depth;
+	stats.warmup_iterations *= depth;
 	return stats;
 }
 
@@ -168,15 +157,22 @@ int main(
 
 	auto const cfg = bench_parse_args(std::span{argv, static_cast<std::size_t>(argc)});
 	auto const plan = bench_sample_plan(cfg, 200000, 20000);
-	run_warmup(plan.warmup_iterations);
 
 	std::vector<BenchStats> stats;
 	stats.reserve(3 + kDepthCases.size());
-	stats.push_back(bench_small_callback(plan));
-	stats.push_back(bench_shared_callback(plan));
-	stats.push_back(bench_large_callback(plan));
+	if (bench_matches_filter(cfg, "small_callback"sv)) {
+		stats.push_back(bench_small_callback(plan));
+	}
+	if (bench_matches_filter(cfg, "shared_callback"sv)) {
+		stats.push_back(bench_shared_callback(plan));
+	}
+	if (bench_matches_filter(cfg, "large_callback"sv)) {
+		stats.push_back(bench_large_callback(plan));
+	}
 	for (auto dc: kDepthCases) {
-		stats.push_back(bench_multishot_dispatch_depth(plan, dc));
+		if (bench_matches_filter(cfg, dc.variant)) {
+			stats.push_back(bench_multishot_dispatch_depth(plan, dc));
+		}
 	}
 	for (std::size_t i = 0; i < stats.size(); ++i) {
 		bench_print(stats[i], cfg.json_out, i == 0);

@@ -55,6 +55,12 @@ BenchStats run_depth_variant(
 	stats.variant = variant;
 	stats.iterations *= cfg.depth;
 	stats.ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.best_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p10_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p50_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p99_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.batch *= cfg.depth;
+	stats.warmup_iterations *= cfg.depth;
 	return stats;
 }
 
@@ -211,14 +217,20 @@ int main(
 		R"({"name":"kernel_state_synthetic","parser":"standard","configs":[{"name":"depth_1","extra":{"depth":1,"label":"micro/user-space"},"target_ms":500,"max_iterations":1000000,"calibration_iterations":8,"args":["--depth","1","--config-name","depth_1","--iterations","0","--warmup","0"]},{"name":"depth_8","extra":{"depth":8,"label":"micro/user-space"},"target_ms":500,"max_iterations":1000000,"calibration_iterations":8,"args":["--depth","8","--config-name","depth_8","--iterations","0","--warmup","0"]},{"name":"depth_32","extra":{"depth":32,"label":"micro/user-space"},"target_ms":500,"max_iterations":500000,"calibration_iterations":8,"args":["--depth","32","--config-name","depth_32","--iterations","0","--warmup","0"]},{"name":"depth_128","extra":{"depth":128,"label":"micro/user-space"},"target_ms":500,"max_iterations":200000,"calibration_iterations":4,"args":["--depth","128","--config-name","depth_128","--iterations","0","--warmup","0"]},{"name":"depth_512","extra":{"depth":512,"label":"micro/user-space"},"target_ms":500,"max_iterations":100000,"calibration_iterations":4,"args":["--depth","512","--config-name","depth_512","--iterations","0","--warmup","0"]}]})");
 
 	auto const cfg = parse_args(std::span{argv, static_cast<std::size_t>(argc)});
-	BenchStats stats[] = {
-		bench_direct_slot_lease(cfg),
-		bench_direct_slot_close_lifecycle(cfg),
-		bench_deferred_close_queue(cfg),
-		bench_generation_advance_alive(cfg),
-		bench_generation_stale_reject(cfg),
-		bench_completion_dispatch_depth(cfg),
+	std::vector<BenchStats> stats;
+	constexpr std::array cases{
+		std::pair{    "direct_slot_lease_empty"sv,           &bench_direct_slot_lease},
+		std::pair{"direct_slot_close_lifecycle"sv, &bench_direct_slot_close_lifecycle},
+		std::pair{       "deferred_close_queue"sv,        &bench_deferred_close_queue},
+		std::pair{   "generation_advance_alive"sv,    &bench_generation_advance_alive},
+		std::pair{    "generation_stale_reject"sv,     &bench_generation_stale_reject},
+		std::pair{  "completion_dispatch_depth"sv,   &bench_completion_dispatch_depth},
 	};
+	for (auto const &[name, run]: cases) {
+		if (bench_matches_filter(cfg.bench, name)) {
+			stats.push_back(run(cfg));
+		}
+	}
 	for (std::size_t i = 0; i < std::size(stats); ++i) {
 		bench_print(stats[i], cfg.json_out, i == 0);
 	}

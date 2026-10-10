@@ -82,6 +82,11 @@ BenchStats bench_nop_submit_cqe(
 	stats.variant = "nop_submit_cqe"sv;
 	stats.iterations *= cfg.depth;
 	stats.ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.best_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p10_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p50_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p99_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.warmup_iterations *= cfg.depth;
 	stats.batch *= cfg.depth;
 	return stats;
 }
@@ -120,6 +125,11 @@ BenchStats bench_timeout_remove_miss(
 	stats.variant = "timeout_remove_miss"sv;
 	stats.iterations *= cfg.depth;
 	stats.ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.best_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p10_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p50_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.p99_ns_per_iter /= static_cast<double>(cfg.depth);
+	stats.warmup_iterations *= cfg.depth;
 	stats.batch *= cfg.depth;
 	return stats;
 }
@@ -143,10 +153,13 @@ int main(
 
 	try {
 		conflux::uring::CompletionTable completions{cfg.depth * 2U};
-		BenchStats stats[]{
-			bench_nop_submit_cqe(ring, cfg),
-			bench_timeout_remove_miss(ring, completions, cfg),
-		};
+		std::vector<BenchStats> stats;
+		if (bench_matches_filter(cfg.bench, "nop_submit_cqe"sv)) {
+			stats.push_back(bench_nop_submit_cqe(ring, cfg));
+		}
+		if (bench_matches_filter(cfg.bench, "timeout_remove_miss"sv)) {
+			stats.push_back(bench_timeout_remove_miss(ring, completions, cfg));
+		}
 		for (std::size_t i = 0; i < std::size(stats); ++i) {
 			bench_print(stats[i], cfg.json_out, i == 0);
 		}

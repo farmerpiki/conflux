@@ -1,7 +1,7 @@
 #include <liburing.h>
 
 import std;
-import conflux.small_function;
+import conflux.detail.generated.small_function;
 import conflux.types;
 import conflux.work;
 import conflux.work.carrier.coro;
@@ -44,6 +44,7 @@ struct Stats {
 	double ns_per_iter{};
 	double min_ns{};
 	double p10_ns{};
+	double p99_ns{};
 	double mad_ns{};
 	std::size_t sample_count{};
 	std::size_t batch{};
@@ -172,6 +173,7 @@ Stats measure_case(
 		.ns_per_iter = med_ns,
 		.min_ns = min_ns,
 		.p10_ns = p10_ns,
+		.p99_ns = times[bench_ceil_div(99 * (n - 1), 100)],
 		.mad_ns = mad_ns,
 		.sample_count = plan.samples,
 		.batch = plan.batch,
@@ -183,13 +185,14 @@ void print_header(
 	Config::Format format) {
 	if (format == Config::Format::table) {
 		std::println(
-			"{:48} {:>12} {:>10} {:>10} {:>10} {:>10} {:>10}",
+			"{:48} {:>12} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
 			"Benchmark",
 			"Iterations",
 			"Warmup",
 			"med ns",
 			"min ns",
 			"p10 ns",
+			"p99 ns",
 			"mad ns");
 	}
 }
@@ -198,19 +201,20 @@ void print_stats(
 	Config::Format format) {
 	if (format == Config::Format::table) {
 		std::println(
-			"{:48} {:>12} {:>10} {:>10.1f} {:>10.1f} {:>10.1f} {:>10.1f}",
+			"{:48} {:>12} {:>10} {:>10.1f} {:>10.1f} {:>10.1f} {:>10.1f} {:>10.1f}",
 			stats.name,
 			stats.iterations,
 			stats.warmup_iterations,
 			stats.ns_per_iter,
 			stats.min_ns,
 			stats.p10_ns,
+			stats.p99_ns,
 			stats.mad_ns);
 	} else {
 		std::println(
 			"{{\"config\":\"\",\"variant\":\"{}\",\"iterations\":{},\"warmup_iterations\":{},\"total_ns\":{},"
 			"\"ns_per_iter\":{:.2f},\"min\":{:."
-			"2f},\"p10\":{:.2f},\"mad\":{:.2f},\"sample_count\":{},\"batch\":{},\"timer_sample_ns\":{},"
+			"2f},\"p10\":{:.2f},\"p99\":{:.2f},\"mad\":{:.2f},\"sample_count\":{},\"batch\":{},\"timer_sample_ns\":{},"
 			"\"timer_overhead_pct\":{:.4f}}}",
 			stats.name,
 			stats.iterations,
@@ -219,6 +223,7 @@ void print_stats(
 			stats.ns_per_iter,
 			stats.min_ns,
 			stats.p10_ns,
+			stats.p99_ns,
 			stats.mad_ns,
 			stats.sample_count,
 			stats.batch,

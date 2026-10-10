@@ -534,6 +534,11 @@ struct ClientStats {
 	std::size_t iterations{};
 	std::uint64_t total_ns{};
 	double ns_per_iter{};
+	double best_ns_per_iter{};
+	double p10_ns_per_iter{};
+	double p50_ns_per_iter{};
+	double p99_ns_per_iter{};
+	std::size_t warmup_iterations{};
 	double ops_per_second{};
 	double request_bytes_per_iter{};
 	double response_bytes_per_iter{};
@@ -565,7 +570,9 @@ void print_stats(
 			":.2f},\"request_bytes_per_iter\":{:.2f},\"response_bytes_per_iter\":{:.2f},\"response_body_bytes_per_"
 			"iter\":{:.2f},\"allocations_per_iter\":{:.4f},\"allocated_bytes_per_iter\":{:.2f},\"dns_ns_per_iter\":{:."
 			"2f},\"connect_ns_per_iter\":{:.2f},\"ttfb_ns_per_iter\":{:.2f},\"body_ns_per_iter\":{:.2f},"
-			"\"sample_count\":{},\"batch\":{},\"timer_sample_ns\":{},\"timer_overhead_pct\":{:.4f}}}",
+			"\"best_ns_per_iter\":{:.2f},\"p10_ns_per_iter\":{:.2f},\"p50_ns_per_iter\":{:.2f},"
+			"\"p99_ns_per_iter\":{:.2f},\"warmup_iterations\":{},\"sample_count\":{},\"batch\":{},\"timer_sample_ns\":{"
+			"},\"timer_overhead_pct\":{:.4f}}}",
 			s.config,
 			s.variant,
 			s.kind,
@@ -581,6 +588,11 @@ void print_stats(
 			s.connect_ns_per_iter,
 			s.ttfb_ns_per_iter,
 			s.body_ns_per_iter,
+			s.best_ns_per_iter,
+			s.p10_ns_per_iter,
+			s.p50_ns_per_iter,
+			s.p99_ns_per_iter,
+			s.warmup_iterations,
 			s.sample_count,
 			s.batch,
 			s.timer_sample_ns,
@@ -668,6 +680,7 @@ struct BenchCase {
 			std::uint64_t response_bytes{};
 			std::uint64_t response_body_bytes{};
 			std::uint64_t total_ns{};
+			std::vector<double> samples(plan.samples);
 			{
 				ScopedAllocationCounting counting;
 				for (std::size_t i = 0; i < plan.samples; ++i) {
@@ -677,9 +690,12 @@ struct BenchCase {
 						request_bytes += wire->size();
 						g_sink.fetch_add(wire->size(), std::memory_order_relaxed);
 					}
-					total_ns += bench_now_ns() - start;
+					auto const elapsed = bench_now_ns() - start;
+					total_ns += elapsed;
+					samples[i] = static_cast<double>(elapsed) / static_cast<double>(plan.batch);
 				}
 			}
+			std::ranges::sort(samples);
 			return ClientStats{
 				.config = std::string{config},
 				.variant = variant,
@@ -687,6 +703,11 @@ struct BenchCase {
 				.iterations = plan.iterations,
 				.total_ns = total_ns,
 				.ns_per_iter = per_iter(total_ns, plan.iterations),
+				.best_ns_per_iter = samples.front(),
+				.p10_ns_per_iter = samples[bench_ceil_div(10 * (samples.size() - 1), 100)],
+				.p50_ns_per_iter = samples[samples.size() / 2],
+				.p99_ns_per_iter = samples[bench_ceil_div(99 * (samples.size() - 1), 100)],
+				.warmup_iterations = warmup,
 				.ops_per_second =
 					total_ns == 0 ? 0.0 : static_cast<double>(plan.iterations) * 1e9 / static_cast<double>(total_ns),
 				.request_bytes_per_iter = per_iter(request_bytes, plan.iterations),
@@ -716,7 +737,7 @@ struct BenchCase {
 		append_decimal(out, content_length);
 		out += "\r\n";
 	}
-	out += "\r\n";
+	out.resize(out.size() - 2);
 	return out;
 }
 
@@ -748,6 +769,7 @@ struct BenchCase {
 			BenchSamplePlan const plan = bench_sample_plan(iterations, 0, args.samples, args.batch);
 			std::uint64_t response_bytes{};
 			std::uint64_t total_ns{};
+			std::vector<double> samples(plan.samples);
 			{
 				ScopedAllocationCounting counting;
 				for (std::size_t i = 0; i < plan.samples; ++i) {
@@ -762,9 +784,12 @@ struct BenchCase {
 							parsed->headers.size() + parsed->set_cookies.size(),
 							std::memory_order_relaxed);
 					}
-					total_ns += bench_now_ns() - start;
+					auto const elapsed = bench_now_ns() - start;
+					total_ns += elapsed;
+					samples[i] = static_cast<double>(elapsed) / static_cast<double>(plan.batch);
 				}
 			}
+			std::ranges::sort(samples);
 			return ClientStats{
 				.config = std::string{config},
 				.variant = variant,
@@ -772,6 +797,11 @@ struct BenchCase {
 				.iterations = plan.iterations,
 				.total_ns = total_ns,
 				.ns_per_iter = per_iter(total_ns, plan.iterations),
+				.best_ns_per_iter = samples.front(),
+				.p10_ns_per_iter = samples[bench_ceil_div(10 * (samples.size() - 1), 100)],
+				.p50_ns_per_iter = samples[samples.size() / 2],
+				.p99_ns_per_iter = samples[bench_ceil_div(99 * (samples.size() - 1), 100)],
+				.warmup_iterations = warmup,
 				.ops_per_second =
 					total_ns == 0 ? 0.0 : static_cast<double>(plan.iterations) * 1e9 / static_cast<double>(total_ns),
 				.response_bytes_per_iter = per_iter(response_bytes, plan.iterations),
@@ -854,6 +884,7 @@ struct BenchCase {
 			std::uint64_t ttfb_ns{};
 			std::uint64_t body_ns{};
 			std::uint64_t total_ns{};
+			std::vector<double> samples(plan.samples);
 			{
 				ScopedAllocationCounting counting;
 				for (std::size_t i = 0; i < plan.samples; ++i) {
@@ -874,12 +905,15 @@ struct BenchCase {
 							result->body.size() + static_cast<std::size_t>(result->head.status),
 							std::memory_order_relaxed);
 					}
-					total_ns += bench_now_ns() - start;
+					auto const elapsed = bench_now_ns() - start;
+					total_ns += elapsed;
+					samples[i] = static_cast<double>(elapsed) / static_cast<double>(plan.batch);
 				}
 			}
 			if (server.errors() != 0) {
 				throw std::runtime_error{std::format("loopback server observed {} errors", server.errors())};
 			}
+			std::ranges::sort(samples);
 			return ClientStats{
 				.config = std::string{config},
 				.variant = scenario.variant,
@@ -887,6 +921,11 @@ struct BenchCase {
 				.iterations = plan.iterations,
 				.total_ns = total_ns,
 				.ns_per_iter = per_iter(total_ns, plan.iterations),
+				.best_ns_per_iter = samples.front(),
+				.p10_ns_per_iter = samples[bench_ceil_div(10 * (samples.size() - 1), 100)],
+				.p50_ns_per_iter = samples[samples.size() / 2],
+				.p99_ns_per_iter = samples[bench_ceil_div(99 * (samples.size() - 1), 100)],
+				.warmup_iterations = warmup,
 				.ops_per_second =
 					total_ns == 0 ? 0.0 : static_cast<double>(plan.iterations) * 1e9 / static_cast<double>(total_ns),
 				.request_bytes_per_iter = per_iter(request_bytes, plan.iterations),

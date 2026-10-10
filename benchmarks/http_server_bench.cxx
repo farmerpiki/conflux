@@ -504,7 +504,9 @@ void print_variant(
 			auto const ns_per_op = s.ns_per_iter / static_cast<double>(ops_per_iter);
 			std::println(
 				"{{\"config\":\"{}\",\"variant\":\"{}\",\"iterations\":{},\"total_ns\":{},\"ns_per_iter\":{:.2f},\"ops_"
-				"per_iter\":{},\"total_ops\":{},\"ns_per_op\":{:.2f},\"sample_count\":{},\"batch\":{},"
+				"per_iter\":{},\"total_ops\":{},\"ns_per_op\":{:.2f},"
+				"\"best_ns_per_iter\":{:.2f},\"p10_ns_per_iter\":{:.2f},\"p50_ns_per_iter\":{:.2f},"
+				"\"p99_ns_per_iter\":{:.2f},\"warmup_iterations\":{},\"sample_count\":{},\"batch\":{},"
 				"\"timer_sample_ns\":{},\"timer_overhead_pct\":{:.4f}}}",
 				s.config,
 				s.variant,
@@ -514,6 +516,11 @@ void print_variant(
 				ops_per_iter,
 				total_ops,
 				ns_per_op,
+				s.best_ns_per_iter,
+				s.p10_ns_per_iter,
+				s.p50_ns_per_iter,
+				s.p99_ns_per_iter,
+				s.warmup_iterations,
 				s.sample_count,
 				s.batch,
 				s.timer_sample_ns,
@@ -521,12 +528,19 @@ void print_variant(
 		} else {
 			std::println(
 				"{{\"config\":\"{}\",\"variant\":\"{}\",\"iterations\":{},\"total_ns\":{},\"ns_per_iter\":{:.2f},"
-				"\"sample_count\":{},\"batch\":{},\"timer_sample_ns\":{},\"timer_overhead_pct\":{:.4f}}}",
+				"\"best_ns_per_iter\":{:.2f},\"p10_ns_per_iter\":{:.2f},\"p50_ns_per_iter\":{:.2f},"
+				"\"p99_ns_per_iter\":{:.2f},\"warmup_iterations\":{},\"sample_count\":{},\"batch\":{},"
+				"\"timer_sample_ns\":{},\"timer_overhead_pct\":{:.4f}}}",
 				s.config,
 				s.variant,
 				s.iterations,
 				s.total_ns,
 				s.ns_per_iter,
+				s.best_ns_per_iter,
+				s.p10_ns_per_iter,
+				s.p50_ns_per_iter,
+				s.p99_ns_per_iter,
+				s.warmup_iterations,
 				s.sample_count,
 				s.batch,
 				s.timer_sample_ns,

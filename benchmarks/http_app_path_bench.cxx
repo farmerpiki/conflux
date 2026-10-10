@@ -614,6 +614,7 @@ void apply_phase(
 	return conflux::http::RequestView{
 		parsed.method,
 		path,
+		target.query,
 		parsed.version,
 		"127.0.0.1"sv,
 		false,
@@ -623,7 +624,8 @@ void apply_phase(
 		form,
 		cookies,
 		files,
-		body};
+		body,
+		parsed.target.find('?') != std::string_view::npos};
 }
 
 [[nodiscard]] std::size_t run_one(

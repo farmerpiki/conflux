@@ -223,7 +223,13 @@ WorkPoolBenchStats bench_single_thread(
 	std::uint64_t const elapsed = bench_now_ns() - t0;
 	double const ns_pi = static_cast<double>(elapsed) / static_cast<double>(iters);
 	return {
-		{cfg_name, single_thread_variant(mode), iters, elapsed, ns_pi, 1e9 / ns_pi},
+		{.config = cfg_name,
+		 .variant = single_thread_variant(mode),
+		 .iterations = iters,
+		 .warmup_iterations = warmup,
+		 .total_ns = elapsed,
+		 .ns_per_iter = ns_pi,
+		 .throughput = 1e9 / ns_pi},
 		pool.queue_stats()
     };
 }
@@ -263,7 +269,13 @@ WorkPoolBenchStats bench_contended(
 	std::size_t const total_iters = per_thread * threads;
 	double const ns_pi = static_cast<double>(elapsed) / static_cast<double>(total_iters);
 	return {
-		{cfg_name, contended_variant(mode), total_iters, elapsed, ns_pi, 1e9 / ns_pi},
+		{.config = cfg_name,
+		 .variant = contended_variant(mode),
+		 .iterations = total_iters,
+		 .warmup_iterations = (warmup / threads + 1) * threads,
+		 .total_ns = elapsed,
+		 .ns_per_iter = ns_pi,
+		 .throughput = 1e9 / ns_pi},
 		pool.queue_stats()
     };
 }
@@ -394,7 +406,13 @@ WorkPoolBenchStats bench_external_burst(
 	std::size_t const total_iters = per_thread * threads;
 	double const ns_pi = static_cast<double>(elapsed) / static_cast<double>(total_iters);
 	return {
-		{cfg_name, external_burst_variant(mode), total_iters, elapsed, ns_pi, 1e9 / ns_pi},
+		{.config = cfg_name,
+		 .variant = external_burst_variant(mode),
+		 .iterations = total_iters,
+		 .warmup_iterations = (warmup / threads + 1) * threads,
+		 .total_ns = elapsed,
+		 .ns_per_iter = ns_pi,
+		 .throughput = 1e9 / ns_pi},
 		pool.queue_stats()
     };
 }
@@ -435,7 +453,13 @@ WorkPoolBenchStats bench_local_fanout(
 	std::uint64_t const elapsed = bench_now_ns() - t0;
 	double const ns_pi = static_cast<double>(elapsed) / static_cast<double>(iters);
 	return {
-		{cfg_name, local_fanout_variant(mode), iters, elapsed, ns_pi, 1e9 / ns_pi},
+		{.config = cfg_name,
+		 .variant = local_fanout_variant(mode),
+		 .iterations = iters,
+		 .warmup_iterations = warmup + 1,
+		 .total_ns = elapsed,
+		 .ns_per_iter = ns_pi,
+		 .throughput = 1e9 / ns_pi},
 		pool.queue_stats()
     };
 }
@@ -485,7 +509,13 @@ WorkPoolBenchStats bench_local_backlog_redistribution(
 	std::uint64_t const elapsed = bench_now_ns() - t0;
 	double const ns_pi = static_cast<double>(elapsed) / static_cast<double>(iters);
 	return {
-		{cfg_name, local_backlog_redistribution_variant(mode), iters, elapsed, ns_pi, 1e9 / ns_pi},
+		{.config = cfg_name,
+		 .variant = local_backlog_redistribution_variant(mode),
+		 .iterations = iters,
+		 .warmup_iterations = warmup + 1,
+		 .total_ns = elapsed,
+		 .ns_per_iter = ns_pi,
+		 .throughput = 1e9 / ns_pi},
 		pool.queue_stats(),
 		fairness
     };

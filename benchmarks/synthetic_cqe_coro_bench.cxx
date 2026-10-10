@@ -134,6 +134,12 @@ void scale_stats_to_operations(
 	stats.iterations *= operations_per_iteration;
 	stats.batch *= operations_per_iteration;
 	stats.ns_per_iter /= static_cast<double>(operations_per_iteration);
+	stats.best_ns_per_iter /= static_cast<double>(operations_per_iteration);
+	stats.p10_ns_per_iter /= static_cast<double>(operations_per_iteration);
+	stats.p50_ns_per_iter /= static_cast<double>(operations_per_iteration);
+	stats.p99_ns_per_iter /= static_cast<double>(operations_per_iteration);
+	stats.batch *= operations_per_iteration;
+	stats.warmup_iterations *= operations_per_iteration;
 }
 
 BenchStats bench_ready_task_join(
@@ -343,17 +349,32 @@ int main(
 
 	std::vector<BenchStats> stats;
 	stats.reserve(4 + kDepthCases.size() + (kLoopCases.size() * 2));
-	stats.push_back(bench_ready_task_join(cfg));
-	stats.push_back(bench_synthetic_cqe_task(cfg));
+	if (bench_matches_filter(cfg, "ready_task_join"sv)) {
+		stats.push_back(bench_ready_task_join(cfg));
+	}
+	if (bench_matches_filter(cfg, "synthetic_cqe_task"sv)) {
+		stats.push_back(bench_synthetic_cqe_task(cfg));
+	}
 	for (auto dc: kDepthCases) {
-		stats.push_back(bench_await_synthetic_cqes(cfg, dc));
+		if (bench_matches_filter(cfg, std::format("await_synthetic_cqes/{}", dc.config))) {
+			stats.push_back(bench_await_synthetic_cqes(cfg, dc));
+		}
 	}
 	for (auto lc: kLoopCases) {
-		stats.push_back(bench_synthetic_io_loop(cfg, lc, SyntheticIoKind::file_read, "synthetic_file_read_loop"sv));
-		stats.push_back(bench_synthetic_io_loop(cfg, lc, SyntheticIoKind::socket_send, "synthetic_socket_send_loop"sv));
+		if (bench_matches_filter(cfg, std::format("synthetic_file_read_loop/{}", lc.config))) {
+			stats.push_back(bench_synthetic_io_loop(cfg, lc, SyntheticIoKind::file_read, "synthetic_file_read_loop"sv));
+		}
+		if (bench_matches_filter(cfg, std::format("synthetic_socket_send_loop/{}", lc.config))) {
+			stats.push_back(
+				bench_synthetic_io_loop(cfg, lc, SyntheticIoKind::socket_send, "synthetic_socket_send_loop"sv));
+		}
 	}
-	stats.push_back(bench_cancel_before_completion(cfg));
-	stats.push_back(bench_cancel_after_synthetic_cqe(cfg));
+	if (bench_matches_filter(cfg, "cancel_before_completion"sv)) {
+		stats.push_back(bench_cancel_before_completion(cfg));
+	}
+	if (bench_matches_filter(cfg, "cancel_after_synthetic_cqe"sv)) {
+		stats.push_back(bench_cancel_after_synthetic_cqe(cfg));
+	}
 	for (std::size_t i = 0; i < stats.size(); ++i) {
 		bench_print(stats[i], cfg.json_out, i == 0);
 	}
