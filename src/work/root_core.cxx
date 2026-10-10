@@ -1345,7 +1345,7 @@ public:
 template<work_value T, bool EnableCancellation>
 [[nodiscard]] std::shared_ptr<ControlBlockInterface<T>> make_control_block_shared() {
 	using model_t = ControlBlockModel<T, EnableCancellation>;
-	auto model = std::shared_ptr<model_t>{new model_t()};
+	auto model = std::make_shared<model_t>();
 	return std::shared_ptr<ControlBlockInterface<T>>{std::move(model)};
 }
 [[nodiscard]] inline std::pmr::memory_resource &task_coroutine_frame_resource() noexcept {

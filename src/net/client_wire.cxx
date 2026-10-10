@@ -165,21 +165,22 @@ struct EffectiveRequestHeader {
 			out.push_back(EffectiveRequestHeader{.name = k, .value = v, .default_header = true});
 		}
 	}
+	auto const default_entries = std::span{out};
 	for (auto const &[k, v]: headers) {
 		if (!serializable_request_header(k)) {
 			continue;
 		}
-		auto match = std::ranges::find_if(out, [&](EffectiveRequestHeader const &candidate) {
+		auto match = std::ranges::find_if(default_entries, [&](EffectiveRequestHeader const &candidate) {
 			return candidate.emit && candidate.default_header && ascii_iequals(candidate.name, k);
 		});
-		if (match == out.end()) {
+		if (match == default_entries.end()) {
 			out.push_back(EffectiveRequestHeader{.name = k, .value = v});
 			continue;
 		}
 		match->value = v;
 		match->default_header = false;
 		auto const first_name = match->name;
-		for (auto it = std::next(match); it != out.end(); ++it) {
+		for (auto it = std::next(match); it != default_entries.end(); ++it) {
 			if (it->default_header && ascii_iequals(it->name, first_name)) {
 				it->emit = false;
 			}

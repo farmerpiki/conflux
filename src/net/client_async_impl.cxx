@@ -444,8 +444,8 @@ wroot::Task<TcpStream> staggered_parallel_connect(
 		co_return co_await connect_address_family(ring, endpoints, copts, first_family, deadline);
 	}
 	namespace race = conflux::work::race;
-	auto [ready_task, ready_source] = wroot::make_task_source<bool>(wroot::SubmitOptions{.enable_cancellation = true});
-	auto ready = std::make_shared<wroot::TaskSource<bool>>(std::move(ready_source));
+	auto ready_state = wroot::make_task_source<bool>(wroot::SubmitOptions{.enable_cancellation = true});
+	auto ready = std::make_shared<wroot::TaskSource<bool>>(std::move(ready_state.second));
 	auto _ = ready->install_cancel_hook([weak = std::weak_ptr{ready}](wroot::CancelReason reason) noexcept {
 		if (auto source = weak.lock()) {
 			auto _ = source->try_set_cancelled(reason);
@@ -455,7 +455,7 @@ wroot::Task<TcpStream> staggered_parallel_connect(
 		race::race_options{.winner = race::winner_policy::first_success},
 		race::candidate(connect_address_family(ring, endpoints, copts, first_family, deadline, ready)),
 		race::candidate(
-			connect_fallback_family(ring, endpoints, copts, other_family, deadline, std::move(ready_task))));
+			connect_fallback_family(ring, endpoints, copts, other_family, deadline, std::move(ready_state.first))));
 	co_return std::move(result.outcome).value();
 }
 

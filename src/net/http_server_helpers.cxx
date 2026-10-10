@@ -13,6 +13,8 @@ import conflux.net.http.response;
 import conflux.net.http.json_string;
 import conflux.utils;
 
+using namespace std::string_view_literals;
+
 namespace conflux::http {
 
 export [[nodiscard]] conflux::http::Response make_rejection_response(
@@ -105,12 +107,12 @@ export std::string format_response(
 				   "Sec-WebSocket-Accept: ")
 			+ accept.size()
 			+ 4);
-		out += "HTTP/1.1 101 Switching Protocols\r\n";
-		out += "Upgrade: websocket\r\n";
-		out += "Connection: Upgrade\r\n";
-		out += "Sec-WebSocket-Accept: ";
+		append_sv(out, "HTTP/1.1 101 Switching Protocols\r\n"sv);
+		append_sv(out, "Upgrade: websocket\r\n"sv);
+		append_sv(out, "Connection: Upgrade\r\n"sv);
+		append_sv(out, "Sec-WebSocket-Accept: "sv);
 		out += accept;
-		out += "\r\n";
+		append_sv(out, "\r\n"sv);
 		auto const connection = r.headers.header_value("connection");
 		bool const repeated_connection = r.headers.header_count("connection") > 1;
 		for (auto const &[name, value]: r.headers) {
@@ -124,19 +126,19 @@ export std::string format_response(
 				continue;
 			}
 			out += name;
-			out += ": ";
+			append_sv(out, ": "sv);
 			out += value;
-			out += "\r\n";
+			append_sv(out, "\r\n"sv);
 		}
 		for (auto const &cookie: r.set_cookies) {
 			if (!is_valid_header_value(cookie)) {
 				continue;
 			}
-			out += "Set-Cookie: ";
+			append_sv(out, "Set-Cookie: "sv);
 			out += cookie;
-			out += "\r\n";
+			append_sv(out, "\r\n"sv);
 		}
-		out += "\r\n";
+		append_sv(out, "\r\n"sv);
 		return out;
 	}
 	bool const status_no_body = must_not_have_body(r.status);
@@ -145,42 +147,42 @@ export std::string format_response(
 	bool const include_body = !suppress_body && !r.is_mapped_file() && !r.is_streamed_file() && !is_sse;
 	std::string out;
 	out.reserve(response_reserve_hint(r, alt_svc, include_body));
-	out += http10 ? "HTTP/1.0 " : "HTTP/1.1 ";
+	append_sv(out, http10 ? "HTTP/1.0 "sv : "HTTP/1.1 "sv);
 	conflux::http::detail::append_decimal(out, r.status);
 	out += ' ';
 	if (is_valid_reason_phrase(r.status_text)) {
 		out += r.status_text;
 	}
-	out += "\r\nDate: ";
+	append_sv(out, "\r\nDate: "sv);
 	auto const supplied_date = r.headers.header_value("Date");
 	append_sv(out, supplied_date.empty() || !is_valid_header_value(supplied_date) ? http_date_now() : supplied_date);
-	out += "\r\n";
+	append_sv(out, "\r\n"sv);
 	auto const supplied_type = r.headers.header_value("Content-Type");
 	auto const content_type = supplied_type.empty() ? std::string_view{r.content_type} : supplied_type;
 	if (!content_type.empty() && is_valid_header_value(content_type)) {
-		out += "Content-Type: ";
+		append_sv(out, "Content-Type: "sv);
 		out += content_type;
-		out += "\r\n";
+		append_sv(out, "\r\n"sv);
 	}
 	if (is_sse) {
 		if (!http10) {
-			out += "Transfer-Encoding: chunked\r\n";
+			append_sv(out, "Transfer-Encoding: chunked\r\n"sv);
 		}
 		if (r.headers.header_value("Cache-Control").empty()) {
-			out += "Cache-Control: no-cache\r\n";
+			append_sv(out, "Cache-Control: no-cache\r\n"sv);
 		}
 	} else if (r.status == 205) {
-		out += "Content-Length: 0\r\n";
+		append_sv(out, "Content-Length: 0\r\n"sv);
 	} else if (r.status == 304) {
 		if (r.content_length_hint != 0) {
-			out += "Content-Length: ";
+			append_sv(out, "Content-Length: "sv);
 			conflux::http::detail::append_decimal(out, r.content_length_hint);
-			out += "\r\n";
+			append_sv(out, "\r\n"sv);
 		}
 	} else if (!status_no_body) {
-		out += "Content-Length: ";
+		append_sv(out, "Content-Length: "sv);
 		conflux::http::detail::append_decimal(out, r.content_length());
-		out += "\r\n";
+		append_sv(out, "\r\n"sv);
 	}
 	auto const connection = r.headers.header_value("connection");
 	bool const multiple_connection_fields = r.headers.header_count("connection") > 1;
@@ -196,24 +198,24 @@ export std::string format_response(
 			continue;
 		}
 		out += k;
-		out += ": ";
+		append_sv(out, ": "sv);
 		out += v;
-		out += "\r\n";
+		append_sv(out, "\r\n"sv);
 	}
 	for (auto const &sc: r.set_cookies) {
 		if (!is_valid_header_value(sc)) {
 			continue;
 		}
-		out += "Set-Cookie: ";
+		append_sv(out, "Set-Cookie: "sv);
 		out += sc;
-		out += "\r\n";
+		append_sv(out, "\r\n"sv);
 	}
 	if (!alt_svc.empty()) {
-		out += "Alt-Svc: ";
+		append_sv(out, "Alt-Svc: "sv);
 		append_sv(out, alt_svc);
-		out += "\r\n";
+		append_sv(out, "\r\n"sv);
 	}
-	out += close ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n";
+	append_sv(out, close ? "Connection: close\r\n\r\n"sv : "Connection: keep-alive\r\n\r\n"sv);
 	if (include_body) {
 		append_sv(out, r.text_body());
 	}

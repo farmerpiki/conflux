@@ -206,10 +206,12 @@ struct StaticCacheStore {
 			entries.erase(it);
 		}
 		auto const needs_space = [&] { return total_bytes > max_total_bytes || cost > max_total_bytes - total_bytes; };
-		if (needs_space() && !entries.empty()) {
+		if (needs_space()) {
 			auto victim = std::ranges::min_element(entries, {}, [](auto const &item) { return item.second.tick; });
-			total_bytes -= victim->second.accounted_bytes;
-			entries.erase(victim);
+			if (victim != entries.end()) {
+				total_bytes -= victim->second.accounted_bytes;
+				entries.erase(victim);
+			}
 			if (needs_space() && !entries.empty()) {
 				std::vector<decltype(entries)::iterator> victims;
 				victims.reserve(entries.size());
