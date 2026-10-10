@@ -57,9 +57,17 @@ struct Tokenizer {
 			while (pos < src.size()) {
 				char const c = src[pos];
 				if (c == '\n') {
-					++pos;
+					std::size_t end = pos + 1;
+					while (end < src.size()) {
+						char const next = src[end];
+						if (next != ' ' && next != '\t' && next != '\r') {
+							break;
+						}
+						++end;
+					}
 					++line;
-					col = 1;
+					col = end - pos;
+					pos = end;
 				} else if (c == ' ' || c == '\t' || c == '\r') {
 					++pos;
 					++col;
