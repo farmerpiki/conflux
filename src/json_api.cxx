@@ -1430,11 +1430,11 @@ private:
 	void skip_ws_impl();
 	void skip_ws();
 	template<ParseMode Mode>
-	[[nodiscard]] std::expected<void, JsonError> skip_ws_checked_impl();
-	[[nodiscard]] std::expected<void, JsonError> skip_ws_checked();
+	[[nodiscard]] std::expected<std::size_t, JsonError> skip_ws_checked_impl();
+	[[nodiscard]] std::expected<std::size_t, JsonError> skip_ws_checked();
 	template<ParseMode Mode>
-	[[nodiscard]] std::expected<void, JsonError> skip_ws_checked_fast_impl();
-	[[nodiscard]] std::expected<void, JsonError> skip_ws_checked_fast();
+	[[nodiscard]] std::expected<std::size_t, JsonError> skip_ws_checked_fast_impl();
+	[[nodiscard]] std::expected<std::size_t, JsonError> skip_ws_checked_fast();
 	void adv(std::size_t n = 1) noexcept;
 	[[nodiscard]] std::expected<void, JsonError> parse_str_into_token(LimitOption max_sz, JsonStringToken &tok_out);
 	[[nodiscard]] std::expected<void, JsonError> parse_str_sq_into_token(LimitOption max_sz, JsonStringToken &tok_out);

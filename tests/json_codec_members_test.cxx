@@ -83,6 +83,19 @@ struct UnsafeRawKey {
 	std::int64_t literal_backslash_n{};
 };
 
+struct NullEmptyName {
+	std::int64_t value{};
+};
+
+template<>
+struct conflux::json::JsonMembers<NullEmptyName> {
+	static constexpr auto members() {
+		return std::tuple{
+			conflux::json::json_member(std::string_view{}, &NullEmptyName::value),
+		};
+	}
+};
+
 template<>
 struct conflux::json::JsonMembers<UnsafeRawKey> {
 	static constexpr auto members() {
@@ -180,6 +193,14 @@ TEST_CASE(
 	auto r = decode_full<UnsafeRawKey>(R"({"\n":123})");
 	CHECK_FALSE(r.has_value());
 	CHECK(r.error().code == JsonIssueCode::invalid_value);
+}
+
+TEST_CASE(
+	"json: fast JsonMembers decode accepts a null empty member name",
+	"[json][codec][members]") {
+	auto r = decode_full<NullEmptyName>(R"({"":123})");
+	REQUIRE(r.has_value());
+	CHECK(r->value == 123LL);
 }
 
 TEST_CASE(

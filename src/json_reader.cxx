@@ -152,15 +152,15 @@ void JsonReader::skip_ws() {
 }
 
 template<ParseMode Mode>
-std::expected<void, JsonError> JsonReader::skip_ws_checked_impl() {
+std::expected<std::size_t, JsonError> JsonReader::skip_ws_checked_impl() {
 	skip_ws_impl<Mode>();
 	if (has_error_) [[unlikely]] {
 		return std::unexpected(last_error_);
 	}
-	return {};
+	return pos_;
 }
 
-std::expected<void, JsonError> JsonReader::skip_ws_checked() {
+std::expected<std::size_t, JsonError> JsonReader::skip_ws_checked() {
 	if (opts_.mode == ParseMode::strict) {
 		return skip_ws_checked_impl<ParseMode::strict>();
 	}
@@ -168,16 +168,16 @@ std::expected<void, JsonError> JsonReader::skip_ws_checked() {
 }
 
 template<ParseMode Mode>
-std::expected<void, JsonError> JsonReader::skip_ws_checked_fast_impl() {
+std::expected<std::size_t, JsonError> JsonReader::skip_ws_checked_fast_impl() {
 	if constexpr (Mode == ParseMode::strict) {
 		if (pos_ < input_.size() && static_cast<unsigned char>(input_[pos_]) > static_cast<unsigned char>(' ')) {
-			return {};
+			return pos_;
 		}
 	}
 	return skip_ws_checked_impl<Mode>();
 }
 
-std::expected<void, JsonError> JsonReader::skip_ws_checked_fast() {
+std::expected<std::size_t, JsonError> JsonReader::skip_ws_checked_fast() {
 	if (opts_.mode == ParseMode::strict) {
 		return skip_ws_checked_fast_impl<ParseMode::strict>();
 	}
@@ -877,7 +877,7 @@ std::expected<JsonReader::Event, JsonError> JsonReader::next_object_value_event(
 
 #define CONFLUX_JSON_READER_INSTANTIATE_MODE(mode_name, mode_value)                                      \
 	template void JsonReader::skip_ws_impl<mode_value>();                                                \
-	template std::expected<void, JsonError> JsonReader::skip_ws_checked_fast_impl<mode_value>();          \
+	template std::expected<std::size_t, JsonError> JsonReader::skip_ws_checked_fast_impl<mode_value>();  \
 	template CONFLUX_JSON_READER_SECTION(".text.conflux.json.reader." mode_name ".parse-value")         \
 	std::expected<JsonReader::Event, JsonError> JsonReader::parse_value_event_impl<mode_value>();        \
 	template CONFLUX_JSON_READER_SECTION(".text.conflux.json.reader." mode_name ".next")                \

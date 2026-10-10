@@ -1343,7 +1343,8 @@ template<class T, std::size_t I = 0>
 			constexpr auto members = conflux::json::JsonMembers<T>::members();
 			constexpr std::string_view name = jm_member(get<I>(members)).name;
 			if constexpr (json_member_raw_name_fast_path_safe(name)) {
-				return fp_match_plain_key(c, name, max_string, consumed_colon);
+				constexpr auto raw_name = name.empty() ? std::string_view{""} : name;
+				return fp_match_plain_key(c, raw_name, max_string, consumed_colon);
 			} else {
 				return false;
 			}
