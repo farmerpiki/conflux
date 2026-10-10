@@ -1083,7 +1083,7 @@ struct TreeBuilder {
 		}
 	}
 
-	[[nodiscard]] std::expected<void, JsonError> parse_object_member(
+	[[nodiscard]] std::expected<std::size_t, JsonError> parse_object_member(
 		std::size_t members_start,
 		std::optional<MemberNameIndex> &seen_hash,
 		DuplicateKeyPolicy dup_policy,
@@ -1135,7 +1135,7 @@ struct TreeBuilder {
 				return std::unexpected(std::move(skipped).error());
 			}
 			++store.parse_stats.first_wins_rollbacks;
-			return {};
+			return *dup_index;
 		}
 
 		auto val = parse_value(depth + 1);
@@ -1147,7 +1147,7 @@ struct TreeBuilder {
 			auto &m = staging_members[*dup_index]; // NOLINT(cppcoreguidelines-pro-bounds-constant-A-index)
 			m.val_node = static_cast<std::uint32_t>(*val);
 			++store.parse_stats.last_wins_updates;
-			return {};
+			return *dup_index;
 		}
 
 		std::size_t const new_member_index = staging_members.size();
@@ -1173,7 +1173,7 @@ struct TreeBuilder {
 				++store.parse_stats.duplicate_hash_inserts;
 			}
 		}
-		return {};
+		return new_member_index;
 	}
 
 	[[nodiscard]] std::expected<ObjectMemberSeparator, JsonError> parse_object_member_separator(
