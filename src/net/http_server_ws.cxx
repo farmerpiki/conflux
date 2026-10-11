@@ -230,7 +230,7 @@ long control_handoff_bio(
 	return true;
 }
 
-}
+} // namespace conflux::http::detail::ws_handoff
 #endif
 
 [[nodiscard]] bool Ring::make_blocking_fd(
@@ -252,7 +252,7 @@ long control_handoff_bio(
 	conn.fd = -1;
 	conn.is_ws = false;
 	conn.recv_armed = false;
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 	return state;
 }
 

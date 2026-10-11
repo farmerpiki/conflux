@@ -13,7 +13,7 @@ import conflux.uring.sqe;
 
 namespace {
 
-void ignore_noexcept_callback_failure() noexcept {}
+void ignore_noexcept_callback_failure() noexcept { }
 
 } // namespace
 
@@ -23,7 +23,7 @@ struct alignas(
 	64) WorkPoolWorker {
 	explicit WorkPoolWorker(
 		std::size_t local_capacity)
-		: no_stealing_local{local_capacity} {}
+		: no_stealing_local{local_capacity} { }
 
 	std::mutex mtx;
 	std::deque<work_detail::Fn> local{};
@@ -318,6 +318,7 @@ struct WorkPoolState {
 						} catch (...) { ignore_noexcept_callback_failure(); }
 					}
 				}
+				queue_counters.note_job_completed();
 				pending.fetch_sub(1, std::memory_order_release);
 				continue;
 			}
@@ -457,7 +458,7 @@ struct RingLaneState {
 
 	explicit RingLaneState(
 		RingLaneOptions opts)
-		: options{opts} {}
+		: options{opts} { }
 	[[nodiscard]] bool is_owner_thread() const noexcept { return std::this_thread::get_id() == owner; }
 	[[nodiscard]] int wake_ring() noexcept {
 		if (options.ring_fd < 0) {
@@ -491,7 +492,7 @@ struct RingLaneState {
 
 WorkPool::WorkPool(
 	WorkPoolOptions options)
-	: state_{new WorkPoolState{std::move(options)}} {}
+	: state_{new WorkPoolState{std::move(options)}} { }
 
 WorkPool::~WorkPool() {
 	delete work_pool_state(state_);
@@ -528,7 +529,7 @@ void WorkPool::reset_queue_stats() noexcept {
 
 RingLane::RingLane(
 	RingLaneOptions options)
-	: state_{new RingLaneState{options}} {}
+	: state_{new RingLaneState{options}} { }
 
 RingLane::~RingLane() {
 	delete ring_lane_state(state_);

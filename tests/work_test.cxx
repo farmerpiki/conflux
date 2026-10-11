@@ -21,6 +21,31 @@ using conflux::work::WorkPoolOptions;
 using conflux::work::WorkPoolQueueMode;
 
 TEST_CASE(
+	"work: completed queue statistics wait until a job returns",
+	"[work][metrics]") {
+	WorkPool pool{WorkPoolOptions{.threads = 1}};
+	std::promise<void> started;
+	auto running = started.get_future();
+	std::promise<void> release;
+	auto released = release.get_future();
+	REQUIRE(pool.enqueue([&] {
+		started.set_value();
+		auto const _ = released.wait_for(std::chrono::seconds{2});
+	}));
+	REQUIRE(running.wait_for(std::chrono::seconds{1}) == std::future_status::ready);
+	if constexpr (CONFLUX_WORK_QUEUE_STATS != 0) {
+		auto const stats = pool.queue_stats();
+		CHECK(stats.jobs_run == 1);
+		CHECK(stats.jobs_completed == 0);
+	}
+	release.set_value();
+	pool.drain_and_stop();
+	if constexpr (CONFLUX_WORK_QUEUE_STATS != 0) {
+		CHECK(pool.queue_stats().jobs_completed == 1);
+	}
+}
+
+TEST_CASE(
 	"work: queued jobs accept function references",
 	"[work][review-regression]") {
 	WorkPool pool{WorkPoolOptions{.threads = 1}};

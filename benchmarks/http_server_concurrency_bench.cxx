@@ -78,7 +78,7 @@ struct BenchClient {
 	BenchClient &operator =(BenchClient const &) = delete;
 	BenchClient(
 		BenchClient &&o) noexcept
-		: fd(std::exchange(o.fd, -1)) {}
+		: fd(std::exchange(o.fd, -1)) { }
 	BenchClient &operator =(
 		BenchClient &&o) noexcept {
 		if (this != &o) {
@@ -295,6 +295,7 @@ struct UsageSnapshot {
 	};
 }
 struct ResourceSample {
+	std::uint64_t response_sends_high_water{};
 	long rss_kb_high_water{};
 	std::uint64_t pressure_events_high_water{};
 	std::uint64_t sq_dropped_high_water{};
@@ -406,14 +407,14 @@ WorkerResult run_worker(
 				}
 				try {
 					c.reconnect(port);
-				} catch (...) {}
+				} catch (...) { }
 			} catch (...) {
 				if (measure.load(std::memory_order_relaxed)) {
 					++result.errors;
 				}
 				try {
 					c.reconnect(port);
-				} catch (...) {}
+				} catch (...) { }
 			}
 		}
 	}
@@ -484,7 +485,7 @@ void emit_result(
 			",\"cpu_user_ns\":{},\"cpu_sys_ns\":{},\"cpu_total_ns\":{},\"cpu_util_pct\":{:.2f}"
 			",\"voluntary_context_switches\":{},\"involuntary_context_switches\":{}"
 			",\"fd_count_start\":{},\"fd_count_end\":{},\"rss_kb_start\":{},\"rss_kb_end\":{},\"rss_kb_high_water\":{}"
-			",\"queue_depth_high_water\":{},\"queue_depth_source\":\"pressure-event-counter\""
+			",\"queue_depth_high_water\":{},\"queue_depth_source\":\"sampled-response-sends-pending\""
 			",\"pressure_events\":{},\"pressure_events_high_water\":{}"
 			",\"sq_dropped\":{},\"sq_dropped_high_water\":{},\"cq_overflow\":{},\"cq_overflow_high_water\":{}"
 			"}}",
@@ -518,7 +519,7 @@ void emit_result(
 			t.rss_start,
 			t.rss_end,
 			t.sample.rss_kb_high_water,
-			pressure_high_water_delta,
+			t.sample.response_sends_high_water,
 			pressure_delta,
 			pressure_high_water_delta,
 			sq_dropped,
@@ -716,6 +717,7 @@ int main(
 			telemetry.metrics_start = cfg.server->metrics();
 			telemetry.usage_start = read_usage();
 			telemetry.sample.rss_kb_high_water = telemetry.rss_start;
+			telemetry.sample.response_sends_high_water = telemetry.metrics_start.pressure.response_sends_pending;
 			telemetry.sample.pressure_events_high_water = pressure_event_total(telemetry.metrics_start);
 			telemetry.sample.sq_dropped_high_water = telemetry.metrics_start.sq_dropped;
 			telemetry.sample.cq_overflow_high_water = telemetry.metrics_start.cq_overflow;
@@ -724,6 +726,8 @@ int main(
 			std::thread sampler{[&] {
 				while (!sample_stop.load(std::memory_order_relaxed)) {
 					auto const m = cfg.server->metrics();
+					telemetry.sample.response_sends_high_water =
+						std::max(telemetry.sample.response_sends_high_water, m.pressure.response_sends_pending);
 					telemetry.sample.rss_kb_high_water = std::max(telemetry.sample.rss_kb_high_water, rss_kb());
 					telemetry.sample.pressure_events_high_water =
 						std::max(telemetry.sample.pressure_events_high_water, pressure_event_total(m));

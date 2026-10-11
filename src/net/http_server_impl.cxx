@@ -115,6 +115,10 @@ void add_metrics(
 	dst.static_files.tls_read_fixed_submits += src.static_files.tls_read_fixed_submits;
 	dst.static_files.tls_mapped_plaintext_chunks += src.static_files.tls_mapped_plaintext_chunks;
 	dst.pressure.accept_rejected += src.pressure.accept_rejected;
+	dst.pressure.response_sends_pending += src.pressure.response_sends_pending;
+	dst.pressure.response_sends_pending_high_water += src.pressure.response_sends_pending_high_water;
+	dst.pressure.ring_operations_pending += src.pressure.ring_operations_pending;
+	dst.pressure.ring_operations_pending_high_water += src.pressure.ring_operations_pending_high_water;
 	dst.pressure.connections_closed_for_pressure += src.pressure.connections_closed_for_pressure;
 	dst.pressure.response_backpressure_events += src.pressure.response_backpressure_events;
 	dst.pressure.sse_dropped_newest += src.pressure.sse_dropped_newest;

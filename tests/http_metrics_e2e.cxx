@@ -113,6 +113,22 @@ TEST_CASE(
 }
 
 TEST_CASE(
+	"metrics: occupancy is exported as gauges separately from pressure events") {
+	conflux::http::HttpPressureMetrics pressure{};
+	pressure.response_sends_pending = 2;
+	pressure.response_sends_pending_high_water = 5;
+	pressure.ring_operations_pending = 3;
+	pressure.ring_operations_pending_high_water = 7;
+	auto const out = conflux::http::format_pressure_metrics_prometheus(pressure);
+	CHECK(out.find("# TYPE http_response_sends_pending gauge") != std::string::npos);
+	CHECK(out.find("http_response_sends_pending 2\n") != std::string::npos);
+	CHECK(out.find("http_response_sends_pending_high_water 5\n") != std::string::npos);
+	CHECK(out.find("# TYPE http_ring_operations_pending gauge") != std::string::npos);
+	CHECK(out.find("http_ring_operations_pending 3\n") != std::string::npos);
+	CHECK(out.find("http_ring_operations_pending_high_water 7\n") != std::string::npos);
+}
+
+TEST_CASE(
 	"metrics: /ping increments http_requests_total GET 2xx") {
 	ensure_metrics_server();
 	http_get_on(g_metrics_port, "/ping");

@@ -160,6 +160,24 @@ void Ring::queue_send_streamed(
 		}
 		return;
 	}
+	if (conn.written == 0 && !conn.streamed_pipe && splice_pipes) {
+		conn.streamed_pipe = splice_pipes->try_acquire();
+		if (!conn.streamed_pipe) {
+			conn.streamed_file->notify_failed();
+			conn.streamed_file.reset();
+			auto response = conflux::http::Response::text("Static send capacity exhausted", 503);
+			response.headers["Retry-After"] = "1";
+			conn.own_response =
+				conflux::http::format_response(response, alt_svc_header, conn.close_after_send, conn.http1_is_http10);
+			conn.has_response = true;
+			{
+				std::scoped_lock lock{metrics_mu_};
+				++pressure_counters_.response_backpressure_events;
+			}
+			queue_plain_response_send(fd, conn);
+			return;
+		}
+	}
 	auto const hdr_view = std::span{conn.own_response}.subspan(conn.written);
 	auto submit_header = [&]<RingFd Handle>(Handle handle) {
 		return submit_send_borrowed(raw_, handle, hdr_view.data(), hdr_view.size(), pack(Op::Send, conn.gen, fd));
@@ -184,22 +202,26 @@ void Ring::start_streamed_body(
 		return;
 	}
 #endif
-	if (!conn.streamed_file || !files || !splice_pipes) {
+	if (conn.shutdown_requested || !conn.streamed_file || !files || !splice_pipes) {
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
-	auto pipe = splice_pipes->try_acquire();
+	auto pipe = conn.streamed_pipe ? std::exchange(conn.streamed_pipe, std::nullopt) : splice_pipes->try_acquire();
 	if (!pipe) {
+		conn.streamed_body_waiting = true;
 		// All pipe pairs in-flight; retry from next CQE drain once one is returned.
 		defer_start_streamed_body_if_current(fd, conn.gen);
 		return;
 	}
+	conn.streamed_body_waiting = false;
 	auto const remaining = conn.streamed_file->send_size - conn.streamed_delivered;
 	auto const off = conn.streamed_file->send_offset + conn.streamed_delivered;
 	auto *file_handle = conn.streamed_file->handle.get_if<FileHandle>();
 	if (file_handle == nullptr) {
 		conn.streamed_file->notify_failed();
 		conn.streamed_file.reset();
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
@@ -236,16 +258,19 @@ void Ring::start_streamed_tls_chunk(
 	if (conn.tls_shutdown_after_send || conn.tls_wait_peer_shutdown) {
 		return;
 	}
-	if (!conn.streamed_file || !files || !fixed_buffers) {
+	if (conn.shutdown_requested || !conn.streamed_file || !files || !fixed_buffers) {
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
 	auto buf = fixed_buffers->try_acquire();
 	if (!buf) {
+		conn.streamed_body_waiting = true;
 		// All slabs in-flight; retry from the next CQE drain once one is returned.
 		defer_start_streamed_body_if_current(fd, conn.gen);
 		return;
 	}
+	conn.streamed_body_waiting = false;
 	auto const remaining = conn.streamed_file->send_size - conn.streamed_delivered;
 	auto const off = conn.streamed_file->send_offset + conn.streamed_delivered;
 	auto const want = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buf->size()));
@@ -254,6 +279,7 @@ void Ring::start_streamed_tls_chunk(
 	if (file_handle == nullptr) {
 		conn.streamed_file->notify_failed();
 		conn.streamed_file.reset();
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
@@ -279,6 +305,11 @@ void Ring::on_streamed_tls_chunk_done(
 	}
 	auto &conn = fd_table[ufd];
 	conn.streamed_splice_in_flight = false;
+	if (conn.shutdown_requested) {
+		set_send_queued(conn, false);
+		queue_close(fd);
+		return;
+	}
 	if (conn.tls_shutdown_after_send || conn.tls_wait_peer_shutdown) {
 		return;
 	}
@@ -287,6 +318,7 @@ void Ring::on_streamed_tls_chunk_done(
 			conn.streamed_file->notify_failed();
 		}
 		conn.streamed_file.reset();
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
@@ -295,6 +327,7 @@ void Ring::on_streamed_tls_chunk_done(
 		// be invented.
 		conn.streamed_file->notify_failed();
 		conn.streamed_file.reset();
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
@@ -303,6 +336,7 @@ void Ring::on_streamed_tls_chunk_done(
 	if (w <= 0) {
 		conn.streamed_file->notify_failed();
 		conn.streamed_file.reset();
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
@@ -356,16 +390,22 @@ void Ring::on_streamed_splice_done(
 	}
 	auto &conn = fd_table[ufd];
 	conn.streamed_splice_in_flight = false;
+	if (conn.shutdown_requested) {
+		set_send_queued(conn, false);
+		queue_close(fd);
+		return;
+	}
 #if CONFLUX_HAS_TLS
 	if (conn.ssl != nullptr && (conn.tls_shutdown_after_send || conn.tls_wait_peer_shutdown)) {
 		return;
 	}
 #endif
-	if (err || !conn.streamed_file) {
+	if (err || !conn.streamed_file || (delivered == 0 && conn.streamed_delivered < conn.streamed_file->send_size)) {
 		if (conn.streamed_file) {
 			conn.streamed_file->notify_failed();
 		}
 		conn.streamed_file.reset();
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return;
 	}
@@ -381,7 +421,7 @@ void Ring::on_streamed_splice_done(
 	conn.streamed_file->notify_complete();
 	conn.streamed_file.reset();
 	conn.written = 0;
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 	conn.has_response = false;
 	conn.own_response.clear();
 #if CONFLUX_HAS_TLS
@@ -619,7 +659,7 @@ void Ring::queue_send(
 	if (!conn.mapped_file && !conn.streamed_file && !conn.has_response) {
 		return;
 	}
-	conn.send_queued = true;
+	set_send_queued(conn, true);
 	conn.send_started = std::chrono::steady_clock::now();
 	if (conn.mapped_file) {
 		queue_send_mapped(fd);
@@ -783,7 +823,7 @@ void Ring::finish_plain_send(
 	int fd,
 	Conn &conn) {
 	conn.written = 0;
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 	conn.has_response = false;
 	conn.own_response.clear();
 	conn.zc_tls_bypass_counted = false;
@@ -800,7 +840,7 @@ void Ring::finish_mapped_send(
 	conn.mapped_total = 0;
 	conn.mapped_delivered = 0;
 	conn.written = 0;
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 	conn.own_response.clear();
 	conn.zc_tls_bypass_counted = false;
 	handle_send_complete(fd, conn);
@@ -809,7 +849,7 @@ void Ring::finish_mapped_send(
 void Ring::fail_send(
 	int fd,
 	Conn &conn) {
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 	if (conn.mapped_file) {
 		conn.mapped_file.reset();
 	}
@@ -840,7 +880,7 @@ bool Ring::handle_tls_send_progress(
 		return false;
 	}
 	if (res <= 0) {
-		conn.send_queued = false;
+		set_send_queued(conn, false);
 		queue_close(fd);
 		return true;
 	}
@@ -848,14 +888,14 @@ bool Ring::handle_tls_send_progress(
 	conn.tls_send_off += static_cast<std::size_t>(res);
 
 	if (conn.tls_send_off < conn.tls_send_inflight.size()) {
-		conn.send_queued = false;
+		set_send_queued(conn, false);
 		tls_queue_send(conn);
 		return true;
 	}
 
 	conn.tls_send_inflight.clear();
 	conn.tls_send_off = 0;
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 
 	handle_send_tls_complete(fd, conn);
 	return true;
@@ -927,7 +967,7 @@ void Ring::handle_plain_send_progress(
 			conn.send_buf = conflux::file_io::FixedBuffer{};
 			conn.send_buf_base_written = 0;
 			conn.send_buf_len = 0;
-			conn.send_queued = false;
+			set_send_queued(conn, false);
 			if (!conn.recv_armed && !conn.is_sse && !conn.is_ws && !conn.is_deferred) {
 				queue_multishot_recv(fd);
 			}
@@ -940,7 +980,7 @@ void Ring::handle_plain_send_progress(
 		}
 		finish_plain_send(fd, conn);
 	} else {
-		conn.send_queued = false;
+		set_send_queued(conn, false);
 		conn.send_buf = conflux::file_io::FixedBuffer{};
 		conn.send_buf_base_written = 0;
 		conn.send_buf_len = 0;
@@ -1032,7 +1072,7 @@ void Ring::handle_send_zc(
 		break;
 	case conflux::http::SendZcCqeAction::close_after_error: fail_send(fd, conn); break;
 	case conflux::http::SendZcCqeAction::close_after_notification:
-		conn.send_queued = false;
+		set_send_queued(conn, false);
 		conn.own_response.clear();
 		conn.mapped_file.reset();
 		conn.closing = false; // queue_close early-returns when closing==true

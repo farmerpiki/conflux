@@ -265,7 +265,7 @@ void append_work_pool_metrics(
 	if (work_pools.empty()) {
 		return;
 	}
-	out += "# HELP work_pool_queue_depth Approximate accepted work items not yet completed\n";
+	out += "# HELP work_pool_queue_depth Approximate accepted work items waiting to start\n";
 	out += "# TYPE work_pool_queue_depth gauge\n";
 	out += "# HELP work_pool_queue_stats_enabled Whether WorkPool queue counters were compiled into this build\n";
 	out += "# TYPE work_pool_queue_stats_enabled gauge\n";
@@ -311,7 +311,7 @@ void append_work_pool_metrics(
 			{
 				{"pool", name}
         },
-			stats.jobs_run);
+			stats.jobs_completed);
 	}
 }
 

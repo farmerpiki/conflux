@@ -91,3 +91,15 @@ stable `pool` label supplied by the application.
 
 Streaming responses are measured at response creation/header commit time. Export
 stream-close counters from the stream owner when tail duration is needed.
+
+Pending HTTP operations also export instantaneous gauges:
+`http_response_sends_pending` and `http_ring_operations_pending`, with matching
+`_high_water` gauges. Pending sends include transfers awaiting a resource or I/O
+completion; ring operations count deferred operations waiting for a retry.
+Across multiple rings, high-water values sum the individual ring maxima, rather
+than measuring a simultaneous global peak. Pressure-event counters remain separate.
+
+`work_pool_queue_depth` estimates accepted jobs waiting to start. The
+`work_pool_completed_total` counter advances after a job returns, including a job
+that throws; `WorkPoolQueueStats::jobs_run` records starts and `jobs_completed`
+records finishes. These statistics require `CONFLUX_WORK_QUEUE_STATS=ON`.

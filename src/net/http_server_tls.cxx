@@ -122,13 +122,13 @@ void Ring::tls_queue_send(
 		return submit_send_borrowed(raw_, handle, view.data(), view.size(), pack(Op::Send, gen, fd));
 	};
 
-	conn.send_queued = true;
+	set_send_queued(conn, true);
 	conn.send_started = std::chrono::steady_clock::now();
 	bool const submitted = conn.accepted_direct ?
 							   submit_tls_send(DirectFd::from_direct(static_cast<std::uint32_t>(fd))) :
 							   submit_tls_send(OsFd::from_os(fd));
 	if (!submitted) {
-		conn.send_queued = false;
+		set_send_queued(conn, false);
 		defer_op([this, fd, gen] {
 			auto const ufd = static_cast<std::size_t>(fd);
 			if (ufd < fd_table.size() && fd_table[ufd].gen == gen && fd_table[ufd].fd >= 0 && !fd_table[ufd].closing) {
@@ -187,7 +187,7 @@ void Ring::queue_tls_shutdown(
 void Ring::handle_send_tls_complete(
 	int fd,
 	Conn &conn) {
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 
 	if (conn.tls_shutdown_after_send) {
 		if (!conn.tls_send_pending.empty()) {

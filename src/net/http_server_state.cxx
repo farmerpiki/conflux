@@ -381,6 +381,8 @@ struct alignas(
 	bool streamed_headers_sent = false;
 	std::uint64_t streamed_delivered = 0;
 	bool streamed_splice_in_flight = false;
+	bool streamed_body_waiting = false;
+	std::optional<conflux::file_io::PipePair> streamed_pipe;
 	conflux::http::SendZcCqeState zc_state{};
 	bool zc_abort_queued{};
 	bool zc_tls_bypass_counted = false;
@@ -469,7 +471,7 @@ struct Ring {
 			std::shared_ptr<ActiveWsRegistry> owned_registry,
 			int owned_fd) noexcept
 			: registry(std::move(owned_registry))
-			, fd(owned_fd) {}
+			, fd(owned_fd) { }
 		ActiveWsLease(ActiveWsLease const &) = delete;
 		ActiveWsLease &operator =(ActiveWsLease const &) = delete;
 		~ActiveWsLease() noexcept;
@@ -494,6 +496,7 @@ struct Ring {
 	socklen_t client_addr_len = sizeof(client_addr);
 
 	std::string request_tail_scratch{};
+	std::unique_ptr<conflux::file_io::PipePool> splice_pipes{};
 	std::vector<Conn> fd_table{};
 	std::vector<RecvComp> recvs{};
 	std::unordered_map<int, DeferredWait> deferred_waits{};
@@ -553,6 +556,8 @@ struct Ring {
 	conflux::http::HttpServerMetrics::StaticFileMetrics static_file_counters_{};
 	conflux::http::HttpServerMetrics::UploadMetrics upload_counters_{};
 	conflux::http::HttpPressureMetrics pressure_counters_{};
+	std::atomic<std::uint64_t> response_sends_pending_{};
+	std::atomic<std::uint64_t> response_sends_pending_high_water_{};
 	mutable std::mutex metrics_mu_{};
 	std::shared_ptr<std::atomic<std::uint64_t>> ws_pressure_counter_{std::make_shared<std::atomic<std::uint64_t>>(0)};
 	conflux::http::HttpServerObservabilityHooks observability_hooks_{};
@@ -582,7 +587,6 @@ struct Ring {
 	std::unique_ptr<conflux::file_io::RegisteredBufferTable> buf_table{};
 	std::unique_ptr<conflux::file_io::FixedBufferPool> fixed_buffers{};
 	std::unique_ptr<conflux::file_io::FixedBufferPool> send_buffers{};
-	std::unique_ptr<conflux::file_io::PipePool> splice_pipes{};
 	std::unique_ptr<conflux::file_io::FileReader> files{};
 	bool send_fixed_buffers_supported{false};
 
@@ -754,6 +758,7 @@ struct Ring {
 	void submit_direct_slot_close_or_defer(int fd);
 	void submit_os_close_or_defer(int fd);
 	void drain_pending_ops();
+	void set_send_queued(Conn &conn, bool queued) noexcept;
 	void defer_queue_send_if_current(int fd, std::uint32_t gen);
 	void defer_handle_send_complete_if_current(int fd, std::uint32_t gen);
 	void defer_start_streamed_body_if_current(int fd, std::uint32_t gen);

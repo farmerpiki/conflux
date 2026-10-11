@@ -256,6 +256,10 @@ void Ring::defer_op(
 		return;
 	}
 	pending_ops.push_back(std::move(op));
+	std::scoped_lock lk{metrics_mu_};
+	pressure_counters_.ring_operations_pending = pending_ops.size();
+	pressure_counters_.ring_operations_pending_high_water =
+		std::max(pressure_counters_.ring_operations_pending_high_water, pressure_counters_.ring_operations_pending);
 }
 
 void Ring::cancel_multishot_recv_or_defer(
@@ -272,8 +276,27 @@ void Ring::drain_pending_ops() {
 	while (remaining > 0 && !pending_ops.empty()) {
 		auto op = std::move(pending_ops.front());
 		pending_ops.pop_front();
+		{
+			std::scoped_lock lk{metrics_mu_};
+			pressure_counters_.ring_operations_pending = pending_ops.size();
+		}
 		--remaining;
 		op();
+	}
+}
+
+void Ring::set_send_queued(
+	Conn &conn,
+	bool queued) noexcept {
+	if (conn.send_queued == queued) {
+		return;
+	}
+	conn.send_queued = queued;
+	auto const count = response_sends_pending_.load(std::memory_order_relaxed);
+	auto const next = queued ? count + 1 : count - 1;
+	response_sends_pending_.store(next, std::memory_order_relaxed);
+	if (next > response_sends_pending_high_water_.load(std::memory_order_relaxed)) {
+		response_sends_pending_high_water_.store(next, std::memory_order_relaxed);
 	}
 }
 
@@ -312,6 +335,7 @@ void Ring::defer_start_streamed_body_if_current(
 			|| fd_table[ufd].gen != gen
 			|| fd_table[ufd].fd < 0
 			|| fd_table[ufd].closing
+			|| fd_table[ufd].shutdown_requested
 			|| fd_table[ufd].streamed_file != file) {
 			return;
 		}
@@ -337,22 +361,22 @@ void Ring::queue_multishot_accept() {
 														 pack(Op::Accept, 0, listen_fd),
 														 0,
 														 IORING_FILE_INDEX_ALLOC) :
-						   listen_fixed ? submit_accept_multishot_borrowed(
-											  raw_,
-											  DirectFd::from_direct(static_cast<std::uint32_t>(listen_fd)),
-											  reinterpret_cast<sockaddr *>(&client_addr),
-											  &client_addr_len,
-											  pack(Op::Accept, 0, listen_fd),
-											  caps,
-											  false) :
-										  submit_accept_multishot_borrowed(
-											  raw_,
-											  OsFd::from_os(listen_fd),
-											  reinterpret_cast<sockaddr *>(&client_addr),
-											  &client_addr_len,
-											  pack(Op::Accept, 0, listen_fd),
-											  caps,
-											  false);
+						   listen_fixed            ? submit_accept_multishot_borrowed(
+														 raw_,
+														 DirectFd::from_direct(static_cast<std::uint32_t>(listen_fd)),
+														 reinterpret_cast<sockaddr *>(&client_addr),
+														 &client_addr_len,
+														 pack(Op::Accept, 0, listen_fd),
+														 caps,
+														 false) :
+													 submit_accept_multishot_borrowed(
+														 raw_,
+														 OsFd::from_os(listen_fd),
+														 reinterpret_cast<sockaddr *>(&client_addr),
+														 &client_addr_len,
+														 pack(Op::Accept, 0, listen_fd),
+														 caps,
+														 false);
 	if (!submitted) {
 		defer_op([this] { queue_multishot_accept(); });
 	}

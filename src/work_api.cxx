@@ -23,7 +23,7 @@ namespace conflux::work {
 
 export struct Cancelled final : std::runtime_error {
 	Cancelled()
-		: std::runtime_error{"work cancelled"} {}
+		: std::runtime_error{"work cancelled"} { }
 };
 export struct WorkPoolQueueStats {
 	std::uint64_t enqueue_attempts = 0;
@@ -47,6 +47,7 @@ export struct WorkPoolQueueStats {
 	std::uint64_t steal_victim_checks = 0;
 	std::uint64_t steal_hits = 0;
 	std::uint64_t jobs_run = 0;
+	std::uint64_t jobs_completed = 0;
 	std::uint64_t wake_one_calls = 0;
 	std::uint64_t wake_one_futex_wakes = 0;
 	std::uint64_t wake_one_elided_no_parked = 0;
@@ -204,6 +205,7 @@ class WorkPoolQueueCounters {
 	std::atomic<std::uint64_t> steal_victim_checks_{0};
 	std::atomic<std::uint64_t> steal_hits_{0};
 	std::atomic<std::uint64_t> jobs_run_{0};
+	std::atomic<std::uint64_t> jobs_completed_{0};
 	std::atomic<std::uint64_t> wake_one_calls_{0};
 	std::atomic<std::uint64_t> wake_one_futex_wakes_{0};
 	std::atomic<std::uint64_t> wake_one_elided_no_parked_{0};
@@ -249,6 +251,7 @@ public:
 	void note_steal_victim_check() noexcept { add(steal_victim_checks_); }
 	void note_steal_hit() noexcept { add(steal_hits_); }
 	void note_job_run() noexcept { add(jobs_run_); }
+	void note_job_completed() noexcept { add(jobs_completed_); }
 	void note_wake_one() noexcept { add(wake_one_calls_); }
 	void note_wake_one_futex() noexcept { add(wake_one_futex_wakes_); }
 	void note_wake_one_elided() noexcept { add(wake_one_elided_no_parked_); }
@@ -314,6 +317,7 @@ public:
 			.steal_victim_checks = get(steal_victim_checks_),
 			.steal_hits = get(steal_hits_),
 			.jobs_run = get(jobs_run_),
+			.jobs_completed = get(jobs_completed_),
 			.wake_one_calls = get(wake_one_calls_),
 			.wake_one_futex_wakes = get(wake_one_futex_wakes_),
 			.wake_one_elided_no_parked = get(wake_one_elided_no_parked_),
@@ -347,6 +351,7 @@ public:
 		clear(steal_victim_checks_);
 		clear(steal_hits_);
 		clear(jobs_run_);
+		clear(jobs_completed_);
 		clear(wake_one_calls_);
 		clear(wake_one_futex_wakes_);
 		clear(wake_one_elided_no_parked_);
@@ -359,36 +364,37 @@ public:
 	}
 #else
 public:
-	void note_enqueue_attempt() noexcept {}
-	void note_enqueue_stopped_rejection() noexcept {}
-	void note_enqueue_full_rejection() noexcept {}
-	void note_admission_lock_acquisition() noexcept {}
-	void note_admission_lock_contention() noexcept {}
-	void note_local_lock_acquisition() noexcept {}
-	void note_local_lock_contention() noexcept {}
-	void note_steal_lock_acquisition() noexcept {}
-	void note_steal_lock_contention() noexcept {}
-	void note_local_push() noexcept {}
-	void note_local_push_full() noexcept {}
-	void note_inject_push() noexcept {}
-	void note_inject_push_full() noexcept {}
-	void note_local_pop_attempt() noexcept {}
-	void note_local_pop_hit() noexcept {}
-	void note_inject_pop_attempt() noexcept {}
-	void note_inject_pop_hit() noexcept {}
-	void note_steal_round() noexcept {}
-	void note_steal_victim_check() noexcept {}
-	void note_steal_hit() noexcept {}
-	void note_job_run() noexcept {}
-	void note_wake_one() noexcept {}
-	void note_wake_one_futex() noexcept {}
-	void note_wake_one_elided() noexcept {}
-	void note_wake_all() noexcept {}
-	void note_wake_all_futex() noexcept {}
-	void note_park_attempt() noexcept {}
-	void note_park_recheck_skip() noexcept {}
-	void note_futex_wait() noexcept {}
-	void note_queue_full_token_discard() noexcept {}
+	void note_enqueue_attempt() noexcept { }
+	void note_enqueue_stopped_rejection() noexcept { }
+	void note_enqueue_full_rejection() noexcept { }
+	void note_admission_lock_acquisition() noexcept { }
+	void note_admission_lock_contention() noexcept { }
+	void note_local_lock_acquisition() noexcept { }
+	void note_local_lock_contention() noexcept { }
+	void note_steal_lock_acquisition() noexcept { }
+	void note_steal_lock_contention() noexcept { }
+	void note_local_push() noexcept { }
+	void note_local_push_full() noexcept { }
+	void note_inject_push() noexcept { }
+	void note_inject_push_full() noexcept { }
+	void note_local_pop_attempt() noexcept { }
+	void note_local_pop_hit() noexcept { }
+	void note_inject_pop_attempt() noexcept { }
+	void note_inject_pop_hit() noexcept { }
+	void note_steal_round() noexcept { }
+	void note_steal_victim_check() noexcept { }
+	void note_steal_hit() noexcept { }
+	void note_job_run() noexcept { }
+	void note_job_completed() noexcept { }
+	void note_wake_one() noexcept { }
+	void note_wake_one_futex() noexcept { }
+	void note_wake_one_elided() noexcept { }
+	void note_wake_all() noexcept { }
+	void note_wake_all_futex() noexcept { }
+	void note_park_attempt() noexcept { }
+	void note_park_recheck_skip() noexcept { }
+	void note_futex_wait() noexcept { }
+	void note_queue_full_token_discard() noexcept { }
 	[[nodiscard]] std::unique_lock<std::mutex> lock_admission(
 		std::mutex &mtx) {
 		return std::unique_lock<std::mutex>{mtx};
@@ -402,7 +408,7 @@ public:
 		return std::unique_lock<std::mutex>{mtx};
 	}
 	[[nodiscard]] WorkPoolQueueStats snapshot() const noexcept { return {}; }
-	void reset() noexcept {}
+	void reset() noexcept { }
 #endif
 };
 
@@ -607,7 +613,7 @@ class AggregateError : public std::exception {
 public:
 	explicit AggregateError(
 		std::vector<std::exception_ptr> causes) noexcept
-		: causes_{std::move(causes)} {}
+		: causes_{std::move(causes)} { }
 	char const *what() const noexcept override { return "join_all: multiple task failures"; }
 	[[nodiscard]] std::span<std::exception_ptr const> causes_view() const noexcept { return causes_; }
 };

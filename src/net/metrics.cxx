@@ -178,6 +178,26 @@ std::string format_pressure_metrics_prometheus(
 	append("drain_started", pressure.drain_started);
 	append("drain_deadline_hit", pressure.drain_deadline_hit);
 	append("drain_forced_close", pressure.drain_forced_close);
+	out += "# HELP http_response_sends_pending Response sends awaiting completion\n";
+	out += "# TYPE http_response_sends_pending gauge\n";
+	append_prometheus_sample(out, "http_response_sends_pending", {}, pressure.response_sends_pending);
+	out += "# HELP http_response_sends_pending_high_water Sum of per-ring response-send high-water marks\n";
+	out += "# TYPE http_response_sends_pending_high_water gauge\n";
+	append_prometheus_sample(
+		out,
+		"http_response_sends_pending_high_water",
+		{},
+		pressure.response_sends_pending_high_water);
+	out += "# HELP http_ring_operations_pending Ring operations waiting for submission capacity\n";
+	out += "# TYPE http_ring_operations_pending gauge\n";
+	append_prometheus_sample(out, "http_ring_operations_pending", {}, pressure.ring_operations_pending);
+	out += "# HELP http_ring_operations_pending_high_water Sum of per-ring deferred-operation high-water marks\n";
+	out += "# TYPE http_ring_operations_pending_high_water gauge\n";
+	append_prometheus_sample(
+		out,
+		"http_ring_operations_pending_high_water",
+		{},
+		pressure.ring_operations_pending_high_water);
 	return out;
 }
 

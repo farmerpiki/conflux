@@ -111,6 +111,8 @@ void Ring::note_recv_payload(
 	if (ws_pressure_counter_) {
 		m.pressure.websocket_closed_for_pressure += ws_pressure_counter_->load(std::memory_order_relaxed);
 	}
+	m.pressure.response_sends_pending = response_sends_pending_.load(std::memory_order_relaxed);
+	m.pressure.response_sends_pending_high_water = response_sends_pending_high_water_.load(std::memory_order_relaxed);
 	return m;
 }
 
@@ -158,6 +160,10 @@ void Ring::enter_ring_fatal(
 	ring_fatal_ = true;
 	shutting_down = true;
 	pending_ops.clear();
+	{
+		std::scoped_lock lk{metrics_mu_};
+		pressure_counters_.ring_operations_pending = 0;
+	}
 	fatal_reason_ = reason;
 	fatal_cq_overflow_count_ = raw_.ring().cq_overflow_count();
 }
@@ -165,6 +171,7 @@ void Ring::enter_ring_fatal(
 void Ring::close_tracked_fds_sync() noexcept {
 	for (auto &conn: fd_table) {
 		if (conn.fd >= 0) {
+			set_send_queued(conn, false);
 			::close(conn.fd);
 			conn.fd = -1;
 		}

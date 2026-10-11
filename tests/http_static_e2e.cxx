@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@ import conflux.net.router;
 import conflux.net.http.static_core;
 import conflux.tests.support;
 import conflux.work;
+import conflux.uring.handle;
 
 using namespace conflux::tests;
 
@@ -104,6 +106,161 @@ std::string head_static_on(
 }
 
 } // namespace
+
+TEST_CASE(
+	"static file mounts accept root and trailing-slash URL prefixes") {
+	auto pattern = (std::filesystem::temp_directory_path() / "conflux_static_prefix_XXXXXX").string();
+	std::vector<char> directory_name{pattern.begin(), pattern.end()};
+	directory_name.push_back('\0');
+	REQUIRE(::mkdtemp(directory_name.data()) != nullptr);
+	StaticDirectoryCleanup const cleanup{directory_name.data()};
+	write_file(cleanup.path, "hello.txt", "root file");
+	std::string prefix = "/";
+	SECTION("root mount") { }
+	SECTION("trailing-slash mount") {
+		prefix = "/assets/";
+	}
+	conflux::http::Router router;
+	router.serve_static(prefix, cleanup.path);
+	ScopedTestServer srv{mw_config(), std::move(router)};
+	auto const path = prefix + "hello.txt";
+	auto const response = http_get_on(srv.port(), path);
+	REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+	CHECK(response_body(response) == "root file");
+	auto const headers = head_static_on(srv.port(), path);
+	REQUIRE(headers.starts_with("HTTP/1.1 200 OK"));
+	CHECK(extract_header(headers, "Content-Length") == "9");
+}
+
+TEST_CASE(
+	"streamed static sends release connections after pipe exhaustion and shutdown",
+	"[http][e2e][backpressure][http.static]") {
+	auto pattern = (std::filesystem::temp_directory_path() / "conflux_static_pressure_XXXXXX").string();
+	std::vector<char> directory_name{pattern.begin(), pattern.end()};
+	directory_name.push_back('\0');
+	REQUIRE(::mkdtemp(directory_name.data()) != nullptr);
+	StaticDirectoryCleanup const cleanup{directory_name.data()};
+	write_file(cleanup.path, "large.bin", std::string(8 * 1024 * 1024, 's'));
+	write_file(cleanup.path, "small.txt", "recovered");
+	auto config = mw_config();
+	config.splice_pipe_pairs = 1;
+	config.fixed_buffer_slabs = 2;
+	config.request_timeout_ms = 0;
+	conflux::http::Router router;
+	router.serve_static("/", cleanup.path);
+	ScopedTestServer server{config, std::move(router)};
+	std::array<LocalTcpClient, 3> clients{
+		LocalTcpClient{server.port()},
+		LocalTcpClient{server.port()},
+		LocalTcpClient{server.port()}};
+	int const receive_bytes = 4096;
+	std::string_view const request = "GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	for (auto &client: clients) {
+		REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &receive_bytes, sizeof(receive_bytes)) == 0);
+		REQUIRE(client.send(request, MSG_NOSIGNAL) == static_cast<ssize_t>(request.size()));
+	}
+	REQUIRE(wait_until(
+		[&] {
+			auto const metrics = server.metrics();
+			return metrics.pressure.response_sends_pending == 1 && metrics.pressure.response_backpressure_events >= 2;
+		},
+		std::chrono::seconds{2}));
+	CHECK(server.metrics().static_files.splice_submits == 1);
+	std::size_t rejected = 0;
+	for (auto &client: clients) {
+		auto const headers = client.read_headers();
+		if (headers.starts_with("HTTP/1.1 503")) {
+			++rejected;
+			CHECK(extract_header(headers, "Retry-After") == "1");
+		} else {
+			CHECK(headers.starts_with("HTTP/1.1 200"));
+		}
+	}
+	CHECK(rejected == 2);
+	SECTION("peer disconnect") {
+		for (auto &client: clients) {
+			client.close();
+		}
+	}
+	SECTION("forced drain") {
+		auto const report = server.drain(conflux::http::DrainOptions{.deadline = std::chrono::milliseconds{0}});
+		CHECK(report.deadline_hit);
+	}
+	REQUIRE(wait_until(
+		[&] {
+			auto const pressure = server.metrics().pressure;
+			return pressure.response_sends_pending == 0 && pressure.ring_operations_pending == 0;
+		},
+		std::chrono::seconds{3}));
+	if (!server.metrics().pressure.drain_started) {
+		auto const response = http_get_on(server.port(), "/small.txt");
+		REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+		CHECK(response_body(response) == "recovered");
+	}
+}
+
+TEST_CASE(
+	"streamed static EOF closes incomplete bodies and completes empty bodies",
+	"[http][e2e][http.static]") {
+	auto pattern = (std::filesystem::temp_directory_path() / "conflux_static_eof_XXXXXX").string();
+	std::vector<char> directory_name{pattern.begin(), pattern.end()};
+	directory_name.push_back('\0');
+	REQUIRE(::mkdtemp(directory_name.data()) != nullptr);
+	StaticDirectoryCleanup const cleanup{directory_name.data()};
+	write_file(cleanup.path, "empty.bin", "");
+	std::uint64_t declared_size = 77;
+	SECTION("premature EOF") { }
+	SECTION("empty body") {
+		declared_size = 0;
+	}
+	auto result = std::make_shared<std::atomic<int>>(-1);
+	conflux::http::Router router;
+	router.get(
+		"/file",
+		[path = cleanup.path + "/empty.bin", declared_size, result](conflux::http::RequestView const &) {
+			int const fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+			if (fd < 0) {
+				return conflux::http::Response::internal_error();
+			}
+			auto file = std::make_shared<conflux::http::StreamedFile>();
+			file->handle = conflux::http::StreamedFileHandle::from(
+				std::make_shared<conflux::uring::FileHandle>(conflux::uring::FileHandle::from_fd(fd)));
+			file->send_size = declared_size;
+			file->total_size = declared_size;
+			file->on_complete([result](conflux::http::StreamedFileResult value) {
+				result->store(static_cast<int>(value), std::memory_order_release);
+			});
+			conflux::http::Response response;
+			response.set_streamed_file(std::move(file));
+			return response;
+		});
+	router.get("/ping", [](conflux::http::RequestView const &) { return conflux::http::Response::text("ok"); });
+	auto config = mw_config();
+	config.fixed_buffer_slabs = 2;
+	config.splice_pipe_pairs = 1;
+	ScopedTestServer server{config, std::move(router)};
+	LocalTcpClient client{server.port()};
+	client.set_recv_timeout(std::chrono::seconds{2});
+	std::string_view const request = "GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	REQUIRE(client.send(request) == static_cast<ssize_t>(request.size()));
+	if (declared_size != 0) {
+		auto const response = read_until_close_with_state(client.fd());
+		REQUIRE(response.closed());
+		CHECK(response.bytes.starts_with("HTTP/1.1 200"));
+		CHECK(response_body(response.bytes).empty());
+	} else {
+		CHECK(client.read_one_response().starts_with("HTTP/1.1 200"));
+		std::string_view const ping = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		REQUIRE(client.send(ping) == static_cast<ssize_t>(ping.size()));
+		CHECK(response_body(client.read_one_response()) == "ok");
+	}
+	auto const expected =
+		declared_size == 0 ? conflux::http::StreamedFileResult::completed : conflux::http::StreamedFileResult::failed;
+	REQUIRE(wait_until(
+		[&] { return result->load(std::memory_order_acquire) == static_cast<int>(expected); },
+		std::chrono::seconds{2}));
+	REQUIRE(wait_until([&] { return server.metrics().pressure.response_sends_pending == 0; }, std::chrono::seconds{2}));
+}
 
 TEST_CASE(
 	"static file serving: percent-encoded filename in URL is decoded and served") {

@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstdio>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sched.h>
@@ -11,6 +12,9 @@
 import std;
 import conflux.types;
 import conflux.net.http;
+import conflux.http.extended;
+import conflux.json;
+import conflux.work;
 import bench_common;
 
 using namespace std::literals;
@@ -88,7 +92,7 @@ struct BenchClient {
 
 	BenchClient(
 		BenchClient &&o) noexcept
-		: fd{std::exchange(o.fd, -1)} {}
+		: fd{std::exchange(o.fd, -1)} { }
 
 	BenchClient &operator =(
 		BenchClient &&o) noexcept {
@@ -182,21 +186,27 @@ struct BenchClient {
 				if (auto cl = hdrs.find("Content-Length: "); cl != std::string_view::npos) {
 					cl += 16;
 					auto const end = hdrs.find("\r\n", cl);
-					std::from_chars(buf.data() + cl, buf.data() + end, body_len);
+					if (end == std::string_view::npos) {
+						throw std::runtime_error{"invalid response Content-Length"};
+					}
+					auto const [ptr, ec] = std::from_chars(buf.data() + cl, buf.data() + end, body_len);
+					if (ec != std::errc{} || ptr != buf.data() + end) {
+						throw std::runtime_error{"invalid response Content-Length"};
+					}
 					have_cl = true;
 				}
 				if (hdrs.starts_with("HTTP/1.1 304") || hdrs.starts_with("HTTP/1.1 204")) {
 					return total;
 				}
 			}
-			if (have_cl && total >= hdr_end_pos + body_len) {
+			if (have_cl && body_len <= total - hdr_end_pos) {
 				return total;
 			}
 			if (!have_cl && hdr_end_pos != std::string_view::npos) {
-				return total;
+				throw std::runtime_error{"response is missing Content-Length"};
 			}
 		}
-		return total;
+		throw std::runtime_error{"response ended before its body completed"};
 	}
 };
 
@@ -220,8 +230,19 @@ void wait_for_server(
 
 struct ServerHandle {
 	std::shared_ptr<conflux::http::HttpServer> server;
-	std::thread thr;
+	std::jthread thr;
 	std::uint16_t port{};
+	ServerHandle(
+		std::shared_ptr<conflux::http::HttpServer> s,
+		std::jthread t)
+		: server{std::move(s)}
+		, thr{std::move(t)} { }
+	ServerHandle(ServerHandle &&) noexcept = default;
+	~ServerHandle() {
+		if (server) {
+			server->shutdown();
+		}
+	}
 };
 
 ServerHandle start_server(
@@ -230,14 +251,15 @@ ServerHandle start_server(
 	(void)::signal(SIGPIPE, SIG_IGN);
 	cfg.startup_banner = false;
 	auto srv = std::make_shared<conflux::http::HttpServer>(cfg, std::move(router));
-	std::thread t{[srv] {
+	std::jthread t{[srv] {
 		try {
 			auto _ = srv->run();
 		} catch (std::exception const &e) { std::println(std::cerr, "bench server: {}", e.what()); }
 	}};
-	auto p = srv->port();
-	wait_for_server(p);
-	return {.server = srv, .thr = std::move(t), .port = p};
+	ServerHandle handle{srv, std::move(t)};
+	handle.port = srv->port();
+	wait_for_server(handle.port);
+	return handle;
 }
 
 Config bench_config(
@@ -322,6 +344,7 @@ struct RequestSpec {
 	std::string bytes;
 	int weight{};
 	std::size_t recv_buffer_bytes{8192};
+	int expected_status{200};
 };
 
 enum class ConnectionMode : std::uint8_t {
@@ -510,7 +533,13 @@ WorkerResult run_worker(
 					c.reconnect(port);
 				}
 				c.send_all(req.bytes);
-				(void)c.recv_response(std::span{buf});
+				auto const received = c.recv_response(std::span{buf});
+				int status{};
+				if (received < 12
+					|| std::from_chars(buf.data() + 9, buf.data() + 12, status).ec != std::errc{}
+					|| status != req.expected_status) {
+					throw std::runtime_error{"unexpected HTTP response status"};
+				}
 				if (record) {
 					result.latencies.push_back(bench_now_ns() - t0);
 					++result.request_counts[req_index];
@@ -521,14 +550,14 @@ WorkerResult run_worker(
 				}
 				try {
 					c.reconnect(port);
-				} catch (...) {}
+				} catch (...) { }
 			} catch (...) {
 				if (measure.load(std::memory_order_relaxed)) {
 					++result.errors;
 				}
 				try {
 					c.reconnect(port);
-				} catch (...) {}
+				} catch (...) { }
 			}
 		}
 	}
@@ -661,7 +690,11 @@ std::vector<RequestSpec> make_request_specs() {
 		{.name = "param", .bytes = make_get("/users/42?include=profile"), .weight = 1, .recv_buffer_bytes = 8192},
 		{.name = "headers", .bytes = make_get("/api/ping", header_rich), .weight = 1, .recv_buffer_bytes = 8192},
 		{.name = "json_medium", .bytes = make_get("/json/medium"), .weight = 1, .recv_buffer_bytes = 16384},
-		{.name = "not_found", .bytes = make_get("/missing/route"), .weight = 1, .recv_buffer_bytes = 8192},
+		{.name = "not_found",
+		 .bytes = make_get("/missing/route"),
+		 .weight = 1,
+		 .recv_buffer_bytes = 8192,
+		 .expected_status = 404},
 		{.name = "post_4k", .bytes = make_post("/api/echo-body", 4096), .weight = 1, .recv_buffer_bytes = 16384},
 		{.name = "post_64k", .bytes = make_post("/api/echo-body", 65536), .weight = 1, .recv_buffer_bytes = 131072},
 		{.name = "chunked_4k",
@@ -879,7 +912,130 @@ void print_list(
 void print_usage() {
 	std::println(
 		"Usage: conflux_http11_representative_bench [--workload NAME|all] [--duration N] [--warmup N] "
-		"[--connections N] [--rings N] [--public-server-defaults] [--json] [--list]");
+		"[--connections N] [--rings N] [--public-server-defaults] [--json] [--list] "
+		"[--serve --worker-threads N --worker-capacity N --worker-delay-us N]");
+}
+
+volatile sig_atomic_t serve_stop_requested = 0;
+
+void stop_serving(
+	int) {
+	serve_stop_requested = 1;
+}
+
+int serve_external(
+	std::span<char *> args,
+	std::filesystem::path const &static_dir,
+	std::string const &medium_json,
+	std::string const &body_64k) {
+	auto const workers = std::max(1, option_int(args, "--worker-threads", 2));
+	auto const capacity = std::max(1, option_int(args, "--worker-capacity", 32));
+	auto const delay_us = std::max(0, option_int(args, "--worker-delay-us", 2000));
+	auto const duration = std::max(1, option_int(args, "--duration", 1900));
+	conflux::work::WorkPool pool{
+		conflux::work::WorkPoolOptions{
+									   .threads = static_cast<std::size_t>(workers),
+									   .max_inject_queue = static_cast<std::size_t>(capacity),
+									   .local_queue_capacity = 0,
+									   .queue_mode = conflux::work::WorkPoolQueueMode::no_stealing}
+    };
+	auto router = make_router(true, static_dir, medium_json, body_64k);
+	auto json_work = [delay_us](std::string const &body) {
+		std::this_thread::sleep_for(std::chrono::microseconds{delay_us});
+		auto parsed = conflux::json::parse(std::string_view{body});
+		if (!parsed) {
+			return conflux::http::Response::text("invalid JSON", 400);
+		}
+		auto encoded = parsed->dump();
+		return encoded ? conflux::http::Response::json(std::move(*encoded)) : conflux::http::Response::internal_error();
+	};
+	router.post("/api/json", [&pool, json_work](conflux::http::OwnedRequest const &req) {
+		return conflux::http::offload(
+			pool,
+			[body = std::string{req.body}, json_work] { return json_work(body); },
+			std::chrono::seconds{2});
+	});
+	router.post(
+		"/api/task",
+		[&pool,
+		 json_work](conflux::http::RequestView const &req) -> conflux::work::root::Task<conflux::http::Response> {
+			auto body = std::string{req.body};
+			try {
+				co_return co_await conflux::work::async_run_on(pool, [body = std::move(body), json_work] {
+					return json_work(body);
+				});
+			} catch (conflux::work::root::WorkError const &) {
+				co_return conflux::http::Response::text("offload queue full", 500);
+			}
+		});
+	auto cfg = Config::public_server();
+	cfg.port = 0;
+	cfg.rings = static_cast<unsigned>(std::max(1, option_int(args, "--rings", 1)));
+	cfg.request_timeout_ms = 2000;
+	cfg.startup_banner = false;
+	if (::signal(SIGINT, stop_serving) == SIG_ERR || ::signal(SIGTERM, stop_serving) == SIG_ERR) {
+		throw std::runtime_error{"cannot install load-server stop handlers"};
+	}
+	auto server = start_server(cfg, std::move(router));
+	std::println(
+		"{{\"event\":\"ready\",\"port\":{},\"workers\":{},\"worker_capacity\":{},"
+		"\"worker_delay_us\":{},\"queue_stats_enabled\":{},\"allocation_stats_enabled\":{}}}",
+		server.port,
+		workers,
+		capacity,
+		delay_us,
+		CONFLUX_WORK_QUEUE_STATS != 0,
+		CONFLUX_WORK_ALLOC_STATS != 0);
+	if (::fflush(stdout) != 0) {
+		throw std::runtime_error{"cannot flush load-server readiness"};
+	}
+	auto const end = std::chrono::steady_clock::now() + std::chrono::seconds{duration};
+	while (serve_stop_requested == 0 && std::chrono::steady_clock::now() < end) {
+		auto const metrics = server.server->metrics();
+		auto const &pressure = metrics.pressure;
+		auto const stats = pool.queue_stats();
+		auto const allocation = conflux::work::root::task_allocation_stats();
+		auto const usage = read_usage();
+		std::println(
+			"{{\"event\":\"sample\",\"response_sends_pending\":{},\"response_sends_pending_high_water\":{},"
+			"\"ring_operations_pending\":{},\"ring_operations_pending_high_water\":{},\"sq_dropped\":{},"
+			"\"cq_overflow\":{},\"worker_attempts\":{},\"worker_rejections\":{},\"worker_started\":{},\"worker_"
+			"completed\":{},"
+			"\"control_block_allocations\":{},\"control_block_deallocations\":{},\"frame_allocations\":{},"
+			"\"frame_deallocations\":{},\"rss_kb\":{},\"fd_count\":{},\"cpu_user_ns\":{},\"cpu_sys_ns\":{}}}",
+			pressure.response_sends_pending,
+			pressure.response_sends_pending_high_water,
+			pressure.ring_operations_pending,
+			pressure.ring_operations_pending_high_water,
+			metrics.sq_dropped,
+			metrics.cq_overflow,
+			stats.enqueue_attempts,
+			stats.enqueue_full_rejections + stats.enqueue_stopped_rejections,
+			stats.jobs_run,
+			stats.jobs_completed,
+			allocation.control_block_allocations,
+			allocation.control_block_deallocations,
+			allocation.coroutine_frame_allocations,
+			allocation.coroutine_frame_deallocations,
+			rss_kb(),
+			count_fds(),
+			usage.user_ns,
+			usage.sys_ns);
+		if (::fflush(stdout) != 0) {
+			throw std::runtime_error{"cannot flush load-server telemetry"};
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds{250});
+	}
+	auto const report = server.server->drain(conflux::http::DrainOptions{.deadline = std::chrono::seconds{3}});
+	pool.drain_and_stop();
+	std::println(
+		"{{\"event\":\"drain\",\"deadline_hit\":{},\"forced_closed\":{},\"response_sends_pending\":{},"
+		"\"ring_operations_pending\":{}}}",
+		report.deadline_hit,
+		report.forced_closed,
+		server.server->metrics().pressure.response_sends_pending,
+		server.server->metrics().pressure.ring_operations_pending);
+	return report.deadline_hit ? 1 : 0;
 }
 
 } // namespace
@@ -908,6 +1064,9 @@ int main(
 		write_static_files(static_root.path);
 		auto const medium_json = make_medium_json();
 		auto const body_64k = std::string(65536, 'B');
+		if (has_flag(argv_span, "--serve")) {
+			return serve_external(argv_span, static_root.path, medium_json, body_64k);
+		}
 		auto specs = make_request_specs();
 		auto workloads = make_workloads(std::span<RequestSpec const>{specs}, connections_override);
 

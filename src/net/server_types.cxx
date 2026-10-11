@@ -136,7 +136,7 @@ public:
 		std::optional<std::uint64_t> content_length,
 		std::size_t queue_capacity = 16) noexcept
 		: content_length_{content_length}
-		, queue_capacity_{queue_capacity == 0 ? 1 : queue_capacity} {}
+		, queue_capacity_{queue_capacity == 0 ? 1 : queue_capacity} { }
 	UploadBodyState(UploadBodyState const &) = delete;
 	UploadBodyState &operator =(UploadBodyState const &) = delete;
 	UploadBodyState(UploadBodyState &&) = delete;
@@ -319,10 +319,10 @@ public:
 	UploadBody() = default;
 	explicit UploadBody(
 		std::shared_ptr<detail::UploadBodyState> state) noexcept
-		: state_{std::move(state)} {}
+		: state_{std::move(state)} { }
 	UploadBody(
 		UploadBody &&other) noexcept
-		: state_{std::exchange(other.state_, {})} {}
+		: state_{std::exchange(other.state_, {})} { }
 	UploadBody &operator =(
 		UploadBody &&other) noexcept {
 		if (this != &other) {
@@ -407,7 +407,7 @@ public:
 		auto cleanup_partial = [&]() -> conflux::work::root::Task<void> {
 			try {
 				co_await reader->async_unlink(AT_FDCWD, path_text);
-			} catch (...) {} // NOLINT(bugprone-empty-catch): best-effort cleanup after save failure.
+			} catch (...) { } // NOLINT(bugprone-empty-catch): best-effort cleanup after save failure.
 		};
 		std::uint64_t bytes_written{};
 		bool opened{};
@@ -489,7 +489,7 @@ struct MultipartPartData {
 	[[nodiscard]] std::string_view text_view() const noexcept { return chunk.text_view(); }
 };
 
-struct MultipartPartEnd {};
+struct MultipartPartEnd { };
 
 using MultipartUploadEvent = std::variant<MultipartPartBegin, MultipartPartData, MultipartPartEnd>;
 using MultipartUploadReadResult = std::expected<std::optional<MultipartUploadEvent>, UploadError>;
@@ -840,7 +840,7 @@ public:
 	template<class Ring>
 	explicit RequestRingRef(
 		Ring &ring) noexcept
-		: ptr_{std::addressof(ring)} {}
+		: ptr_{std::addressof(ring)} { }
 	template<class Ring>
 	[[nodiscard]] Ring &as() const noexcept {
 		return *static_cast<Ring *>(ptr_);
@@ -1052,6 +1052,10 @@ struct HttpServerMetrics {
 		std::uint64_t tls_mapped_plaintext_chunks{};
 	} static_files{};
 	struct HttpPressureMetrics {
+		std::uint64_t response_sends_pending{};
+		std::uint64_t response_sends_pending_high_water{};
+		std::uint64_t ring_operations_pending{};
+		std::uint64_t ring_operations_pending_high_water{};
 		std::uint64_t accept_rejected{};
 		std::uint64_t connections_closed_for_pressure{};
 		std::uint64_t response_backpressure_events{};
@@ -1126,7 +1130,7 @@ struct UploadedFile {
 		: name(name_)
 		, filename(filename_)
 		, content_type(content_type_)
-		, data(data_) {}
+		, data(data_) { }
 	UploadedFile(
 		UploadedFile const &other)
 		: owned_name(other.owns_metadata ? other.owned_name : std::string{})
@@ -1678,7 +1682,7 @@ struct RequestView : HttpRequestFieldAccessors {
 		, cookies(std::move(cookies_))
 		, files(files_)
 		, body(body_)
-		, query_present(query_present_ || !query_string_.empty()) {}
+		, query_present(query_present_ || !query_string_.empty()) { }
 	RequestView(
 		OwnedRequest const &req)
 		: method(req.method)
@@ -1694,7 +1698,7 @@ struct RequestView : HttpRequestFieldAccessors {
 		, cookies(req.cookies)
 		, files(req.files)
 		, body(req.body)
-		, query_present(req.has_query()) {}
+		, query_present(req.has_query()) { }
 	[[nodiscard]] OwnedRequest to_owned() const {
 		OwnedRequest owned;
 		owned.method = std::string{method};
@@ -1743,7 +1747,7 @@ class CloneableFunction<R(Args...)> {
 		F fn;
 		explicit FunctionModel(
 			F f)
-			: fn(std::move(f)) {}
+			: fn(std::move(f)) { }
 		R invoke(
 			Args... args) override {
 			return std::invoke(fn, std::forward<Args>(args)...);
@@ -1764,12 +1768,12 @@ class CloneableFunction<R(Args...)> {
 		}
 		static void operator delete(
 			void *,
-			void *) noexcept {}
+			void *) noexcept { }
 		static void operator delete(
-			void *) noexcept {}
+			void *) noexcept { }
 		explicit InlineModel(
 			F f)
-			: fn(std::move(f)) {}
+			: fn(std::move(f)) { }
 		R invoke(
 			Args... args) override {
 			return std::invoke(fn, std::forward<Args>(args)...);
@@ -1823,7 +1827,7 @@ class CloneableFunction<R(Args...)> {
 public:
 	CloneableFunction() = default;
 	CloneableFunction(
-		std::nullptr_t) {}
+		std::nullptr_t) { }
 	template<typename F>
 		requires(
 			!std::same_as<std::remove_cvref_t<F>, CloneableFunction> && std::copy_constructible<std::remove_cvref_t<F>>)

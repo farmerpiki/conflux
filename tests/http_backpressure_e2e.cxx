@@ -41,6 +41,35 @@ void shrink_recv_buffer(
 } // namespace
 
 TEST_CASE(
+	"response-send occupancy rises under slow readers and returns to zero",
+	"[http][e2e][backpressure][metrics]") {
+	conflux::http::Router router;
+	auto payload = std::make_shared<std::string>(8 * 1024 * 1024, 'q');
+	router.get("/large", [payload](chttp::RequestView const &) { return chttp::Response::text(*payload); });
+	ScopedTestServer srv{backpressure_cfg(), std::move(router)};
+	LocalTcpClient first{srv.port()};
+	LocalTcpClient second{srv.port()};
+	int const receive_bytes = 4096;
+	for (int fd: {first.fd(), second.fd()}) {
+		REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_bytes, sizeof(receive_bytes)) == 0);
+		std::string_view const request = "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		REQUIRE(::send(fd, request.data(), request.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(request.size()));
+	}
+	REQUIRE(wait_until([&] { return srv.metrics().pressure.response_sends_pending == 2; }, std::chrono::seconds{2}));
+	CHECK(srv.metrics().pressure.response_sends_pending_high_water == 2);
+	SECTION("peer disconnect") {
+		first.close();
+		second.close();
+	}
+	SECTION("forced drain") {
+		auto const report = srv.drain(chttp::DrainOptions{.deadline = std::chrono::milliseconds{0}});
+		CHECK(report.deadline_hit);
+	}
+	REQUIRE(wait_until([&] { return srv.metrics().pressure.response_sends_pending == 0; }, std::chrono::seconds{2}));
+	CHECK(srv.metrics().pressure.response_sends_pending_high_water == 2);
+}
+
+TEST_CASE(
 	"drain force-closes live connections after deadline and records pressure metrics",
 	"[http][e2e][backpressure]") {
 	conflux::http::Router router;

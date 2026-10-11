@@ -105,7 +105,7 @@ void Ring::reset_accepted_connection(
 	conn.last_recv_cqe_flags = {};
 	conn.have_last_recv_cqe_flags = false;
 	conn.have_incremental_buf_id = false;
-	conn.send_queued = false;
+	set_send_queued(conn, false);
 	conn.closing = false;
 	conn.close_after_send = false;
 	conn.has_response = false;
@@ -149,6 +149,8 @@ void Ring::reset_accepted_connection(
 	conn.streamed_headers_sent = false;
 	conn.streamed_delivered = 0;
 	conn.streamed_splice_in_flight = false;
+	conn.streamed_body_waiting = false;
+	conn.streamed_pipe.reset();
 	conn.zc_state.waiting_notification = false;
 	conn.zc_abort_queued = false;
 	conn.zc_state.after_notification = conflux::http::SendZcPendingAction::none;

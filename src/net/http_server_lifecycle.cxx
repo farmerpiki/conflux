@@ -75,6 +75,7 @@ void Ring::conn_erase(
 		conn.sse_channel->close(); // notify handler std::thread
 	}
 	retire_incremental_partial(fd, gen, conn);
+	set_send_queued(conn, false);
 	++conn.gen; // prevent a second Close CQE from erasing the next tenant
 	conn.fd = -1;
 	conn.accepted_direct = false;
@@ -135,6 +136,8 @@ void Ring::conn_erase(
 	conn.streamed_headers_sent = false;
 	conn.streamed_delivered = 0;
 	conn.streamed_splice_in_flight = false;
+	conn.streamed_body_waiting = false;
+	conn.streamed_pipe.reset();
 	conn.zc_state.waiting_notification = false;
 	conn.zc_abort_queued = false;
 	conn.zc_state.after_notification = conflux::http::SendZcPendingAction::none;
@@ -317,7 +320,7 @@ void Ring::handle_fd_shutdown(
 		queue_close(fd);
 		return;
 	}
-	if (fd_table[ufd].send_queued) {
+	if (fd_table[ufd].send_queued || fd_table[ufd].streamed_splice_in_flight) {
 		fd_table[ufd].close_after_send = true;
 		fd_table[ufd].closing = false;
 		return;
@@ -407,14 +410,20 @@ void Ring::queue_close(
 			abort_zc_connection_or_defer(fd, fd_table[ufd].gen);
 			return;
 		}
+		if (fd_table[ufd].streamed_body_waiting) {
+			fd_table[ufd].streamed_body_waiting = false;
+			set_send_queued(fd_table[ufd], false);
+		}
 		if (fd_table[ufd].shutdown_requested) {
-			if (!fd_table[ufd].send_queued && fd_table[ufd].shutdown_completed) {
+			if (!fd_table[ufd].send_queued
+				&& !fd_table[ufd].streamed_splice_in_flight
+				&& fd_table[ufd].shutdown_completed) {
 				fd_table[ufd].closing = true;
 				submit_conn_close_or_defer(fd, gen);
 			}
 			return;
 		}
-		if (fd_table[ufd].send_queued) {
+		if (fd_table[ufd].send_queued || fd_table[ufd].streamed_splice_in_flight) {
 			fd_table[ufd].close_after_send = true;
 			fd_table[ufd].shutdown_requested = true;
 			submit_fd_shutdown_or_defer(fd, gen);

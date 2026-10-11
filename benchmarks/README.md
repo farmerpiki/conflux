@@ -487,9 +487,51 @@ Short rows default to `--duration 1 --warmup 0` and are labeled
 `end-to-end-proof` rows. Each row emits p50/p90/p99/p999/max latency, errors,
 timeouts, CPU user/sys/total time, CPU utilization, voluntary/involuntary
 context switches, fd/RSS start/end, sampled RSS high-water, pressure-event
-high-water, and SQ/CQ overflow counters. The `queue_depth_high_water` field is
-currently sourced from the cumulative HTTP pressure-event counter because the
-server does not yet expose an instantaneous response-queue gauge.
+high-water, and SQ/CQ overflow counters. The `queue_depth_high_water` field samples actual pending response sends every
+50 ms (`queue_depth_source=sampled-response-sends-pending`). Pressure-event
+counters remain separate; they are cumulative events, not queue occupancy.
+
+The mixed HTTP/JSON/Work overload and recovery gate uses the same representative
+binary in `--serve` mode, driven by a separate fixed-arrival Python process:
+
+```sh
+cmake --preset release-clang-libcxx -B /tmp/conflux/release-clang-libcxx \
+  -DCONFLUX_FEATURE_SET=release-web-server -DCONFLUX_BUILD_BENCHMARKS=ON \
+  -DCONFLUX_BUILD_TESTS=OFF -DCONFLUX_BUILD_EXAMPLES=OFF \
+  -DCONFLUX_WORK_QUEUE_STATS=ON -DCONFLUX_WORK_ALLOC_STATS=ON
+cmake --build /tmp/conflux/release-clang-libcxx --target conflux_http11_representative_bench
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/python scripts/http_overload_recovery.py \
+  --server /tmp/conflux/release-clang-libcxx/benchmarks/conflux_http11_representative_bench \
+  --output-dir /path/to/retained-evidence
+```
+
+Defaults run five seconds of warmup, ten seconds of baseline, 30 minutes of
+sustained load at 1,000 offered requests/s, ten seconds of overload at 5,000/s
+with eight slow readers, then ten seconds of recovery and bounded drain.
+The mix includes worker offload, coroutine offload, JSON round trips, 64 KiB
+bodies, streamed static files, connection churn, and intentional disconnects.
+The server uses `Config::public_server()` with an ephemeral port, one ring,
+a two-second request/send timeout, and no startup banner. Its application pool
+has two workers, 32 queue slots, and a two-millisecond simulated job delay.
+
+The gate validates response bodies and framing; requires worker rejection under
+overload; rejects unexpected HTTP errors, request timeouts, ring losses, residual
+queues, unfinished work, or live task allocations; and checks idle RSS/FD drift
+against configurable budgets (32 MiB idle RSS growth, 64 MiB peak growth, and
+two extra idle FDs by default). Recovery p99 must stay within twice the baseline
+p99 by default; both phases use identical traffic. Static pipe saturation returns
+a retryable 503.
+The existing worker-offload rejection contract returns 500 with `offload queue
+full`; the driver accepts only that specific 500 during overload. Driver capacity
+drops are recorded separately and fail below the overload rate. Latency includes
+arrival scheduling delay, which is reported separately with bounded histograms.
+
+Artifacts include source/binary hashes, compiler/build/host settings, telemetry,
+phase histograms, and a pass/fail summary. Omit `--output-dir` for automatic
+artifact removal. Use `--soak-seconds 0 --phase-seconds 5 --warmup-seconds 2` for
+a short functional check. These are same-host correctness and recovery evidence;
+release performance comparisons still require controlled external load and the
+reproducibility policy above.
 
 `http2_server` is the live TLS+ALPN HTTP/2 suite. It starts one real
 H2-capable `HttpServer`, drives it with a blocking OpenSSL/nghttp2 client, and

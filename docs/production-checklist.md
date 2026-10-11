@@ -67,7 +67,7 @@ one small service.
 |---|---|---|---|
 | Accept/admission | HTTP server | `OverflowPolicy::reject` | Capacity, late-accept close behavior, and `pressure.accept_rejected`. |
 | Request body | HTTP server | parser rejection | `max_body_size` and `body_too_large` rejection path. |
-| Response send | HTTP server | `OverflowPolicy::backpressure` | Slow-client timeout/drain deadline and `response_backpressure_events` / `drain_forced_close`. |
+| Response send | HTTP server | `OverflowPolicy::backpressure` | Slow-client timeout/drain deadline and `response_sends_pending`, `response_backpressure_events` / `drain_forced_close`; plain streamed files return 503 with `Retry-After` when all splice pipes are occupied. |
 | SSE channel | Application channel | `drop_newest`, `drop_oldest`, `close_connection` through `SseOverflowPolicy` | Queue capacity, overflow policy, and `SseChannel::pressure_metrics()`. |
 | WebSocket outbound | Application after `WsConn` handoff | chosen `OverflowPolicy` for any app broadcast queue | Queue capacity and close/backpressure policy; server-owned handoff pressure uses `websocket_closed_for_pressure`. |
 | Worker/offload pool | Application executor | bounded queue reject/backpressure through `WorkPoolOptions` | `max_inject_queue`, `local_queue_capacity`, `enqueue(job)` rejection behavior, and `work_pool_rejected_total` / `work_pool_queue_depth` when exported. |
@@ -90,3 +90,9 @@ one small service.
 - Run HTTP e2e tests in the same build mode used for release evidence.
 - Benchmark release builds only; do not use debug or sanitizer builds for
   performance claims.
+
+For a sustained mixed HTTP/JSON/Work gate, run
+`scripts/http_overload_recovery.py` against the release representative benchmark
+with queue and allocation statistics enabled. See [benchmark instructions](../benchmarks/README.md)
+for the 30-minute soak, overload, recovery, resource budgets, and drain checks.
+Retain the summary and environment metadata alongside deployment evidence.
