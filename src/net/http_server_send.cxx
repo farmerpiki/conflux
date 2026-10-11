@@ -160,7 +160,7 @@ void Ring::queue_send_streamed(
 		}
 		return;
 	}
-	if (conn.written == 0 && !conn.streamed_pipe && splice_pipes) {
+	if (conn.written == 0 && conn.streamed_file->send_size != 0 && !conn.streamed_pipe && splice_pipes) {
 		conn.streamed_pipe = splice_pipes->try_acquire();
 		if (!conn.streamed_pipe) {
 			conn.streamed_file->notify_failed();
@@ -202,6 +202,10 @@ void Ring::start_streamed_body(
 		return;
 	}
 #endif
+	if (!conn.shutdown_requested && conn.streamed_file && conn.streamed_delivered == conn.streamed_file->send_size) {
+		on_streamed_splice_done(fd, conn.gen, 0, {});
+		return;
+	}
 	if (conn.shutdown_requested || !conn.streamed_file || !files || !splice_pipes) {
 		set_send_queued(conn, false);
 		queue_close(fd);

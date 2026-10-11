@@ -237,7 +237,7 @@ TEST_CASE(
 	router.get("/ping", [](conflux::http::RequestView const &) { return conflux::http::Response::text("ok"); });
 	auto config = mw_config();
 	config.fixed_buffer_slabs = 2;
-	config.splice_pipe_pairs = 1;
+	config.splice_pipe_pairs = declared_size == 0 ? 0 : 1;
 	ScopedTestServer server{config, std::move(router)};
 	LocalTcpClient client{server.port()};
 	client.set_recv_timeout(std::chrono::seconds{2});
