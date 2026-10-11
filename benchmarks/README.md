@@ -534,6 +534,9 @@ a short functional check. These are same-host correctness and recovery evidence;
 release performance comparisons still require controlled external load and the
 reproducibility policy above.
 
+The [2026-10-11 overload/recovery report](notes/http_overload_recovery.md) records
+the first 30-minute run, the fixes it prompted, and the passing repeat.
+
 `http2_server` is the live TLS+ALPN HTTP/2 suite. It starts one real
 H2-capable `HttpServer`, drives it with a blocking OpenSSL/nghttp2 client, and
 emits protocol metadata for serial requests, request DATA uploads, response DATA
