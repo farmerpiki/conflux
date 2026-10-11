@@ -149,6 +149,25 @@ void Ring::queue_send_mapped(
 								  submit_tail(OsFd::from_os(fd)));
 }
 
+void Ring::reject_streamed_admission(
+	int fd,
+	Conn &conn) {
+	set_streamed_admission_waiting(conn, false);
+	conn.streamed_file->notify_failed();
+	conn.streamed_file.reset();
+	auto response = conflux::http::Response::text("Static send capacity exhausted", 503);
+	response.headers["Retry-After"] = "1";
+	conn.own_response =
+		conflux::http::format_response(response, alt_svc_header, conn.close_after_send, conn.http1_is_http10);
+	conn.has_response = true;
+	{
+		std::scoped_lock lock{metrics_mu_};
+		++pressure_counters_.response_backpressure_events;
+	}
+	set_send_queued(conn, false);
+	queue_send(fd);
+}
+
 // triggered from handle_send once the header bytes are acked.
 void Ring::queue_send_streamed(
 	int fd) {
@@ -163,20 +182,27 @@ void Ring::queue_send_streamed(
 	if (conn.written == 0 && conn.streamed_file->send_size != 0 && !conn.streamed_pipe && splice_pipes) {
 		conn.streamed_pipe = splice_pipes->try_acquire();
 		if (!conn.streamed_pipe) {
-			conn.streamed_file->notify_failed();
-			conn.streamed_file.reset();
-			auto response = conflux::http::Response::text("Static send capacity exhausted", 503);
-			response.headers["Retry-After"] = "1";
-			conn.own_response =
-				conflux::http::format_response(response, alt_svc_header, conn.close_after_send, conn.http1_is_http10);
-			conn.has_response = true;
-			{
-				std::scoped_lock lock{metrics_mu_};
-				++pressure_counters_.response_backpressure_events;
+			if (conn.streamed_admission_waiting || streamed_admissions_waiting_ < splice_pipes->capacity()) {
+				set_streamed_admission_waiting(conn, true);
+				auto const gen = conn.gen;
+				defer_op([this, fd, gen, file = conn.streamed_file] {
+					auto const index = static_cast<std::size_t>(fd);
+					if (index < fd_table.size()
+						&& fd_table[index].gen == gen
+						&& fd_table[index].fd >= 0
+						&& !fd_table[index].closing
+						&& !fd_table[index].shutdown_requested
+						&& fd_table[index].streamed_admission_waiting
+						&& fd_table[index].streamed_file == file) {
+						queue_send(fd);
+					}
+				});
+			} else {
+				reject_streamed_admission(fd, conn);
 			}
-			queue_plain_response_send(fd, conn);
 			return;
 		}
+		set_streamed_admission_waiting(conn, false);
 	}
 	auto const hdr_view = std::span{conn.own_response}.subspan(conn.written);
 	auto submit_header = [&]<RingFd Handle>(Handle handle) {
@@ -663,8 +689,10 @@ void Ring::queue_send(
 	if (!conn.mapped_file && !conn.streamed_file && !conn.has_response) {
 		return;
 	}
+	if (!conn.send_queued) {
+		conn.send_started = std::chrono::steady_clock::now();
+	}
 	set_send_queued(conn, true);
-	conn.send_started = std::chrono::steady_clock::now();
 	if (conn.mapped_file) {
 		queue_send_mapped(fd);
 		return;

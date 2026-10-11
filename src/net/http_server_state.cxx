@@ -382,6 +382,7 @@ struct alignas(
 	std::uint64_t streamed_delivered = 0;
 	bool streamed_splice_in_flight = false;
 	bool streamed_body_waiting = false;
+	bool streamed_admission_waiting = false;
 	std::optional<conflux::file_io::PipePair> streamed_pipe;
 	conflux::http::SendZcCqeState zc_state{};
 	bool zc_abort_queued{};
@@ -556,6 +557,7 @@ struct Ring {
 	conflux::http::HttpServerMetrics::StaticFileMetrics static_file_counters_{};
 	conflux::http::HttpServerMetrics::UploadMetrics upload_counters_{};
 	conflux::http::HttpPressureMetrics pressure_counters_{};
+	std::size_t streamed_admissions_waiting_{};
 	std::atomic<std::uint64_t> response_sends_pending_{};
 	std::atomic<std::uint64_t> response_sends_pending_high_water_{};
 	mutable std::mutex metrics_mu_{};
@@ -759,6 +761,8 @@ struct Ring {
 	void submit_os_close_or_defer(int fd);
 	void drain_pending_ops();
 	void set_send_queued(Conn &conn, bool queued) noexcept;
+	void set_streamed_admission_waiting(Conn &conn, bool waiting) noexcept;
+	void reject_streamed_admission(int fd, Conn &conn);
 	void defer_queue_send_if_current(int fd, std::uint32_t gen);
 	void defer_handle_send_complete_if_current(int fd, std::uint32_t gen);
 	void defer_start_streamed_body_if_current(int fd, std::uint32_t gen);

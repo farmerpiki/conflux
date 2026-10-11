@@ -133,20 +133,33 @@ TEST_CASE(
 }
 
 TEST_CASE(
-	"streamed static sends release connections after pipe exhaustion and shutdown",
+	"streamed static admission bounds waiting and releases connections on recovery and shutdown",
 	"[http][e2e][backpressure][http.static]") {
+	std::string_view action = "disconnect";
+	SECTION("peer disconnect") { }
+	SECTION("forced drain") {
+		action = "drain";
+	}
+	SECTION("capacity recovery") {
+		action = "recover";
+	}
+	SECTION("waiting deadline") {
+		action = "expire";
+	}
 	auto pattern = (std::filesystem::temp_directory_path() / "conflux_static_pressure_XXXXXX").string();
 	std::vector<char> directory_name{pattern.begin(), pattern.end()};
 	directory_name.push_back('\0');
 	REQUIRE(::mkdtemp(directory_name.data()) != nullptr);
 	StaticDirectoryCleanup const cleanup{directory_name.data()};
-	write_file(cleanup.path, "large.bin", std::string(8 * 1024 * 1024, 's'));
+	std::string const payload(8 * 1024 * 1024, 's');
+	write_file(cleanup.path, "large.bin", payload);
 	write_file(cleanup.path, "small.txt", "recovered");
 	auto config = mw_config();
 	config.splice_pipe_pairs = 1;
 	config.fixed_buffer_slabs = 2;
-	config.request_timeout_ms = 0;
+	config.request_timeout_ms = action == "expire" ? 100 : 0;
 	conflux::http::Router router;
+	router.get("/ping", [](conflux::http::RequestView const &) { return conflux::http::Response::text("ok"); });
 	router.serve_static("/", cleanup.path);
 	ScopedTestServer server{config, std::move(router)};
 	std::array<LocalTcpClient, 3> clients{
@@ -157,34 +170,61 @@ TEST_CASE(
 	std::string_view const request = "GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n";
 	for (auto &client: clients) {
 		REQUIRE(::setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &receive_bytes, sizeof(receive_bytes)) == 0);
-		REQUIRE(client.send(request, MSG_NOSIGNAL) == static_cast<ssize_t>(request.size()));
+		client.set_recv_timeout(std::chrono::seconds{3});
 	}
+	REQUIRE(clients[0].send(request, MSG_NOSIGNAL) == static_cast<ssize_t>(request.size()));
+	REQUIRE(wait_until([&] { return server.metrics().static_files.splice_submits == 1; }, std::chrono::seconds{2}));
+	REQUIRE(clients[0].read_headers().starts_with("HTTP/1.1 200"));
+	REQUIRE(clients[1].send(request, MSG_NOSIGNAL) == static_cast<ssize_t>(request.size()));
 	REQUIRE(wait_until(
 		[&] {
-			auto const metrics = server.metrics();
-			return metrics.pressure.response_sends_pending == 1 && metrics.pressure.response_backpressure_events >= 2;
+			auto const pressure = server.metrics().pressure;
+			return pressure.response_sends_pending == 2 && pressure.ring_operations_pending >= 1;
 		},
 		std::chrono::seconds{2}));
+	REQUIRE(clients[2].send(request, MSG_NOSIGNAL) == static_cast<ssize_t>(request.size()));
+	auto const rejected = clients[2].read_one_response();
+	REQUIRE(rejected.starts_with("HTTP/1.1 503"));
+	CHECK(extract_header(rejected, "Retry-After") == "1");
+	CHECK(response_body(rejected) == "Static send capacity exhausted");
 	CHECK(server.metrics().static_files.splice_submits == 1);
-	std::size_t rejected = 0;
-	for (auto &client: clients) {
-		auto const headers = client.read_headers();
-		if (headers.starts_with("HTTP/1.1 503")) {
-			++rejected;
-			CHECK(extract_header(headers, "Retry-After") == "1");
-		} else {
-			CHECK(headers.starts_with("HTTP/1.1 200"));
+	if (action == "drain") {
+		auto const report = server.drain(conflux::http::DrainOptions{.deadline = std::chrono::milliseconds{0}});
+		CHECK(report.deadline_hit);
+	} else if (action == "recover") {
+		clients[0].close();
+		int const larger_receive_bytes = 1024 * 1024;
+		REQUIRE(
+			::setsockopt(clients[1].fd(), SOL_SOCKET, SO_RCVBUF, &larger_receive_bytes, sizeof(larger_receive_bytes))
+			== 0);
+		auto const recovered = clients[1].read_one_response();
+		REQUIRE(recovered.starts_with("HTTP/1.1 200"));
+		CHECK(response_body(recovered) == payload);
+		CHECK(server.metrics().static_files.splice_submits == 2);
+	} else if (action == "expire") {
+		LocalTcpClient traffic{server.port()};
+		traffic.set_recv_timeout(std::chrono::seconds{2});
+		std::string_view const ping = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		for (std::size_t i = 0; i < 100; ++i) {
+			REQUIRE(traffic.send(ping) == static_cast<ssize_t>(ping.size()));
+			auto const ping_response = traffic.read_one_response();
+			INFO(ping_response);
+			REQUIRE(ping_response.ends_with("ok"));
+			std::this_thread::sleep_for(std::chrono::milliseconds{10});
 		}
-	}
-	CHECK(rejected == 2);
-	SECTION("peer disconnect") {
+		auto const expired = clients[1].read_one_response();
+		REQUIRE(expired.starts_with("HTTP/1.1 503"));
+		CHECK(response_body(expired) == "Static send capacity exhausted");
+		std::string_view const following = "GET /small.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+		REQUIRE(clients[1].send(following) == static_cast<ssize_t>(following.size()));
+		auto const recovered = read_until_close_with_state(clients[1].fd());
+		REQUIRE(recovered.closed());
+		REQUIRE(recovered.bytes.starts_with("HTTP/1.1 200"));
+		CHECK(response_body(recovered.bytes) == "recovered");
+	} else {
 		for (auto &client: clients) {
 			client.close();
 		}
-	}
-	SECTION("forced drain") {
-		auto const report = server.drain(conflux::http::DrainOptions{.deadline = std::chrono::milliseconds{0}});
-		CHECK(report.deadline_hit);
 	}
 	REQUIRE(wait_until(
 		[&] {

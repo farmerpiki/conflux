@@ -520,7 +520,8 @@ queues, unfinished work, or live task allocations; and checks idle RSS/FD drift
 against configurable budgets (32 MiB idle RSS growth, 64 MiB peak growth, and
 two extra idle FDs by default). Recovery p99 must stay within twice the baseline
 p99 by default; both phases use identical traffic. Static pipe saturation returns
-a retryable 503.
+a retryable 503 after a bounded wait: at most one waiting response per splice
+pipe, before committing headers, limited by the configured send timeout.
 The existing worker-offload rejection contract returns 500 with `offload queue
 full`; the driver accepts only that specific 500 during overload. Driver capacity
 drops are recorded separately and fail below the overload rate. Latency includes

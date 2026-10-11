@@ -300,6 +300,20 @@ void Ring::set_send_queued(
 	}
 }
 
+void Ring::set_streamed_admission_waiting(
+	Conn &conn,
+	bool waiting) noexcept {
+	if (conn.streamed_admission_waiting == waiting) {
+		return;
+	}
+	conn.streamed_admission_waiting = waiting;
+	if (waiting) {
+		++streamed_admissions_waiting_;
+	} else {
+		--streamed_admissions_waiting_;
+	}
+}
+
 void Ring::defer_queue_send_if_current(
 	int fd,
 	std::uint32_t gen) {

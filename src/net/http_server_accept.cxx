@@ -150,6 +150,7 @@ void Ring::reset_accepted_connection(
 	conn.streamed_delivered = 0;
 	conn.streamed_splice_in_flight = false;
 	conn.streamed_body_waiting = false;
+	set_streamed_admission_waiting(conn, false);
 	conn.streamed_pipe.reset();
 	conn.zc_state.waiting_notification = false;
 	conn.zc_abort_queued = false;

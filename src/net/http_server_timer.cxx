@@ -232,6 +232,10 @@ void Ring::handle_connection_timer(
 		return;
 	}
 	if (request_timeout_ms != 0 && conn.send_queued && now - conn.send_started > req_limit) {
+		if (conn.streamed_admission_waiting) {
+			reject_streamed_admission(conn.fd, conn);
+			return;
+		}
 		{
 			std::scoped_lock lock{metrics_mu_};
 			++pressure_counters_.connections_closed_for_pressure;

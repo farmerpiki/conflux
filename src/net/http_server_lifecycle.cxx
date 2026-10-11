@@ -75,6 +75,7 @@ void Ring::conn_erase(
 		conn.sse_channel->close(); // notify handler std::thread
 	}
 	retire_incremental_partial(fd, gen, conn);
+	set_streamed_admission_waiting(conn, false);
 	set_send_queued(conn, false);
 	++conn.gen; // prevent a second Close CQE from erasing the next tenant
 	conn.fd = -1;
@@ -409,6 +410,10 @@ void Ring::queue_close(
 			}
 			abort_zc_connection_or_defer(fd, fd_table[ufd].gen);
 			return;
+		}
+		if (fd_table[ufd].streamed_admission_waiting) {
+			set_streamed_admission_waiting(fd_table[ufd], false);
+			set_send_queued(fd_table[ufd], false);
 		}
 		if (fd_table[ufd].streamed_body_waiting) {
 			fd_table[ufd].streamed_body_waiting = false;

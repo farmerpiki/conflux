@@ -171,6 +171,7 @@ void Ring::enter_ring_fatal(
 void Ring::close_tracked_fds_sync() noexcept {
 	for (auto &conn: fd_table) {
 		if (conn.fd >= 0) {
+			set_streamed_admission_waiting(conn, false);
 			set_send_queued(conn, false);
 			::close(conn.fd);
 			conn.fd = -1;
