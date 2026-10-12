@@ -1541,7 +1541,6 @@ private:
 		commit();
 		return input_.substr(start, pos_ - start);
 	}
-	[[nodiscard]] std::expected<std::string_view, JsonError> parse_number_lexeme();
 	[[nodiscard]] std::expected<void, JsonError> parse_number_into_val();
 	template<ParseMode Mode>
 	[[nodiscard]] std::expected<void, JsonError> prepare_object_value_impl() {

@@ -26,22 +26,8 @@ root::Task<std::size_t> FileReader::readv_into(
 	FileHandle const &fh,
 	std::uint64_t offset,
 	std::vector<iovec> iovecs) {
-	auto [task, src, sqe] = prepare_sqe_direct<std::size_t>();
-	if (!sqe) {
-		return std::move(task);
-	}
-	auto iov_owner = std::make_unique<std::vector<iovec>>(std::move(iovecs));
-	visit_fd(fh, [&](RingFd auto fd) {
-		sqe.prep_readv(fd, iov_owner->data(), static_cast<unsigned>(iov_owner->size()), offset);
-	});
-	auto [slot, gen] =
-		reserve_bridge_direct<std::size_t>(std::move(src), [iov_owner = std::move(iov_owner)](IoResult r) mutable {
-			return static_cast<std::size_t>(r.res);
-		});
-	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
-	return std::move(task);
+	return readv2_into(fh, offset, std::move(iovecs), 0);
 }
-
 root::Task<FileReader::ReadFixedResult> FileReader::read_fixed(
 	FileHandle const &fh,
 	std::uint64_t offset,
@@ -169,22 +155,8 @@ root::Task<std::size_t> FileReader::writev_into(
 	FileHandle const &fh,
 	std::uint64_t offset,
 	std::vector<iovec> iovecs) {
-	auto [task, src, sqe] = prepare_sqe_direct<std::size_t>();
-	if (!sqe) {
-		return std::move(task);
-	}
-	auto iov_owner = std::make_unique<std::vector<iovec>>(std::move(iovecs));
-	visit_fd(fh, [&](RingFd auto fd) {
-		sqe.prep_writev(fd, iov_owner->data(), static_cast<unsigned>(iov_owner->size()), offset);
-	});
-	auto [slot, gen] =
-		reserve_bridge_direct<std::size_t>(std::move(src), [iov_owner = std::move(iov_owner)](IoResult r) mutable {
-			return static_cast<std::size_t>(r.res);
-		});
-	io_uring_sqe_set_data64(sqe.raw(), encode_ud_(slot, gen));
-	return std::move(task);
+	return writev2_into(fh, offset, std::move(iovecs), 0);
 }
-
 root::Task<std::size_t> FileReader::readv2_into(
 	FileHandle const &fh,
 	std::uint64_t offset,

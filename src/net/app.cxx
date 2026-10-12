@@ -61,10 +61,10 @@ template<class T>
 }
 
 template<class T>
-struct IsTaskResult : std::false_type {};
+struct IsTaskResult : std::false_type { };
 
 template<class T>
-struct IsTaskResult<conflux::work::root::Task<T>> : std::true_type {};
+struct IsTaskResult<conflux::work::root::Task<T>> : std::true_type { };
 
 template<class T>
 inline constexpr bool IsTaskResultV = IsTaskResult<std::remove_cvref_t<T>>::value;
@@ -84,7 +84,7 @@ struct TupleAllCopyConstructible;
 
 template<class... Args>
 struct TupleAllCopyConstructible<std::tuple<Args...>>
-	: std::bool_constant<(std::copy_constructible<std::remove_cvref_t<Args>> && ...)> {};
+	: std::bool_constant<(std::copy_constructible<std::remove_cvref_t<Args>> && ...)> { };
 
 template<class Tuple>
 inline constexpr bool TupleAllCopyConstructibleV = TupleAllCopyConstructible<std::remove_cvref_t<Tuple>>::value;
@@ -390,7 +390,7 @@ public:
 			App &app,
 			std::size_t index)
 			: app_(std::addressof(app))
-			, index_(index) {}
+			, index_(index) { }
 
 		RouteRef &name(
 			std::string_view value) {
@@ -1085,7 +1085,7 @@ public:
 		if (states_->contains(key)) {
 			state_issues_.push_back(detail::duplicate_state_message<T>());
 		}
-		(*states_)[key] = std::shared_ptr<void>{std::addressof(value), [](void *) {}};
+		(*states_)[key] = std::shared_ptr<void>{std::addressof(value), [](void *) { }};
 		return *this;
 	}
 	template<class T>
@@ -1236,7 +1236,7 @@ public:
 			App &app,
 			std::string_view prefix)
 			: app_(app)
-			, prefix_(prefix) {}
+			, prefix_(prefix) { }
 		Group(
 			Group const &parent,
 			std::string prefix)
@@ -1247,7 +1247,7 @@ public:
 			, max_body_size_(parent.max_body_size_)
 			, timeout_(parent.timeout_)
 			, rate_limit_(parent.rate_limit_)
-			, bearer_token_policy_(parent.bearer_token_policy_) {}
+			, bearer_token_policy_(parent.bearer_token_policy_) { }
 
 		[[nodiscard]] std::string full_path(
 			std::string_view path) const {
@@ -1639,97 +1639,25 @@ public:
 	[[nodiscard]] static auto make_field_arg(
 		conflux::http::RequestView const &req) {
 		if constexpr (detail::QueryArg<Clean>) {
-			using QueryValue = typename detail::QueryType<Clean>::type;
-			if constexpr (std::same_as<QueryValue, std::string_view>) {
-				if constexpr (detail::QueryType<Clean>::required) {
-					return Clean{
-						.value = detail::extract_or_throw(
-							req.template query_as<QueryValue>(detail::QueryType<Clean>::name.view()),
-							"Query")};
-				} else {
-					return Clean{.value = req.query_value(detail::QueryType<Clean>::name.view())};
-				}
-			} else if constexpr (detail::OptionalFieldValue<QueryValue>) {
-				using FieldValue = typename detail::OptionalFieldType<QueryValue>::type;
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template optional_query_as<FieldValue>(detail::QueryType<Clean>::name.view()),
-						"Query")};
-			} else {
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template query_as<QueryValue>(detail::QueryType<Clean>::name.view()),
-						"Query")};
-			}
+			return detail::make_named_field_arg<Clean, detail::QueryType<Clean>>(
+				req.query,
+				HttpFieldSource::query,
+				"Query");
 		} else if constexpr (detail::HeaderArg<Clean>) {
-			using HeaderValue = typename detail::HeaderType<Clean>::type;
-			if constexpr (std::same_as<HeaderValue, std::string_view>) {
-				if constexpr (detail::HeaderType<Clean>::required) {
-					return Clean{
-						.value = detail::extract_or_throw(
-							req.template header_as<HeaderValue>(detail::HeaderType<Clean>::name.view()),
-							"Header")};
-				} else {
-					return Clean{.value = req.header(detail::HeaderType<Clean>::name.view())};
-				}
-			} else if constexpr (detail::OptionalFieldValue<HeaderValue>) {
-				using FieldValue = typename detail::OptionalFieldType<HeaderValue>::type;
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template optional_header_as<FieldValue>(detail::HeaderType<Clean>::name.view()),
-						"Header")};
-			} else {
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template header_as<HeaderValue>(detail::HeaderType<Clean>::name.view()),
-						"Header")};
-			}
+			return detail::make_named_field_arg<Clean, detail::HeaderType<Clean>>(
+				req.headers,
+				HttpFieldSource::headers,
+				"Header");
 		} else if constexpr (detail::CookieArg<Clean>) {
-			using CookieValue = typename detail::CookieType<Clean>::type;
-			if constexpr (std::same_as<CookieValue, std::string_view>) {
-				if constexpr (detail::CookieType<Clean>::required) {
-					return Clean{
-						.value = detail::extract_or_throw(
-							req.template cookie_as<CookieValue>(detail::CookieType<Clean>::name.view()),
-							"Cookie")};
-				} else {
-					return Clean{.value = req.cookie(detail::CookieType<Clean>::name.view())};
-				}
-			} else if constexpr (detail::OptionalFieldValue<CookieValue>) {
-				using FieldValue = typename detail::OptionalFieldType<CookieValue>::type;
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template optional_cookie_as<FieldValue>(detail::CookieType<Clean>::name.view()),
-						"Cookie")};
-			} else {
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template cookie_as<CookieValue>(detail::CookieType<Clean>::name.view()),
-						"Cookie")};
-			}
+			return detail::make_named_field_arg<Clean, detail::CookieType<Clean>>(
+				req.cookies,
+				HttpFieldSource::cookies,
+				"Cookie");
 		} else if constexpr (detail::FormArg<Clean>) {
-			using FormValue = typename detail::FormType<Clean>::type;
-			if constexpr (std::same_as<FormValue, std::string_view>) {
-				if constexpr (detail::FormType<Clean>::required) {
-					return Clean{
-						.value = detail::extract_or_throw(
-							req.template form_as<FormValue>(detail::FormType<Clean>::name.view()),
-							"Form")};
-				} else {
-					return Clean{.value = req.form_value(detail::FormType<Clean>::name.view())};
-				}
-			} else if constexpr (detail::OptionalFieldValue<FormValue>) {
-				using FieldValue = typename detail::OptionalFieldType<FormValue>::type;
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template optional_form_as<FieldValue>(detail::FormType<Clean>::name.view()),
-						"Form")};
-			} else {
-				return Clean{
-					.value = detail::extract_or_throw(
-						req.template form_as<FormValue>(detail::FormType<Clean>::name.view()),
-						"Form")};
-			}
+			return detail::make_named_field_arg<Clean, detail::FormType<Clean>>(
+				req.form,
+				HttpFieldSource::form,
+				"Form");
 #if CONFLUX_HAS_JSON
 		} else if constexpr (detail::QueryParamsArg<Clean>) {
 			using QueryValue = typename detail::QueryParamsType<Clean>::type;

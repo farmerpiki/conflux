@@ -50,7 +50,7 @@ template<class T>
 }
 
 template<class T>
-struct OptionalFieldType {};
+struct OptionalFieldType { };
 
 template<class T>
 struct OptionalFieldType<std::optional<T>> {
@@ -59,6 +59,24 @@ struct OptionalFieldType<std::optional<T>> {
 
 template<class T>
 concept OptionalFieldValue = requires { typename OptionalFieldType<std::remove_cvref_t<T>>::type; };
+
+template<class Clean, class Traits, class Fields>
+[[nodiscard]] Clean make_named_field_arg(
+	Fields const &fields,
+	HttpFieldSource source,
+	std::string_view extractor) {
+	using Value = typename Traits::type;
+	auto const name = Traits::name.view();
+	if constexpr (std::same_as<Value, std::string_view> && !Traits::required) {
+		return Clean{.value = fields[name]};
+	} else if constexpr (detail::OptionalFieldValue<Value>) {
+		using FieldValue = typename detail::OptionalFieldType<Value>::type;
+		return Clean{
+			.value = detail::extract_or_throw(http_field_optional_as<FieldValue>(fields, source, name), extractor)};
+	} else {
+		return Clean{.value = detail::extract_or_throw(http_field_as<Value>(fields, source, name), extractor)};
+	}
+}
 
 [[nodiscard]] std::optional<std::pair<std::string_view, std::string_view>> path_param_at(
 	conflux::http::RequestView const &req,
@@ -91,9 +109,11 @@ template<class T>
 }
 
 #if CONFLUX_HAS_JSON
-template<class T, class Members, std::size_t... Is>
-[[nodiscard]] T extract_query_params_impl(
-	conflux::http::RequestView const &req,
+template<class T, class Fields, class Members, std::size_t... Is>
+[[nodiscard]] T extract_field_params_impl(
+	Fields const &fields,
+	HttpFieldSource source,
+	std::string_view extractor,
 	Members const &members,
 	std::index_sequence<Is...>) {
 	T out{};
@@ -104,10 +124,10 @@ template<class T, class Members, std::size_t... Is>
 			if constexpr (OptionalFieldValue<MemberValue>) {
 				using FieldValue = typename OptionalFieldType<MemberValue>::type;
 				out.*(member.pointer) =
-					extract_or_throw(req.template optional_query_as<FieldValue>(member.name), "QueryParams");
+					extract_or_throw(http_field_optional_as<FieldValue>(fields, source, member.name), extractor);
 			} else {
 				out.*(member.pointer) =
-					extract_or_throw(req.template query_as<MemberValue>(member.name), "QueryParams");
+					extract_or_throw(http_field_as<MemberValue>(fields, source, member.name), extractor);
 			}
 		}(),
 		...);
@@ -118,40 +138,22 @@ template<class T>
 [[nodiscard]] T extract_query_params(
 	conflux::http::RequestView const &req) {
 	auto const members = conflux::json::JsonMembers<T>::members();
-	return extract_query_params_impl<T>(
-		req,
+	return extract_field_params_impl<T>(
+		req.query,
+		HttpFieldSource::query,
+		"QueryParams",
 		members,
 		std::make_index_sequence<std::tuple_size_v<std::remove_cvref_t<decltype(members)>>>{});
-}
-
-template<class T, class Members, std::size_t... Is>
-[[nodiscard]] T extract_form_params_impl(
-	conflux::http::RequestView const &req,
-	Members const &members,
-	std::index_sequence<Is...>) {
-	T out{};
-	(
-		[&] {
-			auto const &member = std::get<Is>(members);
-			using MemberValue = std::remove_cvref_t<decltype(out.*(member.pointer))>;
-			if constexpr (OptionalFieldValue<MemberValue>) {
-				using FieldValue = typename OptionalFieldType<MemberValue>::type;
-				out.*(member.pointer) =
-					extract_or_throw(req.template optional_form_as<FieldValue>(member.name), "FormParams");
-			} else {
-				out.*(member.pointer) = extract_or_throw(req.template form_as<MemberValue>(member.name), "FormParams");
-			}
-		}(),
-		...);
-	return out;
 }
 
 template<class T>
 [[nodiscard]] T extract_form_params(
 	conflux::http::RequestView const &req) {
 	auto const members = conflux::json::JsonMembers<T>::members();
-	return extract_form_params_impl<T>(
-		req,
+	return extract_field_params_impl<T>(
+		req.form,
+		HttpFieldSource::form,
+		"FormParams",
 		members,
 		std::make_index_sequence<std::tuple_size_v<std::remove_cvref_t<decltype(members)>>>{});
 }

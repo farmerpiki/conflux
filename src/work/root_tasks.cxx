@@ -40,100 +40,24 @@ struct TaskPromiseReturn<void> {
 	void return_void() { auto _ = state_->try_set_value(Success<void>{}); }
 };
 template<work_value T>
-struct TaskAwaiter {
-	std::shared_ptr<ControlBlockInterface<T>> state_;
-	std::source_location loc_{};
-	bool ready_callback_already_installed_{false};
-	bool ready_callback_installed_{false};
-	TaskAwaiter() = default;
-	// HACK: GCC 15 emits an undefined `.Lsrc_locN` when a current() default is
-	// expanded in a templated await operator.
-	explicit TaskAwaiter(
-		std::shared_ptr<ControlBlockInterface<T>> state) noexcept
-		: state_{std::move(state)}
-		, loc_{state_ ? state_->spawn_location() : std::source_location{}} {}
-	TaskAwaiter(
-		TaskAwaiter &&other) noexcept
-		: state_{std::move(other.state_)}
-		, loc_{other.loc_}
-		, ready_callback_already_installed_{std::exchange(other.ready_callback_already_installed_, false)}
-		, ready_callback_installed_{std::exchange(other.ready_callback_installed_, false)} {}
-	TaskAwaiter &operator =(
-		TaskAwaiter &&other) noexcept {
-		if (this != &other) {
-			clear_ready_callback_if_installed();
-			state_ = std::move(other.state_);
-			loc_ = other.loc_;
-			ready_callback_already_installed_ = std::exchange(other.ready_callback_already_installed_, false);
-			ready_callback_installed_ = std::exchange(other.ready_callback_installed_, false);
-		}
-		return *this;
-	}
-	TaskAwaiter(TaskAwaiter const &) = delete;
-	TaskAwaiter &operator =(TaskAwaiter const &) = delete;
-	~TaskAwaiter() noexcept { clear_ready_callback_if_installed(); }
-	[[nodiscard]] bool await_ready() const noexcept { return !state_ || state_->ready(); }
-	[[nodiscard]] bool await_suspend(
-		std::coroutine_handle<> h) noexcept {
-		auto result = state_->try_set_on_ready(
-			::conflux::detail::small_move_only_function<void()>{[h]() noexcept { h.resume(); }});
-		switch (result.status) {
-		case ReadyRegistration::installed        : ready_callback_installed_ = true; return true;
-		case ReadyRegistration::already_ready    :
-		case ReadyRegistration::empty            : return false;
-		case ReadyRegistration::already_installed: ready_callback_already_installed_ = true; return false;
-		}
-		std::unreachable();
-	}
-	decltype(auto) await_resume() {
-		ready_callback_installed_ = false;
-		if (!state_) [[unlikely]] {
-			raise_join_consumed_handle(loc_);
-		}
-		if (ready_callback_already_installed_) [[unlikely]] {
-			throw JoinError{JoinError::reason::ready_callback_already_installed, loc_};
-		}
-		auto outcome = state_->try_take_ready_outcome();
-		if (!outcome) [[unlikely]] {
-			raise_join_not_ready(loc_);
-		}
-		return std::move(*outcome).visit([](auto &&arm) -> std::conditional_t<std::is_void_v<T>, void, T> {
-			using arm_t = std::remove_cvref_t<decltype(arm)>;
-			if constexpr (std::same_as<arm_t, Success<T>>) {
-				if constexpr (!std::is_void_v<T>) {
-					return std::move(arm.value);
-				}
-			} else if constexpr (std::same_as<arm_t, Failure>) {
-				std::rethrow_exception(arm.error);
-			} else {
-				throw CancelledError{arm.reason};
-			}
-		});
-	}
-	void clear_ready_callback_if_installed() noexcept {
-		if (ready_callback_installed_ && state_) {
-			auto _ = state_->clear_on_ready();
-			ready_callback_installed_ = false;
-		}
-	}
-};
-template<work_value T>
 struct OutcomeAwaiter {
 	std::shared_ptr<ControlBlockInterface<T>> state_;
 	std::source_location loc_{};
 	bool ready_callback_already_installed_{false};
 	bool ready_callback_installed_{false};
 	OutcomeAwaiter() = default;
+	// HACK: GCC 15 emits an undefined `.Lsrc_locN` when a current() default is
+	// expanded in a templated await operator.
 	explicit OutcomeAwaiter(
 		std::shared_ptr<ControlBlockInterface<T>> state) noexcept
 		: state_{std::move(state)}
-		, loc_{state_ ? state_->spawn_location() : std::source_location{}} {}
+		, loc_{state_ ? state_->spawn_location() : std::source_location{}} { }
 	OutcomeAwaiter(
 		OutcomeAwaiter &&other) noexcept
 		: state_{std::move(other.state_)}
 		, loc_{other.loc_}
 		, ready_callback_already_installed_{std::exchange(other.ready_callback_already_installed_, false)}
-		, ready_callback_installed_{std::exchange(other.ready_callback_installed_, false)} {}
+		, ready_callback_installed_{std::exchange(other.ready_callback_installed_, false)} { }
 	OutcomeAwaiter &operator =(
 		OutcomeAwaiter &&other) noexcept {
 		if (this != &other) {
@@ -161,7 +85,7 @@ struct OutcomeAwaiter {
 		}
 		std::unreachable();
 	}
-	Outcome<T> await_resume() {
+	[[nodiscard]] std::optional<Outcome<T>> take_ready_outcome() {
 		ready_callback_installed_ = false;
 		if (!state_) [[unlikely]] {
 			raise_join_consumed_handle(loc_);
@@ -173,13 +97,33 @@ struct OutcomeAwaiter {
 		if (!outcome) [[unlikely]] {
 			raise_join_not_ready(loc_);
 		}
-		return std::move(*outcome);
+		return outcome;
 	}
+	Outcome<T> await_resume() { return std::move(*take_ready_outcome()); }
 	void clear_ready_callback_if_installed() noexcept {
 		if (ready_callback_installed_ && state_) {
 			auto _ = state_->clear_on_ready();
 			ready_callback_installed_ = false;
 		}
+	}
+};
+template<work_value T>
+struct TaskAwaiter : OutcomeAwaiter<T> {
+	using OutcomeAwaiter<T>::OutcomeAwaiter;
+	decltype(auto) await_resume() {
+		auto outcome = this->take_ready_outcome();
+		return std::move(*outcome).visit([](auto &&arm) -> std::conditional_t<std::is_void_v<T>, void, T> {
+			using arm_t = std::remove_cvref_t<decltype(arm)>;
+			if constexpr (std::same_as<arm_t, Success<T>>) {
+				if constexpr (!std::is_void_v<T>) {
+					return std::move(arm.value);
+				}
+			} else if constexpr (std::same_as<arm_t, Failure>) {
+				std::rethrow_exception(arm.error);
+			} else {
+				throw CancelledError{arm.reason};
+			}
+		});
 	}
 };
 template<class A>
@@ -201,7 +145,7 @@ class BasicResult {
 	explicit BasicResult(
 		std::shared_ptr<detail::ControlBlockInterface<T>> state) noexcept
 		: state_{std::move(state)}
-		, state_js_{state_ ? join_state::joinable : join_state::empty} {}
+		, state_js_{state_ ? join_state::joinable : join_state::empty} { }
 	[[nodiscard]] std::shared_ptr<detail::ControlBlockInterface<T>> consume(
 		join_state target) noexcept {
 		if (state_js_ != join_state::joinable) {
@@ -248,7 +192,7 @@ public:
 	BasicResult(
 		BasicResult &&other) noexcept
 		: state_{std::move(other.state_)}
-		, state_js_{std::exchange(other.state_js_, join_state::empty)} {}
+		, state_js_{std::exchange(other.state_js_, join_state::empty)} { }
 	BasicResult &operator =(
 		BasicResult &&other) noexcept {
 		if (this != &other) {
@@ -360,7 +304,7 @@ public:
 	Cancellation() = default;
 	explicit Cancellation(
 		TaskControl control) noexcept
-		: control_{std::move(control)} {}
+		: control_{std::move(control)} { }
 	[[nodiscard]] bool requested() const noexcept { return control_.cancel_requested(); }
 	[[nodiscard]] CancelReason reason(
 		CancelReason fallback = CancelReason::requested) const noexcept {
@@ -387,13 +331,13 @@ public:
 			: parent_control_{std::move(parent.control_)}
 			, generation_{parent_control_.bind_child_for_cancellation(task.control())}
 			, inner_{std::move(task).operator co_await()}
-			, armed_{generation_ != 0} {}
+			, armed_{generation_ != 0} { }
 		child_cancel_awaiter(
 			child_cancel_awaiter &&other) noexcept
 			: parent_control_{std::move(other.parent_control_)}
 			, generation_{std::exchange(other.generation_, 0)}
 			, inner_{std::move(other.inner_)}
-			, armed_{std::exchange(other.armed_, false)} {}
+			, armed_{std::exchange(other.armed_, false)} { }
 		child_cancel_awaiter &operator =(child_cancel_awaiter &&) = delete;
 		child_cancel_awaiter(child_cancel_awaiter const &) = delete;
 		child_cancel_awaiter &operator =(child_cancel_awaiter const &) = delete;
@@ -440,7 +384,7 @@ public:
 		Task<T> &&task,
 		std::source_location origin) noexcept
 		: inner_{std::move(task)}
-		, origin_{origin} {}
+		, origin_{origin} { }
 	JoinTask(JoinTask &&) noexcept = default;
 	JoinTask &operator =(
 		JoinTask &&other) noexcept {
@@ -533,7 +477,7 @@ class BasicJoinHandle {
 	explicit BasicJoinHandle(
 		std::shared_ptr<detail::ControlBlockInterface<T>> state) noexcept
 		: state_{std::move(state)}
-		, live_{static_cast<bool>(state_)} {}
+		, live_{static_cast<bool>(state_)} { }
 	[[nodiscard]] std::shared_ptr<detail::ControlBlockInterface<T>> consume() noexcept {
 		if (!live_) {
 			return {};
@@ -563,7 +507,7 @@ public:
 	BasicJoinHandle(
 		BasicJoinHandle &&other) noexcept
 		: state_{std::move(other.state_)}
-		, live_{std::exchange(other.live_, false)} {}
+		, live_{std::exchange(other.live_, false)} { }
 	BasicJoinHandle &operator =(
 		BasicJoinHandle &&other) noexcept {
 		if (this != &other) {
@@ -802,12 +746,12 @@ public:
 		Sink sink = {})
 		: value_{std::move(value)}
 		, sink_{std::move(sink)}
-		, armed_{true} {}
+		, armed_{true} { }
 	scoped_abandon(
 		scoped_abandon &&other) noexcept
 		: value_{std::move(other.value_)}
 		, sink_{std::move(other.sink_)}
-		, armed_{std::exchange(other.armed_, false)} {}
+		, armed_{std::exchange(other.armed_, false)} { }
 	scoped_abandon &operator =(scoped_abandon &&) = delete;
 	scoped_abandon(scoped_abandon const &) = delete;
 	scoped_abandon &operator =(scoped_abandon const &) = delete;
@@ -898,7 +842,7 @@ template<class Fn>
 using cancellable_task_result_t = std::invoke_result_t<std::decay_t<Fn> &, Cancellation>;
 
 template<class T>
-struct is_task_result : std::false_type {};
+struct is_task_result : std::false_type { };
 template<work_value T>
 struct is_task_result<Task<T>> : std::true_type {
 	using value_type = T;
