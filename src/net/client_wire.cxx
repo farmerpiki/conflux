@@ -16,45 +16,6 @@ using namespace conflux::http;
 	return !is_request_controlled_header(name);
 }
 
-[[nodiscard]] bool valid_token_char(
-	char c) noexcept {
-	auto const u = static_cast<unsigned char>(c);
-	if (u >= 0x80U) {
-		return false;
-	}
-	return (c >= '0' && c <= '9')
-		|| (c >= 'a' && c <= 'z')
-		|| (c >= 'A' && c <= 'Z')
-		|| c == '!'
-		|| c == '#'
-		|| c == '$'
-		|| c == '%'
-		|| c == '&'
-		|| c == '\''
-		|| c == '*'
-		|| c == '+'
-		|| c == '-'
-		|| c == '.'
-		|| c == '^'
-		|| c == '_'
-		|| c == '`'
-		|| c == '|'
-		|| c == '~';
-}
-
-[[nodiscard]] bool valid_token(
-	std::string_view value) noexcept {
-	return !value.empty() && std::ranges::all_of(value, valid_token_char);
-}
-
-[[nodiscard]] bool valid_field_value(
-	std::string_view value) noexcept {
-	return std::ranges::none_of(value, [](char c) noexcept {
-		auto const u = static_cast<unsigned char>(c);
-		return (u < 0x20U && c != '\t') || u == 0x7FU;
-	});
-}
-
 [[nodiscard]] bool valid_request_target_part(
 	std::string_view value) noexcept {
 	return std::ranges::none_of(value, [](char c) noexcept {
@@ -101,7 +62,7 @@ struct EffectiveRequestHeader {
 			.phase = HttpPhase::write,
 			.message = "invalid URL scheme or port"};
 	}
-	if (!valid_token(req.method())) {
+	if (!is_valid_header_name(req.method())) {
 		return HttpError{
 			.kind = HttpErrorKind::protocol,
 			.phase = HttpPhase::write,
@@ -139,13 +100,13 @@ struct EffectiveRequestHeader {
 		if (!header.emit) {
 			continue;
 		}
-		if (!valid_token(header.name)) {
+		if (!is_valid_header_name(header.name)) {
 			return HttpError{
 				.kind = HttpErrorKind::protocol,
 				.phase = HttpPhase::write,
 				.message = "invalid HTTP header name"};
 		}
-		if (!valid_field_value(header.value)) {
+		if (!is_valid_header_value(header.value)) {
 			return HttpError{
 				.kind = HttpErrorKind::protocol,
 				.phase = HttpPhase::write,
@@ -477,7 +438,7 @@ void accumulate_telemetry(
 	parsed.status = status;
 	if (sp2 != std::string_view::npos) {
 		auto const reason = rest.substr(sp2 + 1);
-		if (!client_wire_detail::valid_field_value(reason)) {
+		if (!is_valid_header_value(reason)) {
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::protocol,
@@ -500,7 +461,7 @@ void accumulate_telemetry(
 		}
 		auto k = hdr.substr(0, colon);
 		auto v = hdr.substr(colon + 1);
-		if (!client_wire_detail::valid_token(k) || !client_wire_detail::valid_field_value(v)) {
+		if (!is_valid_header_name(k) || !is_valid_header_value(v)) {
 			return std::unexpected(
 				HttpError{
 					.kind = HttpErrorKind::protocol,

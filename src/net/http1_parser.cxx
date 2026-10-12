@@ -35,32 +35,6 @@ struct ParsedRequest {
 } // namespace conflux::http1
 namespace {
 
-constexpr bool is_tchar(
-	char c) noexcept {
-	auto const u = static_cast<unsigned char>(c);
-	if (u >= 0x80U) {
-		return false;
-	}
-	switch (c) {
-	case '!':
-	case '#':
-	case '$':
-	case '%':
-	case '&':
-	case '\'':
-	case '*':
-	case '+':
-	case '-':
-	case '.':
-	case '^':
-	case '_':
-	case '`':
-	case '|':
-	case '~' : return true;
-	default  : return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-	}
-}
-
 constexpr bool is_request_target_char(
 	char c) noexcept {
 	auto const u = static_cast<unsigned char>(c);
@@ -190,7 +164,7 @@ struct HeaderBlockResult {
 	}
 
 	out.method = req_line.substr(0, sp1);
-	if (!std::ranges::all_of(out.method, is_tchar)) {
+	if (!conflux::http::is_valid_header_name(out.method)) {
 		return conflux::http1::ParseStatus::BadRequest;
 	}
 
@@ -209,17 +183,6 @@ struct HeaderBlockResult {
 	}
 
 	return conflux::http1::ParseStatus::Ok;
-}
-
-[[nodiscard]] bool is_valid_http1_field_value(
-	std::string_view field_value) noexcept {
-	for (auto c: field_value) {
-		auto const u = static_cast<unsigned char>(c);
-		if ((u < 0x20 && u != '\t') || u == 0x7F) {
-			return false;
-		}
-	}
-	return true;
 }
 
 [[nodiscard]] std::string_view trim_http1_ows(
@@ -247,11 +210,11 @@ struct HeaderBlockResult {
 		return conflux::http1::ParseStatus::BadRequest;
 	}
 	auto name = line.substr(0, colon);
-	if (!std::ranges::all_of(name, is_tchar)) {
+	if (!conflux::http::is_valid_header_name(name)) {
 		return conflux::http1::ParseStatus::BadRequest;
 	}
 	auto field_value = trim_http1_ows(line.substr(colon + 1));
-	if (!is_valid_http1_field_value(field_value)) {
+	if (!conflux::http::is_valid_header_value(field_value)) {
 		return conflux::http1::ParseStatus::BadRequest;
 	}
 	out.headers.emplace_back(name, field_value);
