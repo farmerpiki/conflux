@@ -467,7 +467,8 @@ bool is_same_node(
 	return a.storage_ == b.storage_ && a.idx_ == b.idx_;
 }
 
-bool is_value_equal(
+template<bool Exact>
+bool NodeRef::value_equal(
 	NodeRef a,
 	NodeRef b) {
 	std::vector<std::pair<NodeRef, NodeRef>> pending;
@@ -498,6 +499,10 @@ bool is_value_equal(
 				auto la = a.storage_->bytes_at(a.rec().off, a.rec().len, a.rec().flags);
 				auto lb = b.storage_->bytes_at(b.rec().off, b.rec().len, b.rec().flags);
 				if (la != lb) {
+					if constexpr (Exact) {
+						return false;
+					}
+
 					auto fa = JsonNumberView{la, a.rec().flags, a.rec()._raw}.to_f64();
 					auto fb = JsonNumberView{lb, b.rec().flags, b.rec()._raw}.to_f64();
 					if (!fa || !fb || *fa != *fb) {
@@ -539,72 +544,16 @@ bool is_value_equal(
 	return true;
 }
 
+bool is_value_equal(
+	NodeRef a,
+	NodeRef b) {
+	return NodeRef::value_equal<false>(a, b);
+}
+
 bool is_value_equal_exact(
 	NodeRef a,
 	NodeRef b) {
-	std::vector<std::pair<NodeRef, NodeRef>> pending;
-	pending.emplace_back(a, b);
-	while (!pending.empty()) {
-		auto const pair = pending.back();
-		pending.pop_back();
-		a = pair.first;
-		b = pair.second;
-		if (a.rec().kind != b.rec().kind) {
-			return false;
-		}
-		switch (a.rec().kind) {
-		case NodeKind::null_: break;
-		case NodeKind::boolean:
-			if (a.rec().bool_val != b.rec().bool_val) {
-				return false;
-			}
-			break;
-		case NodeKind::string_:
-			if (a.storage_->bytes_at(a.rec().off, a.rec().len, a.rec().flags)
-				!= b.storage_->bytes_at(b.rec().off, b.rec().len, b.rec().flags)) {
-				return false;
-			}
-			break;
-		case NodeKind::number:
-			{
-				auto la = a.storage_->bytes_at(a.rec().off, a.rec().len, a.rec().flags);
-				auto lb = b.storage_->bytes_at(b.rec().off, b.rec().len, b.rec().flags);
-				if (la != lb) {
-					return false;
-				}
-				break;
-			}
-		case NodeKind::array_:
-			{
-				ArrayView const av{a.storage_, a.rec().off, a.rec().len};
-				ArrayView const bv{b.storage_, b.rec().off, b.rec().len};
-				if (av.size() != bv.size()) {
-					return false;
-				}
-				for (std::size_t i = av.size(); i > 0; --i) {
-					pending.emplace_back(*av.element(i - 1), *bv.element(i - 1));
-				}
-				break;
-			}
-		case NodeKind::object:
-			{
-				ObjectView const ao{a.storage_, a.rec().off, a.rec().len, a.idx_};
-				ObjectView const bo{b.storage_, b.rec().off, b.rec().len, b.idx_};
-				if (ao.size() != bo.size()) {
-					return false;
-				}
-				for (auto member: ao.members()) {
-					auto found = bo.find_member(member.name);
-					if (!found) {
-						return false;
-					}
-					pending.emplace_back(member.value, *found);
-				}
-				break;
-			}
-		}
-	}
-	return true;
+	return NodeRef::value_equal<true>(a, b);
 }
 
 std::size_t NodeIdentityHash::operator ()(

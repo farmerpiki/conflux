@@ -1436,6 +1436,9 @@ private:
 	[[nodiscard]] std::expected<std::size_t, JsonError> skip_ws_checked_fast_impl();
 	[[nodiscard]] std::expected<std::size_t, JsonError> skip_ws_checked_fast();
 	void adv(std::size_t n = 1) noexcept;
+	template<char Quote>
+	[[nodiscard]] std::expected<void, JsonError>
+	parse_quoted_str_into_token(LimitOption max_sz, JsonStringToken &tok_out);
 	[[nodiscard]] std::expected<void, JsonError> parse_str_into_token(LimitOption max_sz, JsonStringToken &tok_out);
 	[[nodiscard]] std::expected<void, JsonError> parse_str_sq_into_token(LimitOption max_sz, JsonStringToken &tok_out);
 	template<ParseMode Mode>
@@ -2473,6 +2476,8 @@ class NodeRef {
 	bool friend is_value_equal(NodeRef, NodeRef);
 	bool friend is_value_equal_exact(NodeRef, NodeRef);
 	friend struct NodeIdentityHash;
+	template<bool Exact>
+	[[nodiscard]] static bool value_equal(NodeRef a, NodeRef b);
 	NodeRef(
 		DocumentStorage const *s,
 		std::size_t i) noexcept

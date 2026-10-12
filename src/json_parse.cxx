@@ -258,7 +258,7 @@ next_ws:;
 				ensure_string_arena_decode_capacity((pos - start_pos) + 32U);
 				std::size_t const arena_off = store.string_arena.size();
 				store.string_arena.append(src.data() + start_pos, pos - start_pos);
-				return parse_str_decode_tail(arena_off);
+				return parse_str_decode_tail<'"'>(arena_off);
 			}
 			std::size_t const seq = utf8_seq_len(c);
 			if (seq == 0) [[unlikely]] {
@@ -277,12 +277,13 @@ next_ws:;
 		}
 		return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in string"));
 	}
+	template<char Quote>
 	[[nodiscard]] std::expected<ParsedStr, JsonError> parse_str_decode_tail(
 		std::size_t arena_off) {
 		constexpr unsigned char kCtrlEnd = 0x20U;
 		while (pos < src.size()) {
 			auto const c = static_cast<unsigned char>(src[pos]);
-			if (c == '"') {
+			if (c == Quote) {
 				adv();
 				std::size_t const len = store.string_arena.size() - arena_off;
 				return ParsedStr{static_cast<std::uint32_t>(arena_off), static_cast<std::uint32_t>(len), 0};
@@ -296,6 +297,13 @@ next_ws:;
 					return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in escape"));
 				}
 				switch (src[pos]) {
+				case '\'':
+					if constexpr (Quote != '\'') {
+						return std::unexpected(mk_err(JsonIssueCode::syntax_error, "invalid escape"));
+					}
+					store.string_arena += '\'';
+					adv();
+					break;
 				case '"':
 					store.string_arena += '"';
 					adv();
@@ -367,96 +375,8 @@ next_ws:;
 	// JSON5: single-quoted string. Scalar scan (no SIMD). Allows \' escape.
 	// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 	[[nodiscard]] std::expected<ParsedStr, JsonError> parse_str_body_sq() {
-		constexpr unsigned char kCtrlEnd = 0x20U;
 		ensure_string_arena_decode_capacity(std::min<std::size_t>(src.size() - pos, 256U));
-		std::size_t const arena_off = store.string_arena.size();
-		while (pos < src.size()) {
-			auto const c = static_cast<unsigned char>(src[pos]);
-			if (c == '\'') {
-				adv();
-				std::size_t const len = store.string_arena.size() - arena_off;
-				return ParsedStr{static_cast<std::uint32_t>(arena_off), static_cast<std::uint32_t>(len), 0};
-			}
-			if (c < kCtrlEnd) [[unlikely]] {
-				return std::unexpected(mk_err(JsonIssueCode::syntax_error, "unescaped control character"));
-			}
-			if (c == '\\') {
-				adv();
-				if (pos >= src.size()) [[unlikely]] {
-					return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in escape"));
-				}
-				switch (src[pos]) {
-				case '\'':
-					store.string_arena += '\'';
-					adv();
-					break;
-				case '"':
-					store.string_arena += '"';
-					adv();
-					break;
-				case '\\':
-					store.string_arena += '\\';
-					adv();
-					break;
-				case '/':
-					store.string_arena += '/';
-					adv();
-					break;
-				case 'b':
-					store.string_arena += '\b';
-					adv();
-					break;
-				case 'f':
-					store.string_arena += '\f';
-					adv();
-					break;
-				case 'n':
-					store.string_arena += '\n';
-					adv();
-					break;
-				case 'r':
-					store.string_arena += '\r';
-					adv();
-					break;
-				case 't':
-					store.string_arena += '\t';
-					adv();
-					break;
-				case 'u':
-					{
-						adv();
-						std::uint32_t cp = 0;
-						if (!hex4(cp)) [[unlikely]] {
-							return std::unexpected(mk_err(JsonIssueCode::invalid_unicode_escape, "invalid \\uXXXX"));
-						}
-						auto resolved = resolve_unicode_surrogate(cp);
-						if (!resolved) [[unlikely]] {
-							return std::unexpected(std::move(resolved).error());
-						}
-						append_utf8(*resolved, store.string_arena);
-						break;
-					}
-				default: return std::unexpected(mk_err(JsonIssueCode::syntax_error, "invalid escape"));
-				}
-				continue;
-			}
-			std::size_t const seq = utf8_seq_len(c);
-			if (seq == 0) [[unlikely]] {
-				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 std::byte"));
-			}
-			if (pos + seq > src.size()) [[unlikely]] {
-				return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "truncated UTF-8"));
-			}
-			for (std::size_t k = 1; k < seq; ++k) {
-				if (!detail::is_utf8_continuation(c, static_cast<unsigned char>(src[pos + k]), k)) [[unlikely]] {
-					return std::unexpected(mk_err(JsonIssueCode::invalid_utf8, "invalid UTF-8 continuation"));
-				}
-			}
-			store.string_arena.append(src.data() + pos, seq);
-			pos += seq;
-			col += 1;
-		}
-		return std::unexpected(mk_err(JsonIssueCode::unexpected_eof, "EOF in string"));
+		return parse_str_decode_tail<'\''>(store.string_arena.size());
 	}
 	[[nodiscard]] std::expected<std::uint32_t, JsonError> skip_str_body_no_store(
 		char quote) {
