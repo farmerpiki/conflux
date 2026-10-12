@@ -871,7 +871,8 @@ std::expected<Document, JsonError> apply_patch(
 			}
 			break;
 		case JsonPatchOp::move:
-			if (detail::patch_path_is_child(op.from, op.path)) {
+		case JsonPatchOp::copy:
+			if (op.op == JsonPatchOp::move && detail::patch_path_is_child(op.from, op.path)) {
 				return std::unexpected(
 					detail::patch_error(
 						JsonIssueCode::patch_move_into_child,
@@ -889,36 +890,22 @@ std::expected<Document, JsonError> apply_patch(
 					err.from_pointer = op.from_text;
 					return std::unexpected(std::move(err));
 				}
-				if (op.from_text == op.path_text) {
+				if (op.op == JsonPatchOp::move && op.from_text == op.path_text) {
 					break;
 				}
 				auto value = **source;
-				if (auto removed = detail::patch_remove(*candidate, op.from, false, false, i, op.op_text, op.from_text);
-					!removed) {
-					auto err = std::move(removed).error();
-					err.pointer = op.path_text;
-					err.from_pointer = op.from_text;
-					return std::unexpected(std::move(err));
+				if (op.op == JsonPatchOp::move) {
+					if (auto removed =
+							detail::patch_remove(*candidate, op.from, false, false, i, op.op_text, op.from_text);
+						!removed) {
+						auto err = std::move(removed).error();
+						err.pointer = op.path_text;
+						err.from_pointer = op.from_text;
+						return std::unexpected(std::move(err));
+					}
 				}
 				if (auto ok = detail::patch_add(*candidate, op.path, std::move(value), i, op.op_text, op.path_text);
 					!ok) {
-					auto err = std::move(ok).error();
-					err.pointer = op.path_text;
-					err.from_pointer = op.from_text;
-					return std::unexpected(std::move(err));
-				}
-			}
-			break;
-		case JsonPatchOp::copy:
-			{
-				auto source = detail::find_patch_target(*candidate, op.from, i, op.op_text, op.path_text);
-				if (!source) {
-					auto err = std::move(source).error();
-					err.pointer = op.path_text;
-					err.from_pointer = op.from_text;
-					return std::unexpected(std::move(err));
-				}
-				if (auto ok = detail::patch_add(*candidate, op.path, **source, i, op.op_text, op.path_text); !ok) {
 					auto err = std::move(ok).error();
 					err.pointer = op.path_text;
 					err.from_pointer = op.from_text;
