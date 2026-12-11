@@ -25,6 +25,7 @@ import std;
 
 namespace conflux::example {
 std::string value();
+auto indices() { return std::views::iota(0, 3); }
 }
 """,
             encoding="utf-8",
@@ -40,6 +41,7 @@ std::string value();
         assert "export module conflux.example:detail;" in overlay
         assert "module conflux.example:detail;" in overlay
         assert overlay.index("#include <string>") < overlay.index("#if CONFLUX_BUILD_FUZZ")
+        assert overlay.index("#include <ranges>") < overlay.index("#if CONFLUX_BUILD_FUZZ")
 
 
 def main() -> int:

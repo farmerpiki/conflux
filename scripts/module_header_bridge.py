@@ -174,6 +174,7 @@ STD_HEADER_BY_TOKEN: dict[str, set[str]] = {
     "unordered_set": {"unordered_set"},
     "variant": {"variant"},
     "vector": {"vector"},
+    "views": {"ranges"},
 }
 
 STD_COMPAT_FALLBACK_HEADERS = {
