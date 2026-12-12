@@ -4,12 +4,10 @@ The first preview is scoped to package consumption and build evidence in this
 repository.
 
 - Runtime and benchmark evidence live in separate release artifacts.
-- Module and import-std support remains sensitive to the compiler, standard
-  library, and CMake import-std support. Module builds accept GCC 15+ and
-  Clang 21+ without an upper version bound. Release evidence records the exact
-  compiler versions checked with CMake 4.2+ and Ninja.
-  Optional reflection currently belongs to the GCC 16 P2996 lane; optional
-  standard-SIMD targets are C++26-gated.
+- C++26 is required in both interface modes. GCC requires 16.2 or newer, and
+  module builds also support Clang 21 or newer. Release evidence records the
+  compiler versions checked with CMake 4.2+ and Ninja. Reflection and
+  standard SIMD depend on compiler and standard-library capability probes.
 - Runtime-facing components require a host that can configure and run against
   real liburing.
 - DB examples and generated DB headers require `CONFLUX_POSTGRES_PROVIDER=LIBPQ`,

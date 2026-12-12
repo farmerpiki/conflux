@@ -65,9 +65,6 @@ function(conflux_apply_compiler_options target)
     endif()
 
     # ── Sanitisers ────────────────────────────────────────────────────────────
-    # hack: GCC 15.x ICE in tree_node (cp/module.cc:10037) when ASan or UBSan
-    # is enabled alongside C++26 modules. CONFLUX_ENABLE_ASAN/UBSAN must be
-    # left OFF for debug-gcc-stdcxx until the upstream GCC bug is resolved.
     if(CONFLUX_ENABLE_ASAN)
         target_compile_options(${target} INTERFACE
             -fsanitize=address

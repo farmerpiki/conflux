@@ -9,7 +9,7 @@ bundle, or security-sensitive surface is added.
 
 | Gate | Evidence to attach before tagging | Notes |
 |---|---|---|
-| Compiler lanes | Preset name, compiler version, CMake/Ninja version, full configure/build/test log path | Cover Clang 21, GCC 15, and GCC 16 unless the release notes explicitly narrow the preview. |
+| Compiler lanes | Preset name, compiler version, CMake/Ninja version, full configure/build/test log path | Cover C++26 with Clang 21+ and GCC 16.2+ unless the release notes narrow the preview. |
 | Runtime preflight | Host kernel/container notes and `io_uring_queue_init*` success/failure | Capability probes matter more than kernel version strings. |
 | Tests | `ctest` command, preset, result summary | Use `scripts/run-ctest.sh` where possible. |
 | Sanitizers / fuzz | Sanitizer preset logs and parser-facing fuzz/security corpus result | Required when HTTP parser, JSON parser, URL/form decoding, multipart parsing, or WebSocket framing changed. |
@@ -26,12 +26,9 @@ bundle, or security-sensitive surface is added.
 
 ## Prerelease command lanes
 
-Before tagging, re-check whether GCC debug sanitizer coverage or GCC 15 release
-LTO coverage can be narrowed back on. Prefer the smallest workaround if GCC
-still has module/sanitizer/LTO trouble: disable only the problematic sanitizer
-or LTO flag, and only for the affected translation unit if CMake can express
-that cleanly. If ongoing module splitting removes the failure, keep the normal
-lane instead of carrying a special case.
+Record the GCC debug sanitizer and release LTO lanes that pass. If a
+compiler issue requires a workaround, scope it to the affected flag and
+translation unit when CMake can express that combination.
 
 Module-interface build and install:
 
@@ -388,7 +385,7 @@ outside the tracked source tree.
 - HTTP/app framework code depends on `conflux.json.boundary` provider contracts,
   not directly on a concrete JSON provider unless the module is a native-provider
   convenience edge.
-- Reflection docs state the GCC 16/P2996 requirements when reflection APIs are enabled.
+- Reflection docs state the GCC 16.2/P2996 requirements when reflection APIs are enabled.
 
 ### DB, files, process, DNS, SMTP
 

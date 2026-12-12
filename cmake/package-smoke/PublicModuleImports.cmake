@@ -113,7 +113,7 @@ if(CONFLUX_PACKAGE_SMOKE_PUBLIC_MODULE_IMPORTS)
 
     add_library(conflux_package_smoke_public_module_imports OBJECT
         ${CONFLUX_PUBLIC_MODULE_SMOKE_SOURCES})
-    target_compile_features(conflux_package_smoke_public_module_imports PRIVATE cxx_std_23)
+    target_compile_features(conflux_package_smoke_public_module_imports PRIVATE cxx_std_26)
     conflux_apply_package_smoke_build_policy(
         conflux_package_smoke_public_module_imports)
     target_link_libraries(conflux_package_smoke_public_module_imports PRIVATE

@@ -8,24 +8,6 @@ if [[ "$generator" == "Ninja" ]] && ! command -v ninja >/dev/null 2>&1; then
     exit 0
 fi
 
-compiler="${CXX:-c++}"
-if command -v "$compiler" >/dev/null 2>&1; then
-    compiler_banner="$($compiler --version 2>/dev/null | head -n 1 || true)"
-    compiler_version="$($compiler -dumpfullversion -dumpversion 2>/dev/null || true)"
-    compiler_major="${compiler_version%%.*}"
-    compiler_macros="$($compiler -dM -E -x c++ /dev/null 2>/dev/null || true)"
-    is_gcc=0
-    if [[ "$compiler_banner" == *g++* || "$compiler_banner" == *GCC* ]]; then
-        is_gcc=1
-    elif [[ "$compiler_macros" == *"__GNUC__"* && "$compiler_macros" != *"__clang__"* ]]; then
-        is_gcc=1
-    fi
-    if (( is_gcc )) && [[ "$compiler_major" =~ ^[0-9]+$ ]] && (( compiler_major < 16 )); then
-        printf 'public-module-import-smoke: skipped; exhaustive module import smoke needs GCC 16+ or another non-ICEing module toolchain (found %s)\n' "$compiler_banner"
-        exit 0
-    fi
-fi
-
 base="${TMPDIR:-/tmp}/conflux-public-module-import-smoke"
 default_feature_set="$(python3 "$source_root/scripts/release-sku-field.py" "$source_root" release-http-api feature_set)"
 default_components="$(python3 "$source_root/scripts/release-sku-field.py" "$source_root" release-http-api components)"

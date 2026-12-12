@@ -4,7 +4,7 @@
 **Provider module:** `conflux.json.reflect_provider`  
 **CMake targets:** `conflux_json_reflect`, `conflux_json_reflect_provider`  
 **CMake flag:** `CONFLUX_JSON_REFLECT` (opt-in)  
-**Requires:** GCC 16+ or reflection-capable Clang with `-freflection` (P2996 static reflection)
+**Requires** GCC 16.2+ or reflection-capable Clang (P2996 static reflection).
 
 Provides automatic `conflux::json::JsonCodec<T>` specialization for aggregate structs via C++26
 static reflection. It is provider-neutral at the HTTP/app boundary: callers that
@@ -21,7 +21,7 @@ find_package(conflux REQUIRED COMPONENTS json_reflect_provider)
 target_link_libraries(mytarget PRIVATE conflux::json_reflect_provider)
 ```
 
-The `debug-p2996-gcc` and `debug-p2996-clang` presets select C++26 and enable
+The `debug-p2996-gcc` and `debug-p2996-clang` presets enable
 `CONFLUX_JSON_REFLECT`. The build keeps `-freflection` scoped to CMake's
 generated `std` BMI and the JSON reflection targets so the full runtime graph
 does not inherit the flag.
@@ -180,7 +180,7 @@ or `conflux::json::JsonMembers<T>` specialization (`json-api.md`, Codec System s
 
 ## Limitations
 
-- Reflection-capable GCC 16+ and local P2996 Clang builds are the only checked
+- Reflection-capable GCC 16.2+ and local P2996 Clang builds are the only checked
   toolchains.
 - Only direct data members are reflected; base class members are not included.
 - Reflected members are required unless the member type is `optional<T>`.

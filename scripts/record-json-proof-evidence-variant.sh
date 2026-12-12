@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     printf 'usage: %s --variant VARIANT --evidence-dir DIR [--build-dir DIR] [--log-prefix PATH]\n' "$0" >&2
-    printf '  VARIANT: gcc16 | clang-header | gcc15\n' >&2
+    printf '  VARIANT: gcc16 | clang-header\n' >&2
 }
 
 variant=""
@@ -46,12 +46,6 @@ case "$variant" in
         compiler_bin="clang++"
         cmake_cxx_compiler="clang++"
         cmake_extra_flags="-DCMAKE_CXX_FLAGS='-stdlib=libc++ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' -DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -DCMAKE_SHARED_LINKER_FLAGS=-stdlib=libc++ -DCONFLUX_INTERFACE_MODE=HEADER_INTERFACE"
-        ;;
-    gcc15)
-        proof_subdir="json-proof-gcc15"
-        compiler_bin="g++"
-        cmake_cxx_compiler="g++"
-        cmake_extra_flags="-DCONFLUX_USE_IMPORT_STD=OFF"
         ;;
     *)
         printf 'record-json-proof-evidence-variant: unknown variant: %s\n' "$variant" >&2
@@ -175,9 +169,6 @@ compiler_version="$("$compiler_bin" --version | head -1)"
                 '-stdlib=libc++' \
                 '-stdlib=libc++' \
                 "$configure_log" ;;
-        gcc15)
-            printf 'cmake -Wno-dev -S . -B %q -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DCONFLUX_USE_IMPORT_STD=OFF -DCONFLUX_FEATURE_SET=dev-json -DCONFLUX_BUILD_TESTS=ON -DCONFLUX_BUILD_EXAMPLES=OFF -DCONFLUX_BUILD_BENCHMARKS=OFF -DCONFLUX_FETCH_TEST_DEPS=ON -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH -DCONFLUX_ENABLE_JSON_TESTSUITE=ON > %q 2>&1\n' \
-                "$build_dir" "$configure_log" ;;
     esac
     printf 'cmake --build %q --target conflux_json_testsuite_gate conflux_json_differential_smoke > %q 2>&1\n' "$build_dir" "$build_log"
     printf 'ctest --test-dir %q --output-on-failure -R %q > %q 2>&1\n' "$build_dir" '^(JSONTestSuite:|json differential smoke:)' "$ctest_log"

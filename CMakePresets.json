@@ -301,7 +301,7 @@
     },
     {
       "name": "debug-gcc-stdcxx",
-      "displayName": "Debug · g++ · libstdc++ · import std (no sanitizers — GCC 15 ICE)",
+      "displayName": "Debug · g++ · libstdc++ · no sanitizers",
       "inherits": "gcc-stdcxx",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",

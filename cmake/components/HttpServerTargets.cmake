@@ -54,7 +54,6 @@ set(_conflux_http_server_private_partitions
     ${CONFLUX_SRC_ROOT}/net/http_server_loop.cxx
     ${CONFLUX_SRC_ROOT}/net/http_server_dispatch.cxx
 )
-conflux_apply_http_server_compiler_workarounds("${CONFLUX_SRC_ROOT}/net/http_server_send.cxx")
 if(CONFLUX_HAS_HTTP2 STREQUAL "true")
     list(APPEND _conflux_http_server_private_partitions
         ${CONFLUX_SRC_ROOT}/net/http_server_h2.cxx

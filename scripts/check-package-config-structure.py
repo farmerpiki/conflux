@@ -1461,25 +1461,31 @@ def check_cmake_extraction_contracts() -> None:
             "CONFLUX_BUILD_FILE_IO_SYNC": "component validation module must validate file_io_sync requirements",
         },
         "cmake/ConfluxOptions.cmake": {
-            "MODULE_INTERFACE requires GCC 15+ or Clang 21+": "module-interface configure must enforce minimum compiler versions without an upper bound",
+            "conflux_check_cxx_toolchain": "source configure must use the shared compiler baseline",
+            "set(CMAKE_CXX_STANDARD 26)": "source builds must default to C++26",
+            "elseif(CMAKE_CXX_STANDARD LESS 26 OR CMAKE_CXX_STANDARD EQUAL 98)": "source builds must reject language modes below C++26",
+        },
+        "cmake/ConfluxToolchain.cmake": {
+            "CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16.2": "GCC builds must enforce the 16.2 minimum",
+            '"cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES': "the shared compiler baseline must require C++26 support",
+        },
+        "cmake/conflux-config.cmake.in": {
+            "conflux_check_cxx_toolchain": "installed packages must use the shared compiler baseline",
+        },
+        "cmake/components/CoreTargets.cmake": {
+            "target_compile_features(conflux_types PUBLIC cxx_std_26)": "module targets must propagate the C++26 minimum",
+        },
+        "cmake/ConfluxInterfaceMode.cmake": {
+            "target_compile_features(conflux_headers INTERFACE cxx_std_26)": "generated headers must propagate the C++26 minimum",
         },
         "cmake/ConfluxCompilerWorkarounds.cmake": {
-            'set_source_files_properties("${source}" PROPERTIES COMPILE_OPTIONS "-O0")': "template compiler workaround must stay source-file scoped",
-            "GCC 15 currently ICEs": "compiler workaround must keep its GCC ICE motivation",
-            "GCC 15 release builds have needed this fallback for the HTTP send": "HTTP server compiler workaround must keep its GCC 15 release-build motivation",
-            "CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16": "GCC 15 workarounds must not penalize GCC 16 and newer",
+            "LLVM #184957": "compiler workaround must keep its Clang BMI motivation",
         },
         "cmake/components/CryptoTargets.cmake": {
             'conflux_apply_aesni_source_options("${CONFLUX_SRC_ROOT}/crypto_aesni.cxx")': "crypto AES-NI source options must stay source-file scoped through the SIMD helper",
         },
-        "cmake/components/TemplateTargets.cmake": {
-            'conflux_apply_template_compiler_workarounds("${CONFLUX_SRC_ROOT}/template_impl.cxx")': "template compiler workaround must stay source-file scoped",
-        },
         "cmake/components/RuntimeTargets.cmake": {
             "conflux_configure_uring_probes(conflux_uring)": "runtime CMake must configure io_uring probes at the conflux_uring target",
-        },
-        "cmake/components/HttpServerTargets.cmake": {
-            'conflux_apply_http_server_compiler_workarounds("${CONFLUX_SRC_ROOT}/net/http_server_send.cxx")': "HTTP server compiler workaround must stay source-file scoped",
         },
         "cmake/components/HttpUmbrellaTargets.cmake": {
             "PRIVATE conflux_options": "HTTP umbrella target must inherit generated include paths and build macros from conflux_options",

@@ -3,8 +3,7 @@
 #
 # Presets covered:
 #   debug-clang-libcxx   — clang, ASan+UBSan, no-recover
-#   debug-gcc-stdcxx     — gcc,   no sanitizers (GCC 15 ICE: cp/module.cc:10037
-#                          with ASan/UBSan + C++26 modules; compile correctness only)
+#   debug-gcc-stdcxx     — gcc,   no sanitizers
 #   tsan-clang-libcxx    — clang, TSan, RelWithDebInfo
 #   tsan-gcc-stdcxx      — gcc,   TSan, RelWithDebInfo
 #
@@ -494,9 +493,7 @@ done
 printf '\n'
 
 if ((overall == 0 && FULL_RELEASE_GATE == 0)); then
-    printf 'Note: debug-gcc-stdcxx runs without ASan/UBSan due to GCC 15 ICE\n'
-    printf '      (cp/module.cc:10037 with sanitizers + C++26 modules).\n'
-    printf '      ASan/UBSan coverage provided by debug-clang-libcxx.\n\n'
+    printf 'ASan/UBSan coverage comes from debug-clang-libcxx.\n\n'
 fi
 printf 'logs: %s\n' "$LOG_ROOT"
 

@@ -51,16 +51,14 @@ Expected handling policy for a release branch:
 
 ## Language standard policy
 
-Conflux should not artificially gate components behind a newer C++ standard than
-the code actually needs. Standard requirements are part of each component's public
-contract and should be capability-driven, not set globally for convenience.
+Conflux requires C++26 across source builds and installed packages. A single
+baseline lets the runtime, generated headers, and downstream consumers use the
+same language mode. GCC builds require GCC 16.2 or newer.
 
 Policy:
 
-- every public CMake target declares the lowest standard it genuinely needs with
-  target-level compile features;
-- optional feature targets may raise the consumer requirement only when the
-  consumer links that feature;
+- public CMake targets propagate the C++26 minimum through their compile
+  features and dependency closure;
 - the default/umbrella surface should stay curated and should not pull
   experimental C++26-only features by accident;
 - build probes should test capabilities such as reflection, `<simd>`,
@@ -77,21 +75,17 @@ Expected target tiers before release:
 
 | Target family | Baseline rule | Notes |
 |---|---|---|
-| core, JSON, HTTP, runtime, DB, crypto | C++23 unless the implementation genuinely needs more | This is the practical default user tier. |
+| core, JSON, HTTP, runtime, DB, crypto | C++26 | Applies to module and generated-header interfaces. |
 | JSON reflection | C++26 plus a reflection-capable compiler probe | Keep isolated behind its own component/target. |
 | standard SIMD fast paths | C++26 plus a `<simd>` compile probe | Scalar fallback must remain available. |
-| vendor experimental SIMD fast paths | C++23 plus an `<experimental/simd>` compile probe | Treat as opportunistic, not a portable contract. |
+| vendor experimental SIMD fast paths | C++26 plus an `<experimental/simd>` compile probe | Availability depends on the standard library. |
 
-A top-level developer preset may still request a newer language mode while the
-project is being developed. That preset is not the public compatibility contract.
-The exported/installable targets are authoritative for downstream consumers.
+The installed target requirements define the downstream language contract.
 
 Conflux is intentionally not a broad portability project. It targets modern
-Linux systems and the small set of compiler/CMake lanes that are continuously
-exercised by the maintainer. Lower compiler, standard-library, CMake, or Ninja
-versions may work if they happen to support the required module/header artifact
-shape, but they are opportunistic compatibility and are not release blockers
-unless they are promoted into the evidence matrix.
+Linux systems and the compiler/CMake lanes continuously exercised by the
+maintainer. The release evidence records the standard-library, CMake, and
+Ninja versions tested in those lanes.
 
 Version constraints are minimum requirements, with no upper version bounds.
 Newer compiler and dependency versions must be allowed through feature probes,
@@ -120,9 +114,9 @@ accepted without a configure-time maximum; evidence records those actually teste
 |---|---|---|---|
 | `debug-clang-libcxx`, `release-clang-libcxx`, `tsan-clang-libcxx` | Clang 21+ through `clang++` | libc++ | primary Clang lane; ThinLTO release coverage |
 | `debug-clang-stdcxx`, `release-clang-stdcxx`, `fuzz-clang-stdcxx` | Clang 21+ through `clang++` | libstdc++ | parser/fuzz and mixed-stdlib coverage |
-| `debug-gcc-stdcxx`, `release-gcc-stdcxx` | GCC 15+ through `g++` | libstdc++ | GCC 15 / `import std` lane; release LTO is intentionally disabled for this lane |
-| `debug-gcc16-stdcxx`, `release-gcc16-stdcxx` | GCC 16 through `g++-16` | libstdc++ | GCC 16 / `import std` lane; GCC LTO coverage |
-| `debug-p2996-gcc`, `release-p2996-gcc` | GCC 16 through `g++-16` with `-freflection` | libstdc++ | experimental JSON reflection lane |
+| `debug-gcc-stdcxx`, `release-gcc-stdcxx` | GCC 16.2+ through `g++` | libstdc++ | GCC lane with a no-LTO release preset |
+| `debug-gcc16-stdcxx`, `release-gcc16-stdcxx` | GCC 16.2+ through `g++-16` | libstdc++ | versioned GCC installation and LTO coverage |
+| `debug-p2996-gcc`, `release-p2996-gcc` | GCC 16.2+ through `g++-16` with `-freflection` | libstdc++ | experimental JSON reflection lane |
 | `debug-p2996-clang` | local P2996 Clang through `clang++` with reflection enabled | libc++ | experimental JSON reflection compatibility lane |
 
 A compiler is not considered supported merely because it accepts the language
@@ -132,8 +126,7 @@ advertise arbitrary GCC, Clang, AppleClang, MSVC, or distribution-default
 compiler versions outside the evidence matrix.
 
 Build and benchmark comparisons use each compiler's best working release
-configuration. GCC 15 is the no-LTO release baseline until its release/LTO lane
-is green. GCC 16 and Clang 21 are the LTO-capable release baselines. If one
+configuration. GCC and Clang have LTO-capable release presets. If one
 source file or optional feature breaks a configuration, disable the conflicting
 flag only for that compiler and source file/feature; do not downgrade the rest
 of the target or library.

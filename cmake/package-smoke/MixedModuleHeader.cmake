@@ -92,7 +92,7 @@ ${_conflux_mixed_include_checks}    return score;
     add_library(conflux_package_smoke_mixed_module_header OBJECT
         "${_conflux_mixed_import_source}"
         "${_conflux_mixed_include_source}")
-    target_compile_features(conflux_package_smoke_mixed_module_header PRIVATE cxx_std_23)
+    target_compile_features(conflux_package_smoke_mixed_module_header PRIVATE cxx_std_26)
     conflux_apply_package_smoke_build_policy(conflux_package_smoke_mixed_module_header)
     conflux_link_package_smoke_base_targets(conflux_package_smoke_mixed_module_header)
     foreach(_component IN LISTS _conflux_find_components)

@@ -32,23 +32,12 @@ if(NOT CONFLUX_INTERFACE_MODE STREQUAL "MODULE_INTERFACE"
 	message(FATAL_ERROR
 		"CONFLUX_INTERFACE_MODE must be MODULE_INTERFACE or HEADER_INTERFACE; got '${CONFLUX_INTERFACE_MODE}'")
 endif()
-if(CONFLUX_INTERFACE_MODE STREQUAL "MODULE_INTERFACE")
-    set(_conflux_supported_module_toolchain OFF)
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-            AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "15")
-        set(_conflux_supported_module_toolchain ON)
-    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-            AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "21")
-        set(_conflux_supported_module_toolchain ON)
-    endif()
-    if(NOT _conflux_supported_module_toolchain)
-        message(FATAL_ERROR
-            "conflux: MODULE_INTERFACE requires GCC 15+ or Clang 21+; got "
-            "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}. "
-            "Use HEADER_INTERFACE for best-effort generated headers, or configure "
-            "a compiler meeting the module minimum requirements.")
-    endif()
+include("${CMAKE_CURRENT_LIST_DIR}/ConfluxToolchain.cmake")
+conflux_check_cxx_toolchain(_conflux_toolchain_error "${CONFLUX_INTERFACE_MODE}")
+if(_conflux_toolchain_error)
+    message(FATAL_ERROR "conflux: ${_conflux_toolchain_error}")
 endif()
+unset(_conflux_toolchain_error)
 set(_conflux_api_surface_input "${CONFLUX_API_SURFACE}")
 string(TOLOWER "${CONFLUX_API_SURFACE}" CONFLUX_API_SURFACE)
 if(NOT CONFLUX_API_SURFACE MATCHES "^(curated|extended|complete)$")
@@ -205,14 +194,10 @@ if(CONFLUX_INTERFACE_MODE STREQUAL "HEADER_INTERFACE")
 endif()
 
 if(NOT DEFINED CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD STREQUAL "")
-    if(CONFLUX_JSON_REFLECT)
-        set(CMAKE_CXX_STANDARD 26)
-    else()
-        set(CMAKE_CXX_STANDARD 23)
-    endif()
-elseif(CONFLUX_JSON_REFLECT AND CMAKE_CXX_STANDARD LESS 26)
+    set(CMAKE_CXX_STANDARD 26)
+elseif(CMAKE_CXX_STANDARD LESS 26 OR CMAKE_CXX_STANDARD EQUAL 98)
     message(FATAL_ERROR
-        "conflux: CONFLUX_JSON_REFLECT requires C++26 or newer; got CMAKE_CXX_STANDARD=${CMAKE_CXX_STANDARD}.")
+        "conflux: C++26 or newer is required; got CMAKE_CXX_STANDARD=${CMAKE_CXX_STANDARD}.")
 endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 

@@ -532,7 +532,7 @@ TEST_CASE(
 	REQUIRE(r.has_value());
 	CHECK_FALSE(r->has_value());
 	proc->terminate();
-	proc->wait();
+	auto const _ = proc->wait();
 }
 
 TEST_CASE(
@@ -610,7 +610,7 @@ TEST_CASE(
 	REQUIRE(proc.has_value());
 	CHECK(proc->pid() > 0);
 	proc->kill_process();
-	proc->wait();
+	auto const _ = proc->wait();
 }
 TEST_CASE(
 	"process: terminate sends SIGTERM, wait returns negative",

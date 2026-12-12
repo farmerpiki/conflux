@@ -35,7 +35,7 @@ set_property(CACHE CONFLUX_PACKAGE_SMOKE_INTERFACE_MODE PROPERTY STRINGS
 set_property(CACHE CONFLUX_PACKAGE_SMOKE_API_SURFACE PROPERTY STRINGS
     "" curated extended complete)
 
-set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_MODULE_STD OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
@@ -331,7 +331,7 @@ else()
 endif()
 
 add_executable(conflux_package_smoke "${_conflux_package_smoke_source}")
-target_compile_features(conflux_package_smoke PRIVATE cxx_std_23)
+target_compile_features(conflux_package_smoke PRIVATE cxx_std_26)
 conflux_apply_package_smoke_build_policy(conflux_package_smoke)
 conflux_link_package_smoke_base_targets(conflux_package_smoke)
 foreach(_component IN LISTS _conflux_find_components)

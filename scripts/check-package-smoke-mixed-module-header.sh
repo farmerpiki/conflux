@@ -18,24 +18,6 @@ if [[ "$components" == *http* || "$components" == *work* ]] && ! pkg-config --ex
     exit 0
 fi
 
-compiler="${CXX:-c++}"
-if [[ "$components" == *http* ]] && command -v "$compiler" >/dev/null 2>&1; then
-    compiler_banner="$($compiler --version 2>/dev/null | head -n 1 || true)"
-    compiler_version="$($compiler -dumpfullversion -dumpversion 2>/dev/null || true)"
-    compiler_major="${compiler_version%%.*}"
-    compiler_macros="$($compiler -dM -E -x c++ /dev/null 2>/dev/null || true)"
-    is_gcc=0
-    if [[ "$compiler_banner" == *g++* || "$compiler_banner" == *GCC* ]]; then
-        is_gcc=1
-    elif [[ "$compiler_macros" == *"__GNUC__"* && "$compiler_macros" != *"__clang__"* ]]; then
-        is_gcc=1
-    fi
-    if (( is_gcc )) && [[ "$compiler_major" =~ ^[0-9]+$ ]] && (( compiler_major < 16 )); then
-        printf 'mixed-module-header-smoke: skipped; rich JSON/HTTP module smoke needs GCC 16+ or another non-ICEing module toolchain (found %s)\n' "$compiler_banner"
-        exit 0
-    fi
-fi
-
 probe_dir="$base/probe"
 probe_log="$base/probe.log"
 rm -rf "$base"
@@ -50,7 +32,7 @@ if ! cmake -S "$source_root" -B "$probe_dir" -G "$generator" \
     -DCONFLUX_BUILD_EXAMPLES=OFF \
     -DCONFLUX_BUILD_BENCHMARKS=OFF \
     -DCONFLUX_BUILD_FUZZ=OFF >"$probe_log" 2>&1; then
-    if grep -Eq 'requires CMake-discoverable C\+\+23 import std support|CXX_MODULES|module' "$probe_log"; then
+    if grep -Eq 'requires CMake-discoverable C\+\+26 import std support|CXX_MODULES' "$probe_log"; then
         printf 'mixed-module-header-smoke: skipped; module interface unsupported by this toolchain\n'
         exit 0
     fi

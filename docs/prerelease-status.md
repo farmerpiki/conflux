@@ -48,11 +48,10 @@ compiler presets. The project files may accept older CMake versions for local
 experiments, but older versions are not supported unless a green
 configure/build/package smoke lane is attached to the release evidence.
 
-The module compiler floors are GCC 15 and Clang 21, with no upper version
-bound. Newer versions are accepted when the required feature checks and builds
-succeed; release evidence records the versions actually tested.
-GCC 15 is the no-LTO release lane; GCC 16 and Clang 21 are the LTO-capable
-release lanes; GCC 16 is the current reflection lane.
+C++26 is the source and package baseline. GCC requires version 16.2 or newer,
+and module builds also support Clang 21 or newer. Release evidence records the
+compiler versions that passed feature checks and builds. GCC has separate
+LTO and no-LTO release presets, and reflection remains opt-in.
 
 ## Evidence
 
@@ -76,19 +75,16 @@ Docker in `conflux_evidence/conformance-docker/`. external OpenAPI validation
 (spectral 6.16.0) ran against the quickstart OpenAPI spec: 0 errors, 5 warnings
 on optional metadata fields.
 
-Benchmark evidence is in `conflux_evidence/<sha>/`. Docker conformance raw
-artifacts are in `conflux_evidence/conformance-docker/`. Use
-`conflux_proof/scripts/produce-evidence.sh` to regenerate structured evidence
-or `scripts/collect-evidence.sh` + `scripts/run-conformance-docker.sh` for
-benchmarks and conformance separately.
+Benchmark evidence is in `conflux_evidence/<sha>/`. The archived conformance
+logs are in `conflux_evidence/conformance-docker/`. The README gives the native
+runtime test commands.
 
 ## Known Unsupported Areas
 
 - non-Linux platforms
 - runtime-facing/http packages without a real liburing dependency
 - CMake versions older than the release-evidenced baseline
-- arbitrary C++ module toolchains outside the checked GCC 15, GCC 16, and
-  Clang 21 presets
+- arbitrary C++ module toolchains outside the checked GCC and Clang presets
 - benchmark claims without same-machine artifacts
 - protocol, OpenAPI, JSONTestSuite, differential-parser, or JSON benchmark
   claims without attached external proof artifacts

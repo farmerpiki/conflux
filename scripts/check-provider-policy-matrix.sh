@@ -96,7 +96,7 @@ if ! cmake -S "$root" -B "$module_probe_dir" -G Ninja -Wno-dev \
 	-DCONFLUX_BUILD_EXAMPLES=OFF \
 	-DCONFLUX_BUILD_BENCHMARKS=OFF \
 	-DCONFLUX_FETCH_TEST_DEPS=OFF >"$module_probe_log" 2>&1; then
-	if grep -q "requires CMake-discoverable C++23 import std support" "$module_probe_log"; then
+	if grep -q "requires CMake-discoverable C++26 import std support" "$module_probe_log"; then
 		printf 'provider-policy: skip; MODULE_INTERFACE import std unsupported by this toolchain\n'
 		exit 0
 	fi

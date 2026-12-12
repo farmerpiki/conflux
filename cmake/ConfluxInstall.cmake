@@ -288,6 +288,7 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/conflux-config-version.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ConfluxComponentRegistry.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ConfluxExternalDependencyRegistry.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ConfluxToolchain.cmake"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/conflux
 )
 

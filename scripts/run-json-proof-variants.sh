@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build and record json-proof for gcc16/clang-header/gcc15 variants.
+# Build and record json-proof for gcc16/clang-header variants.
 set -euo pipefail
 
 usage() {
     printf 'usage: %s --evidence-dir DIR [--variant VARIANT]\n' "$0" >&2
-    printf '  VARIANT: gcc16 | clang-header | gcc15 | all (default: all)\n' >&2
+    printf '  VARIANT: gcc16 | clang-header | all (default: all)\n' >&2
 }
 
 evidence_dir=""
@@ -98,20 +98,6 @@ run_variant() {
                 -DCONFLUX_ENABLE_JSON_TESTSUITE=ON \
                 >"$configure_log" 2>&1
             ;;
-        gcc15)
-            cmake -Wno-dev -S "$source_root" -B "$build_dir" -G Ninja \
-                -DCMAKE_BUILD_TYPE=Debug \
-                -DCMAKE_CXX_COMPILER=g++ \
-                -DCONFLUX_USE_IMPORT_STD=OFF \
-                -DCONFLUX_FEATURE_SET=dev-json \
-                -DCONFLUX_BUILD_TESTS=ON \
-                -DCONFLUX_BUILD_EXAMPLES=OFF \
-                -DCONFLUX_BUILD_BENCHMARKS=OFF \
-                -DCONFLUX_FETCH_TEST_DEPS=ON \
-                -DCONFLUX_TEST_CATCH2_PROVIDER=FETCH \
-                -DCONFLUX_ENABLE_JSON_TESTSUITE=ON \
-                >"$configure_log" 2>&1
-            ;;
     esac
 
     cmake --build "$build_dir" \
@@ -133,8 +119,8 @@ run_variant() {
 }
 
 case "$variant" in
-    all) run_variant gcc16; run_variant clang-header; run_variant gcc15 ;;
-    gcc16|clang-header|gcc15) run_variant "$variant" ;;
+    all) run_variant gcc16; run_variant clang-header ;;
+    gcc16|clang-header) run_variant "$variant" ;;
     *)
         printf 'run-json-proof-variants: unknown variant: %s\n' "$variant" >&2
         usage; exit 2 ;;

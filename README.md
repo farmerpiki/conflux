@@ -1,9 +1,9 @@
 # conflux
 
-`conflux` is a modules-first Linux-only C++23-baseline runtime and networking
-library built around `io_uring`, with C++26-gated reflection and standard-SIMD
-experiments. The preview surface focuses on the runtime core, JSON, HTTP server
-building blocks, and PostgreSQL support when the DB evidence lane is green.
+`conflux` is a modules-first Linux runtime and networking library built with
+C++26, CMake, Ninja, and `io_uring`. HTTP/2 support uses nghttp2. The preview
+surface focuses on the runtime core, JSON, HTTP server building blocks, and
+PostgreSQL support when the DB evidence lane is green.
 
 It is not a portability layer for non-Linux systems, and it is not a stable-v1
 API yet. Public names may still change before v1 when the change removes
@@ -19,10 +19,10 @@ compatibility clutter or fixes an incorrect contract.
   lanes. Older CMake versions may continue to configure opportunistically when
   the project files allow it, but they are not part of the release support
   contract until a green evidence lane is recorded for them.
-- GCC 15+ or Clang 21+ for module builds, with no upper version bound. Optional
-  reflection currently requires the GCC 16 P2996 lane;
-  optional standard-SIMD feature targets require a C++26-capable toolchain with
-  the matching library feature probe.
+- C++26 for source builds and installed packages, including generated headers.
+- GCC 16.2 or newer when using GCC. Module builds also support Clang 21 or
+  newer. Use the matching standard-library development files. Reflection and
+  standard SIMD still depend on their respective compiler and library probes.
 
 Optional protocol, storage, and runtime-facing features are enabled when their
 libraries are available or selected by the feature bundle, including `liburing`,
@@ -47,26 +47,6 @@ ordinary standard headers. Generated headers are staged release artifacts for
 compatibility consumers that cannot use modules; they are not the design center
 for new API work and are supported only for the components and toolchains
 covered by the matching release evidence.
-
-### Use the checked-in toolchain container
-
-The CI image is also the shortest reproducible path to the supported compilers,
-CMake, Ninja, and development libraries:
-
-```sh
-docker build -f .github/docker/ci-toolchain.Dockerfile -t conflux-toolchain .
-docker run --rm --privileged \
-  --security-opt seccomp=unconfined \
-  --ulimit memlock=-1:-1 \
-  -v "$PWD:/work" -w /work \
-  conflux-toolchain \
-  bash -lc 'cmake --preset dev-json && cmake --build --preset dev-json'
-```
-
-The preset writes the build below `/tmp/conflux` inside the disposable
-container. Mount a separate host directory at `/tmp/conflux` when retaining an
-incremental build between runs. Runtime tests additionally need the privileged,
-seccomp, and memlock settings shown above so `io_uring` preflight is meaningful.
 
 ## First-contact docs
 
@@ -156,22 +136,27 @@ release evidence checklist lives in [`docs/release-checklist.md`](docs/release-c
 Cost, allocation, blocking, and borrow lifetimes are summarized in
 [`docs/cost-lifetime-model.md`](docs/cost-lifetime-model.md).
 
-## Runtime Preflight
+## Run runtime tests on a Linux desktop
 
-Before running the server or runtime-facing test binaries on a new host, confirm
-that the environment permits `io_uring`:
+Install the host toolchain, liburing development files, OpenSSL, and nghttp2.
+Run the debug build and runtime tests directly as your normal user. The desktop
+commands below select the ASan/UBSan preset and leave PostgreSQL tests out of
+the build.
 
 ```sh
-cmake --preset debug-gcc-stdcxx
-cmake --build --preset debug-gcc-stdcxx --target conflux_work_tests
-BUILD_DIR="$(python3 scripts/cmake-preset-build-dir.py "$PWD" debug-gcc-stdcxx)"
-./scripts/run-build-artifact.sh "$BUILD_DIR/tests/conflux_work_tests"
+cmake --preset debug-clang-libcxx -DCONFLUX_POSTGRES_PROVIDER=OFF
+cmake --build --preset debug-clang-libcxx
+./scripts/run-ctest.sh --test-dir /tmp/conflux/debug-clang-libcxx \
+  --output-on-failure --no-tests=error \
+  -R '^(resource: io_uring|work uring executor:|http async client:)'
 ```
 
-If `io_uring_queue_init` or `io_uring_queue_init_params` fails, the host does
-not satisfy conflux runtime requirements. Common causes are an old kernel,
-container seccomp restrictions, disabled `io_uring`, or limits that prevent ring
-setup.
+The resource tests exercise ring setup under your user account. If ring setup
+fails, check `/proc/sys/kernel/io_uring_disabled` and your locked-memory limit
+with `ulimit -l`. Use `-R '^h2:'` for the HTTP/2 integration tests or omit
+`-R` for the full suite.
+For DB integration, enable the libpq provider and point `PG_TEST_CONNINFO` at a
+local test database. Docker is used by the GitHub Actions workflows.
 
 ## Known limitations
 
@@ -179,9 +164,8 @@ setup.
 - `io_uring` and `liburing` are required for runtime-facing components.
 - Containers or seccomp policy can block runtime setup.
 - Optional protocol/storage dependencies are feature-gated.
-- Module and import-std support is toolchain-sensitive. GCC 15+ and Clang 21+
-  are accepted, and release evidence records the exact versions tested;
-  optional reflection and standard-SIMD targets are C++26-gated.
+- Module and import-std support depends on the compiler, standard library, and
+  CMake. Release evidence records the exact versions tested.
 - Runtime and benchmark evidence are release artifacts, not tracked source-tree
   payloads.
 - DB examples require DB support enabled, usable libpq headers, and real
@@ -206,7 +190,8 @@ For local source evaluation, Conflux can enable first-contact stable components
 whose dependencies are already installed on your machine:
 
 ```sh
-cmake -S . -B /tmp/conflux/auto -DCONFLUX_FEATURE_SET=auto
+cmake -S . -B /tmp/conflux/auto -G Ninja \
+  -DCMAKE_CXX_COMPILER=g++-16 -DCONFLUX_FEATURE_SET=auto
 cmake --build /tmp/conflux/auto
 ```
 

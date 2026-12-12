@@ -113,7 +113,7 @@ grep -Eq '^project\(conflux VERSION [0-9]+\.[0-9]+\.[0-9]+ LANGUAGES CXX\)' CMak
     || fail "project() must declare the package version"
 require_structure_guard_markers <<'EOF'
 check_cmake_extraction_contracts|package-config structure guard must verify CMake extraction contracts
-compiler workaround must keep its GCC ICE motivation|package-config structure guard must keep compiler workaround motivations
+compiler workaround must keep its Clang BMI motivation|package-config structure guard must keep compiler workaround motivations
 check_install_and_dependency_contracts|package-config structure guard must verify install and dependency contracts
 JSONTestSuite fetch must allow an upstream branch or caller-selected revision|package-config structure guard must keep JSONTestSuite revision selection validation
 check_package_metadata_generator_contract|package-config structure guard must verify package metadata generator validation

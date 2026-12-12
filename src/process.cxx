@@ -847,7 +847,7 @@ export std::expected<RunResult, std::error_code> run(
 		if (kill_error) {
 			return std::unexpected{kill_error};
 		}
-		process->wait();
+		auto const _ = process->wait();
 		return std::unexpected{error};
 	};
 	if (auto const error = set_nonblocking(stdout_fd)) {

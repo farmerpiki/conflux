@@ -36,8 +36,9 @@ preset:
 For a normal package-oriented configure, prefer `cmake --preset core`,
 `cmake --preset json`, `cmake --preset http-api`, `cmake --preset web-server`,
 or `cmake --preset full`. For library development, use the explicit compiler
-presets below. Module builds accept GCC 15+ and Clang 21+, including newer
-major versions. CI uses rolling compiler packages. Release evidence records the
+presets below. Both public interface modes require C++26. GCC builds require
+GCC 16.2+, and module builds also support Clang 21+. GitHub CI uses rolling
+compiler packages in its Docker image. Release evidence records the
 exact compiler and CMake/Ninja versions tested, with CMake 4.2+ as its current
 baseline. See [the dependency inventory](#dependency-version-inventory)
 for library minimums and source revision selection.
@@ -59,8 +60,8 @@ binaries do not get mistaken for performance data.
 The default matrix is:
 
 - `debug-clang-libcxx` — ASan + UBSan correctness.
-- `debug-gcc-stdcxx` — GCC 15 `import std` module compile/test coverage without
-  sanitizers while the GCC 15 sanitizer/module ICE remains relevant.
+- `debug-gcc-stdcxx` — GCC 16.2+ compile/test coverage without sanitizers.
+  Use `debug-gcc16-stdcxx` when GCC 16 is installed as `g++-16`.
 - `tsan-clang-libcxx` — TSan correctness.
 - `tsan-gcc-stdcxx` — TSan correctness.
 
@@ -160,9 +161,8 @@ The guard checks that release/PGO presets stay unsanitized, keep tests and
 benchmarks enabled for smoke coverage, use explicit LTO mode where LTO is on,
 and use deterministic PGO profile paths. Clang 21 release presets use ThinLTO
 because `-flto=auto` is GCC-specific and because ThinLTO keeps module-heavy
-optimized builds more tractable. GCC 15 remains the no-LTO release baseline
-until its release/LTO configuration is green; GCC 16 carries the GCC LTO
-coverage preset.
+optimized builds more tractable. For GCC, `release-gcc-stdcxx` configures the
+no-LTO lane and `release-gcc16-stdcxx` configures the LTO lane.
 
 PGO workflow:
 

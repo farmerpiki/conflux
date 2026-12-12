@@ -97,6 +97,7 @@ if(CONFLUX_BUILD_TESTS)
             COMMAND "${PROJECT_SOURCE_DIR}/scripts/check-header-component-smoke.sh"
                     "${PROJECT_SOURCE_DIR}")
         set_tests_properties(build/header-component-smoke PROPERTIES
+            ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER};CXXFLAGS=${CMAKE_CXX_FLAGS}"
             LABELS "build;headers;package;expensive"
             RUN_SERIAL TRUE
             TIMEOUT 600
@@ -106,6 +107,7 @@ if(CONFLUX_BUILD_TESTS)
     add_test(NAME build/mixed-module-header-smoke
         COMMAND "${PROJECT_SOURCE_DIR}/scripts/check-package-smoke-mixed-module-header.sh")
     set_tests_properties(build/mixed-module-header-smoke PROPERTIES
+        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER};CXXFLAGS=${CMAKE_CXX_FLAGS}"
         LABELS "build;modules;headers;package"
         RUN_SERIAL TRUE
         TIMEOUT 1200
@@ -115,6 +117,7 @@ if(CONFLUX_BUILD_TESTS)
         COMMAND "${PROJECT_SOURCE_DIR}/scripts/check-public-module-import-smoke.sh"
                 "${PROJECT_SOURCE_DIR}")
     set_tests_properties(build/public-module-import-smoke PROPERTIES
+        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER};CXXFLAGS=${CMAKE_CXX_FLAGS}"
         LABELS "build;modules;package"
         RUN_SERIAL TRUE
         TIMEOUT 1200

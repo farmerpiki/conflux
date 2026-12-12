@@ -190,19 +190,19 @@ function(conflux_add_stdsimd_targets backend)
             ${_conflux_json_simd_std26_options})
     elseif(backend STREQUAL "STDX")
         add_library(conflux_simd_stdx OBJECT ${CONFLUX_SRC_ROOT}/simd_stdx.cxx)
-        target_compile_features(conflux_simd_stdx PRIVATE cxx_std_23)
+        target_compile_features(conflux_simd_stdx PRIVATE cxx_std_26)
         target_link_libraries(conflux_simd_stdx PRIVATE conflux_options)
         target_compile_options(conflux_simd_stdx PRIVATE "-mavx2")
 
         add_library(conflux_json_simd_stdx OBJECT ${CONFLUX_SRC_ROOT}/json_simd_stdx.cxx)
-        target_compile_features(conflux_json_simd_stdx PRIVATE cxx_std_23)
+        target_compile_features(conflux_json_simd_stdx PRIVATE cxx_std_26)
         target_link_libraries(conflux_json_simd_stdx PRIVATE conflux_options)
         if(_conflux_json_stdsimd_ifunc)
             target_compile_definitions(conflux_json_simd_stdx PRIVATE
                 CONFLUX_JSON_SCAN_STR_UNTIL_SPECIAL_STDSIMD=conflux_json_scan_str_until_special_stdsimd_avx2
                 CONFLUX_JSON_SCAN_DUMP_SAFE_RUN_STDSIMD=conflux_json_scan_dump_safe_run_stdsimd_avx2)
             add_library(conflux_json_simd_stdx_sse2 OBJECT ${CONFLUX_SRC_ROOT}/json_simd_stdx.cxx)
-            target_compile_features(conflux_json_simd_stdx_sse2 PRIVATE cxx_std_23)
+            target_compile_features(conflux_json_simd_stdx_sse2 PRIVATE cxx_std_26)
             target_link_libraries(conflux_json_simd_stdx_sse2 PRIVATE conflux_options)
             target_compile_definitions(conflux_json_simd_stdx_sse2 PRIVATE
                 CONFLUX_JSON_SCAN_STR_UNTIL_SPECIAL_STDSIMD=conflux_json_scan_str_until_special_stdsimd_sse2

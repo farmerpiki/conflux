@@ -82,7 +82,7 @@ are accessed many times per parse.
 Define a `conflux::json::JsonMembers<T>` specialization. The library generates encode/decode
 automatically from the member map.
 
-In GCC 16+ P2996 reflection builds, plain aggregates can skip this boilerplate
+In GCC 16.2+ P2996 reflection builds, plain aggregates can skip this boilerplate
 by importing `conflux.json.reflect`; see `json-reflect.md` and
 `examples/quickstart/json_reflect_crud.cxx`.
 

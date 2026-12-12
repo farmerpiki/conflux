@@ -1,8 +1,8 @@
 # conflux.json API Reference
 
-**Module:** `conflux.json`  
-**Language:** C++23 baseline; optional reflection provider edges require C++26  
-**Import:** `import conflux.json;`
+- **Module** `conflux.json`
+- **Language** C++26. Optional reflection requires a P2996-capable compiler.
+- **Import** `import conflux.json;`
 
 All types live in namespace `conflux::json`. Core JSON parser and DOM operations
 return `std::expected<T, JsonError>`; boundary and file helpers map failures to
@@ -695,7 +695,7 @@ still default-construct `T`, so PMR fields use the default PMR resource unless
 the caller owns the destination object through a future resource-aware API.
 No PMR performance claim is implied by this support.
 
-For GCC 16+ P2996 builds, `conflux.json.reflect` provides a zero-boilerplate
+For GCC 16.2+ P2996 builds, `conflux.json.reflect` provides a zero-boilerplate
 aggregate path instead. See `json-reflect.md` and
 `examples/quickstart/json_reflect_crud.cxx`.
 

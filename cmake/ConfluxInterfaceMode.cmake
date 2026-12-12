@@ -216,11 +216,7 @@ function(conflux_apply_header_impl_common target)
     target_include_directories(${target} PRIVATE
         "${CONFLUX_GENERATED_INCLUDE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    if(CMAKE_CXX_STANDARD GREATER_EQUAL 26)
-        target_compile_features(${target} PUBLIC cxx_std_26)
-    else()
-        target_compile_features(${target} PUBLIC cxx_std_23)
-    endif()
+    target_compile_features(${target} PUBLIC cxx_std_26)
     target_compile_definitions(${target} PRIVATE
         CONFLUX_HEADER_USE_IMPORT_STD=$<BOOL:${CONFLUX_HEADER_USE_IMPORT_STD}>
         CONFLUX_HEADER_USE_IMPORT_STD_COMPAT=$<BOOL:${CONFLUX_HEADER_USE_IMPORT_STD_COMPAT}>
@@ -575,11 +571,7 @@ function(conflux_add_header_interface_target)
         "$<BUILD_INTERFACE:${CONFLUX_GENERATED_INCLUDE_DIR}>"
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>"
         "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-    if(CMAKE_CXX_STANDARD GREATER_EQUAL 26)
-        target_compile_features(conflux_headers INTERFACE cxx_std_26)
-    else()
-        target_compile_features(conflux_headers INTERFACE cxx_std_23)
-    endif()
+    target_compile_features(conflux_headers INTERFACE cxx_std_26)
     target_compile_definitions(conflux_headers INTERFACE
         CONFLUX_INTERFACE_HEADER=1
         CONFLUX_HEADER_USE_IMPORT_STD=$<BOOL:${CONFLUX_HEADER_USE_IMPORT_STD}>
@@ -916,7 +908,7 @@ function(conflux_add_public_module_import_smoke_target)
 
     add_library(conflux_module_smoke_public_imports EXCLUDE_FROM_ALL OBJECT
         ${CONFLUX_PUBLIC_MODULE_SMOKE_SOURCES})
-    target_compile_features(conflux_module_smoke_public_imports PRIVATE cxx_std_23)
+    target_compile_features(conflux_module_smoke_public_imports PRIVATE cxx_std_26)
     target_link_libraries(conflux_module_smoke_public_imports PRIVATE
         conflux_options
         ${CONFLUX_MODULE_SMOKE_TARGETS})
