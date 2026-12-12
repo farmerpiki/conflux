@@ -91,7 +91,8 @@ remain independently owned values. Constructing the client allocates the pool,
 fresh connections allocate transport/TLS state, and pooling retains those
 resources until reuse, idle eviction, or destruction of the last client copy.
 `blocking_send` and `blocking_send_streaming` still block their caller even when
-they reuse a connection. Caller-owned async rings do not share this pool.
+they reuse a connection. Async requests use separate connections on their
+caller-owned rings.
 
 ## TLS and OpenSSL ownership
 
