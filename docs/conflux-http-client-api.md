@@ -8,8 +8,8 @@ transport backed by caller-owned `SocketTaskRing`. HTTP and HTTPS (via
 `TcpTlsStream`). Happy Eyeballs (RFC 8305) staggered connect.
 
 Status: **Blocking and async transports stable.** The blocking transport uses a
-bounded HTTP/1.1 idle-connection pool by default. Async requests remain
-one-shot and do not share connections across ring owners.
+bounded HTTP/1.1 idle-connection pool by default. Each async request uses a
+separate connection on its owning ring.
 
 ## Module imports
 

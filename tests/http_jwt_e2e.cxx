@@ -270,11 +270,9 @@ TEST_CASE(
 }
 TEST_CASE(
 	"jwt_decode: non-HS256 algorithm returns unsupported error") {
-	// Pre-computed base64url (no padding):
-	// {"alg":"RS256","typ":"JWT"} → eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9
-	// {"sub":"x"}                 → eyJzdWIiOiJ4In0
-	std::string_view token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4In0.ZmFrZXNpZw";
-	auto opts = compatibility_jwt_options("sec");
+	constexpr auto secret = "sec"sv;
+	auto const token = conflux::http::jwt_sign_unchecked(R"({"alg":"RS256","typ":"JWT"})", R"({"sub":"x"})", secret);
+	auto const opts = compatibility_jwt_options(secret);
 	auto result = conflux::http::jwt_decode(token, opts);
 	REQUIRE(!result.has_value());
 	REQUIRE(result.error().find("HS256") != std::string::npos);

@@ -213,7 +213,9 @@ TEST_CASE(
 		CHECK(result.error() == "invalid payload encoding");
 	}
 	SECTION("signature") {
-		auto result = conflux::http::jwt_decode("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1In0.###", opts);
+		auto token = conflux::http::jwt_sign_unchecked(R"({"sub":"u"})", secret);
+		token.replace(token.rfind('.') + 1, std::string::npos, "###");
+		auto result = conflux::http::jwt_decode(token, opts);
 		REQUIRE_FALSE(result.has_value());
 		CHECK(result.error() == "invalid signature encoding");
 	}

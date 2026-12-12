@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 import std;
+import conflux.crypto;
 import conflux.tests.assert_probe_support;
 import conflux.types;
 import conflux.net.http.types;
@@ -509,7 +510,10 @@ TEST_CASE(
 		chttp::ClientRequest::post("https://example.com/submit").basic("testuser", "testpass").body_form(form).build();
 
 	CHECK(req.method() == "POST");
-	CHECK(req.headers()["authorization"] == "Basic dGVzdHVzZXI6dGVzdHBhc3M=");
+	constexpr std::string_view scheme = "Basic ";
+	std::string_view const authorization = req.headers()["authorization"];
+	REQUIRE(authorization.starts_with(scheme));
+	CHECK(conflux::crypto::base64_decode(authorization.substr(scheme.size())) == "testuser:testpass");
 	CHECK(req.headers()["content-type"] == "application/x-www-form-urlencoded");
 	CHECK(req.body() == "a+b=c%2Bd&slash=%2F%3D");
 }

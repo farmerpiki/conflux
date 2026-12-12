@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 import std;
+import conflux.crypto;
 import conflux.net.auth;
 import conflux.net.config;
 import conflux.net.rate_limit;
@@ -11,6 +12,19 @@ import conflux.tests.support;
 using namespace conflux::tests;
 
 namespace {
+
+[[nodiscard]] std::string basic_auth_value(
+	std::string_view credentials,
+	std::string_view scheme = "Basic") {
+	auto const encoded = conflux::crypto::base64_encode(conflux::crypto::to_unsigned_span(credentials));
+	return std::format("{} {}", scheme, encoded);
+}
+
+[[nodiscard]] std::string basic_auth_header(
+	std::string_view credentials,
+	std::string_view scheme = "Basic") {
+	return std::format("Authorization: {}\r\n", basic_auth_value(credentials, scheme));
+}
 
 std::uint16_t g_auth_port = 0;
 
@@ -109,14 +123,14 @@ TEST_CASE(
 TEST_CASE(
 	"basic_auth: wrong credentials return 401") {
 	ensure_auth_server();
-	auto resp = http_get_on(g_auth_port, "/protected", "Authorization: Basic YmFkdXNlcjpiYWRwYXNz\r\n");
+	auto resp = http_get_on(g_auth_port, "/protected", basic_auth_header("baduser:badpass"));
 	REQUIRE(resp.starts_with("HTTP/1.1 401"));
 }
 
 TEST_CASE(
 	"basic_auth: correct credentials return 200") {
 	ensure_auth_server();
-	auto resp = http_get_on(g_auth_port, "/protected", "Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n");
+	auto resp = http_get_on(g_auth_port, "/protected", basic_auth_header("testuser:testpass"));
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 	auto hdr_end = resp.find("\r\n\r\n");
 	REQUIRE(resp.substr(hdr_end + 4) == "secret");
@@ -125,7 +139,7 @@ TEST_CASE(
 TEST_CASE(
 	"basic_auth: base64 credential without colon returns 401") {
 	ensure_auth_server();
-	auto resp = http_get_on(g_auth_port, "/protected", "Authorization: Basic bm9jb2xvbg==\r\n");
+	auto resp = http_get_on(g_auth_port, "/protected", basic_auth_header("nocolon"));
 	REQUIRE(resp.starts_with("HTTP/1.1 401"));
 }
 
@@ -163,16 +177,17 @@ TEST_CASE(
 				std::string{realm}));
 		router.get("/", [](conflux::http::OwnedRequest const &) { return conflux::http::Response::text("secret"); });
 		ScopedTestServer server{mw_config(), std::move(router)};
-		for (std::string_view const headers:
-			 {"",
-			  "Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\nAuthorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n",
-			  "Authorization: Basic bm9jb2xvbg==\r\n",
-			  "Authorization: Basic YmFkOmNyZWRz\r\n"}) {
+		auto const valid_header = basic_auth_header("testuser:testpass");
+		for (auto const &headers:
+			 {std::string{},
+			  valid_header + valid_header,
+			  basic_auth_header("nocolon"),
+			  basic_auth_header("bad:creds")}) {
 			auto const response = http_get_on(server.port(), "/", headers);
 			REQUIRE(response.starts_with("HTTP/1.1 401"));
 			CHECK(extract_header(response, "WWW-Authenticate") == expected);
 		}
-		auto const response = http_get_on(server.port(), "/", "Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n");
+		auto const response = http_get_on(server.port(), "/", valid_header);
 		CHECK(response.starts_with("HTTP/1.1 200 OK"));
 		auto const header_end = response.find("\r\n\r\n");
 		REQUIRE(header_end != std::string::npos);
@@ -232,7 +247,7 @@ TEST_CASE(
 	req.method = "GET";
 	req.path = "/";
 	req.remote_addr = "127.0.0.1";
-	req.headers.emplace_back("Authorization", "Basic YmFkOmNyZWRz");
+	req.headers.emplace_back("Authorization", basic_auth_value("bad:creds"));
 
 	auto first = router.dispatch(req);
 	REQUIRE(first.status == 401);
@@ -267,10 +282,10 @@ TEST_CASE(
 		port = start_mw_server(mw_config(), std::move(router));
 	});
 
-	auto first = http_get_on(port, "/", "Authorization: Basic YmFkOmNyZWRz\r\n");
+	auto first = http_get_on(port, "/", basic_auth_header("bad:creds"));
 	REQUIRE(first.starts_with("HTTP/1.1 401"));
 	auto const before = calls.load();
-	auto second = http_get_on(port, "/", "Authorization: Basic YmFkOmNyZWRz\r\n");
+	auto second = http_get_on(port, "/", basic_auth_header("bad:creds"));
 	REQUIRE(second.starts_with("HTTP/1.1 429"));
 	CHECK(calls.load() == before);
 }
@@ -300,7 +315,7 @@ TEST_CASE(
 
 	CHECK(router.dispatch(req).status == 401);
 	CHECK(router.dispatch(req).status == 401);
-	req.headers.set("Authorization", "Basic dGVzdHVzZXI6dGVzdHBhc3M=");
+	req.headers.set("Authorization", basic_auth_value("testuser:testpass"));
 	auto valid = router.dispatch(req);
 	CHECK(valid.status == conflux::http::kHttpOk);
 	CHECK(calls == 1);
@@ -328,10 +343,10 @@ TEST_CASE(
 	req.method = "GET";
 	req.path = "/";
 	req.remote_addr = "127.0.0.1";
-	req.headers.set("Authorization", "Basic YmFkOmNyZWRz");
+	req.headers.set("Authorization", basic_auth_value("bad:creds"));
 
 	CHECK(router.dispatch(req).status == 401);
-	req.headers.set("Authorization", "Basic dGVzdHVzZXI6dGVzdHBhc3M=");
+	req.headers.set("Authorization", basic_auth_value("testuser:testpass"));
 	CHECK(router.dispatch(req).status == 429);
 	CHECK(calls == 1);
 }
@@ -358,12 +373,12 @@ TEST_CASE(
 	req.method = "GET";
 	req.path = "/";
 	req.remote_addr = "127.0.0.1";
-	req.headers.set("Authorization", "Basic YmFkOmNyZWRz");
+	req.headers.set("Authorization", basic_auth_value("bad:creds"));
 
 	CHECK(router.dispatch(req).status == 401);
-	req.headers.set("Authorization", "Basic dGVzdHVzZXI6dGVzdHBhc3M=");
+	req.headers.set("Authorization", basic_auth_value("testuser:testpass"));
 	CHECK(router.dispatch(req).status == conflux::http::kHttpOk);
-	req.headers.set("Authorization", "Basic YmFkOmNyZWRz");
+	req.headers.set("Authorization", basic_auth_value("bad:creds"));
 	CHECK(router.dispatch(req).status == 401);
 	CHECK(router.dispatch(req).status == 401);
 	CHECK(calls == 4);
@@ -372,7 +387,7 @@ TEST_CASE(
 TEST_CASE(
 	"basic_auth: lowercase scheme returns 200") {
 	ensure_auth_server();
-	auto resp = http_get_on(g_auth_port, "/protected", "Authorization: basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n");
+	auto resp = http_get_on(g_auth_port, "/protected", basic_auth_header("testuser:testpass", "basic"));
 	REQUIRE(resp.starts_with("HTTP/1.1 200 OK"));
 }
 
@@ -504,9 +519,10 @@ TEST_CASE(
 	"auth: duplicate Authorization fields are rejected regardless of order") {
 	ensure_auth_server();
 	ensure_bearer_server();
+	auto const basic = basic_auth_value("testuser:testpass");
 	for (auto const &[port, valid]: {
-			 std::pair{  g_auth_port, std::string_view{"Basic dGVzdHVzZXI6dGVzdHBhc3M="}},
-			 std::pair{g_bearer_port,         std::string_view{"Bearer valid-token-123"}}
+			 std::pair{  g_auth_port,                    std::string_view{basic}},
+			 std::pair{g_bearer_port, std::string_view{"Bearer valid-token-123"}}
     }) {
 		CHECK(http_get_on(port, "/protected", std::format("Authorization: {}\r\n", valid)).starts_with("HTTP/1.1 200"));
 		for (bool const valid_first: {false, true}) {
