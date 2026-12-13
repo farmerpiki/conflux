@@ -25,7 +25,7 @@ require_structure_guard_markers() {
 [[ -f cmake/ConfluxInstall.cmake ]] || fail "missing install/export CMake module"
 [[ -f cmake/ConfluxComponentValidation.cmake ]] || fail "missing component validation CMake module"
 [[ -f cmake/ConfluxCompilerProbes.cmake ]] || fail "missing compiler probes CMake module"
-[[ -f cmake/ConfluxCompilerWorkarounds.cmake ]] || fail "missing compiler workaround CMake module"
+[[ -f cmake/ConfluxToolchain.cmake ]] || fail "missing compiler baseline CMake module"
 [[ -f cmake/ConfluxModuleLibrary.cmake ]] || fail "missing module-library helper CMake module"
 [[ -f cmake/ConfluxOptionsTarget.cmake ]] || fail "missing options target CMake module"
 [[ -f cmake/ConfluxProviderSelection.cmake ]] || fail "missing provider selection CMake module"
@@ -113,7 +113,7 @@ grep -Eq '^project\(conflux VERSION [0-9]+\.[0-9]+\.[0-9]+ LANGUAGES CXX\)' CMak
     || fail "project() must declare the package version"
 require_structure_guard_markers <<'EOF'
 check_cmake_extraction_contracts|package-config structure guard must verify CMake extraction contracts
-compiler workaround must keep its Clang BMI motivation|package-config structure guard must keep compiler workaround motivations
+Clang builds must enforce the 23 minimum|package-config structure guard must verify the Clang version floor
 check_install_and_dependency_contracts|package-config structure guard must verify install and dependency contracts
 JSONTestSuite fetch must allow an upstream branch or caller-selected revision|package-config structure guard must keep JSONTestSuite revision selection validation
 check_package_metadata_generator_contract|package-config structure guard must verify package metadata generator validation

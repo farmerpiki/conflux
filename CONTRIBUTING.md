@@ -40,7 +40,7 @@ disk cost bounded.
 
 ## clangd and editor diagnostics
 
-Every preset enables `CMAKE_EXPORT_COMPILE_COMMANDS`; point clangd 21 at the
+Every preset enables `CMAKE_EXPORT_COMPILE_COMMANDS`. Point clangd 23 at the
 selected build directory, for example:
 
 ```sh

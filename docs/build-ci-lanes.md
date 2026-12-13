@@ -36,8 +36,8 @@ preset:
 For a normal package-oriented configure, prefer `cmake --preset core`,
 `cmake --preset json`, `cmake --preset http-api`, `cmake --preset web-server`,
 or `cmake --preset full`. For library development, use the explicit compiler
-presets below. Both public interface modes require C++26. GCC builds require
-GCC 16.2+, and module builds also support Clang 21+. GitHub CI uses rolling
+presets below. Both public interface modes require C++26, with Clang 23+ or
+GCC 16.2+ as the compiler baseline. GitHub CI uses rolling
 compiler packages in its Docker image. Release evidence records the
 exact compiler and CMake/Ninja versions tested, with CMake 4.2+ as its current
 baseline. See [the dependency inventory](#dependency-version-inventory)
@@ -115,7 +115,7 @@ Use:
 scripts/run-coverage.sh
 ```
 
-The `coverage-clang-libcxx` preset is an unsanitized, non-LTO Clang 21 build
+The `coverage-clang-libcxx` preset is an unsanitized, non-LTO Clang 23+ build
 with source-based coverage instrumentation. The runner builds the lane, runs
 CTest with collision-safe raw profile names, merges them with `llvm-profdata`,
 and writes both a text summary and an HTML report below
@@ -159,7 +159,7 @@ ctest --test-dir <build-dir> -R build/optimized-presets --output-on-failure
 
 The guard checks that release/PGO presets stay unsanitized, keep tests and
 benchmarks enabled for smoke coverage, use explicit LTO mode where LTO is on,
-and use deterministic PGO profile paths. Clang 21 release presets use ThinLTO
+and use deterministic PGO profile paths. Clang release presets use ThinLTO
 because `-flto=auto` is GCC-specific and because ThinLTO keeps module-heavy
 optimized builds more tractable. For GCC, `release-gcc-stdcxx` configures the
 no-LTO lane and `release-gcc16-stdcxx` configures the LTO lane.
@@ -355,11 +355,6 @@ XXH3 became stable in [xxHash 0.8.0](https://github.com/Cyan4973/xxHash/releases
 The [libpq pipeline API](https://www.postgresql.org/docs/14/libpq-pipeline-mode.html)
 was introduced in version 14; this client-library requirement does not impose the
 same server-version floor.
-
-Clang 22 module builds use full BMIs to avoid the known
-[allocation lookup bug](https://github.com/llvm/llvm-project/issues/184957).
-This compiler workaround is limited to Clang 22; newer compilers retain their
-default BMI behavior.
 
 Developer presets select `clang++` or `g++` from PATH. CMake caches the compiler
 for an existing build tree; use `cmake --fresh --preset <preset>` after an upgrade.

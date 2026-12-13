@@ -4,8 +4,8 @@ The first preview is scoped to package consumption and build evidence in this
 repository.
 
 - Runtime and benchmark evidence live in separate release artifacts.
-- C++26 is required in both interface modes. GCC requires 16.2 or newer, and
-  module builds also support Clang 21 or newer. Release evidence records the
+- C++26 is required in both interface modes, with Clang 23+ or GCC 16.2+ as the
+  compiler baseline. Release evidence records the
   compiler versions checked with CMake 4.2+ and Ninja. Reflection and
   standard SIMD depend on compiler and standard-library capability probes.
 - Runtime-facing components require a host that can configure and run against

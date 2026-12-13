@@ -2,8 +2,9 @@
 
 Conflux supports one public interface mode per configured package. Configure,
 install, and consume header and module packages as separate lanes.
-Both modes require C++26 and GCC 16.2 or newer when using GCC. The exported
-CMake targets propagate the C++26 requirement to consumers.
+Both modes require C++26, with Clang 23+ or GCC 16.2+ as the compiler
+baseline. The exported CMake targets propagate the C++26 requirement to
+consumers.
 
 ## Module Interface
 
@@ -11,7 +12,7 @@ CMake targets propagate the C++26 requirement to consumers.
 the preview. It uses C++ module imports and remains toolchain-sensitive: use the
 checked compiler/CMake presets, and expect strict configure failures when the
 selected toolchain cannot provide the required module support. Module mode accepts
-GCC 16.2+ and Clang 21+ without a compiler upper bound.
+Clang 23+ and GCC 16.2+ without a compiler upper bound.
 CMake 4.2+ and Ninja are the release evidence baseline. Newer versions are
 accepted when their required module and library features work; the release
 evidence manifest records the exact versions tested.

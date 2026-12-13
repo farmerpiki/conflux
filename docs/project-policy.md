@@ -53,7 +53,7 @@ Expected handling policy for a release branch:
 
 Conflux requires C++26 across source builds and installed packages. A single
 baseline lets the runtime, generated headers, and downstream consumers use the
-same language mode. GCC builds require GCC 16.2 or newer.
+same language mode. The compiler minimums are Clang 23 and GCC 16.2.
 
 Policy:
 
@@ -112,12 +112,12 @@ accepted without a configure-time maximum; evidence records those actually teste
 
 | Preset family | Expected compiler for the preview | Standard library | Current role |
 |---|---|---|---|
-| `debug-clang-libcxx`, `release-clang-libcxx`, `tsan-clang-libcxx` | Clang 21+ through `clang++` | libc++ | primary Clang lane; ThinLTO release coverage |
-| `debug-clang-stdcxx`, `release-clang-stdcxx`, `fuzz-clang-stdcxx` | Clang 21+ through `clang++` | libstdc++ | parser/fuzz and mixed-stdlib coverage |
+| `debug-clang-libcxx`, `release-clang-libcxx`, `tsan-clang-libcxx` | Clang 23+ through `clang++` | libc++ | primary Clang lane; ThinLTO release coverage |
+| `debug-clang-stdcxx`, `release-clang-stdcxx`, `fuzz-clang-stdcxx` | Clang 23+ through `clang++` | libstdc++ | parser/fuzz and mixed-stdlib coverage |
 | `debug-gcc-stdcxx`, `release-gcc-stdcxx` | GCC 16.2+ through `g++` | libstdc++ | GCC lane with a no-LTO release preset |
 | `debug-gcc16-stdcxx`, `release-gcc16-stdcxx` | GCC 16.2+ through `g++-16` | libstdc++ | versioned GCC installation and LTO coverage |
 | `debug-p2996-gcc`, `release-p2996-gcc` | GCC 16.2+ through `g++-16` with `-freflection` | libstdc++ | experimental JSON reflection lane |
-| `debug-p2996-clang` | local P2996 Clang through `clang++` with reflection enabled | libc++ | experimental JSON reflection compatibility lane |
+| `debug-p2996-clang` | local P2996-capable Clang 23+ through `clang++` with reflection enabled | libc++ | experimental JSON reflection compatibility lane |
 
 A compiler is not considered supported merely because it accepts the language
 mode. It must configure through one of the presets, build the relevant target

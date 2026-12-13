@@ -20,9 +20,9 @@ compatibility clutter or fixes an incorrect contract.
   the project files allow it, but they are not part of the release support
   contract until a green evidence lane is recorded for them.
 - C++26 for source builds and installed packages, including generated headers.
-- GCC 16.2 or newer when using GCC. Module builds also support Clang 21 or
-  newer. Use the matching standard-library development files. Reflection and
-  standard SIMD still depend on their respective compiler and library probes.
+- Clang 23 or newer, or GCC 16.2 or newer. Use the matching standard-library
+  development files. Reflection and standard SIMD depend on their respective
+  compiler and library probes.
 
 Optional protocol, storage, and runtime-facing features are enabled when their
 libraries are available or selected by the feature bundle, including `liburing`,

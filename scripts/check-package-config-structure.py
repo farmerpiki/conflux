@@ -1411,7 +1411,6 @@ def check_cmake_extraction_contracts() -> None:
             "ConfluxUringProbes.cmake": "missing io_uring probe CMake module include",
             "ConfluxCompilerProbes.cmake": "missing compiler probes CMake module include",
             "ConfluxOptionsTarget.cmake": "missing options target CMake module include",
-            "ConfluxCompilerWorkarounds.cmake": "missing compiler workaround CMake module include",
             "ConfluxModuleLibrary.cmake": "missing module-library helper CMake module include",
             "ConfluxComponentValidation.cmake": "missing component validation CMake module include",
         },
@@ -1467,6 +1466,7 @@ def check_cmake_extraction_contracts() -> None:
         },
         "cmake/ConfluxToolchain.cmake": {
             "CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16.2": "GCC builds must enforce the 16.2 minimum",
+            "CMAKE_CXX_COMPILER_VERSION VERSION_LESS 23": "Clang builds must enforce the 23 minimum",
             '"cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES': "the shared compiler baseline must require C++26 support",
         },
         "cmake/conflux-config.cmake.in": {
@@ -1477,9 +1477,6 @@ def check_cmake_extraction_contracts() -> None:
         },
         "cmake/ConfluxInterfaceMode.cmake": {
             "target_compile_features(conflux_headers INTERFACE cxx_std_26)": "generated headers must propagate the C++26 minimum",
-        },
-        "cmake/ConfluxCompilerWorkarounds.cmake": {
-            "LLVM #184957": "compiler workaround must keep its Clang BMI motivation",
         },
         "cmake/components/CryptoTargets.cmake": {
             'conflux_apply_aesni_source_options("${CONFLUX_SRC_ROOT}/crypto_aesni.cxx")': "crypto AES-NI source options must stay source-file scoped through the SIMD helper",
@@ -1506,8 +1503,6 @@ def check_cmake_extraction_contracts() -> None:
             "add_library(conflux_options INTERFACE)": "conflux_options target definition must live in ConfluxOptionsTarget.cmake",
             "function(conflux_add_module_library target)": "module-library helper must live in ConfluxModuleLibrary.cmake",
             "set(CONFLUX_HTTP_ROUTER_STACK_REQUESTED": "HTTP stack request derivation must live in ConfluxComponentValidation.cmake",
-            'set_source_files_properties("${CONFLUX_SRC_ROOT}/template_impl.cxx': "template compiler workaround must live in ConfluxCompilerWorkarounds.cmake",
-            'set_source_files_properties("${CONFLUX_SRC_ROOT}/net/http_server_send.cxx': "HTTP server compiler workaround must live in ConfluxCompilerWorkarounds.cmake",
         },
         "tests/CMakeLists.txt": {
             "set_target_properties(conflux_http_facade_tests PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)": "HTTP facade GCC LTO fallback must not disable IPO for the whole test target",

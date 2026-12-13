@@ -9,7 +9,7 @@ bundle, or security-sensitive surface is added.
 
 | Gate | Evidence to attach before tagging | Notes |
 |---|---|---|
-| Compiler lanes | Preset name, compiler version, CMake/Ninja version, full configure/build/test log path | Cover C++26 with Clang 21+ and GCC 16.2+ unless the release notes narrow the preview. |
+| Compiler lanes | Preset name, compiler version, CMake/Ninja version, full configure/build/test log path | Cover C++26 with Clang 23+ and GCC 16.2+ unless the release notes narrow the preview. |
 | Runtime preflight | Host kernel/container notes and `io_uring_queue_init*` success/failure | Capability probes matter more than kernel version strings. |
 | Tests | `ctest` command, preset, result summary | Use `scripts/run-ctest.sh` where possible. |
 | Sanitizers / fuzz | Sanitizer preset logs and parser-facing fuzz/security corpus result | Required when HTTP parser, JSON parser, URL/form decoding, multipart parsing, or WebSocket framing changed. |

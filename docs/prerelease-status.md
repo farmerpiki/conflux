@@ -48,8 +48,8 @@ compiler presets. The project files may accept older CMake versions for local
 experiments, but older versions are not supported unless a green
 configure/build/package smoke lane is attached to the release evidence.
 
-C++26 is the source and package baseline. GCC requires version 16.2 or newer,
-and module builds also support Clang 21 or newer. Release evidence records the
+C++26 is the source and package baseline. The compiler minimums are Clang 23
+and GCC 16.2. Release evidence records the
 compiler versions that passed feature checks and builds. GCC has separate
 LTO and no-LTO release presets, and reflection remains opt-in.
 

@@ -84,6 +84,7 @@ STD_HEADER_BY_TOKEN: dict[str, set[str]] = {
     "atomic": {"atomic"},
     "bad_alloc": {"new"},
     "barrier": {"barrier"},
+    "binary_semaphore": {"semaphore"},
     "bit_cast": {"bit"},
     "byte": {"cstddef"},
     "chrono": {"chrono"},
@@ -156,6 +157,7 @@ STD_HEADER_BY_TOKEN: dict[str, set[str]] = {
     "string": {"string"},
     "string_view": {"string_view"},
     "system_error": {"system_error"},
+    "this_thread": {"thread"},
     "thread": {"thread"},
     "to_chars": {"charconv"},
     "tuple": {"tuple"},
@@ -363,6 +365,8 @@ def import_to_include(import_name: str, owner_module: str | None = None) -> str 
 
 def infer_standard_headers(text: str, uses_std_compat: bool) -> list[str]:
     headers: set[str] = set()
+    if re.search(r"\bco_(?:await|return|yield)\b", text):
+        headers.add("coroutine")
     seen_tokens = set(STD_TOKEN_RE.findall(text)) | {m.group("name") for m in BARE_STD_TOKEN_RE.finditer(text)}
     unknown_std_tokens: set[str] = set()
     for token in seen_tokens:
