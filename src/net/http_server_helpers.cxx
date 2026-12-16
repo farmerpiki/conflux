@@ -13,9 +13,9 @@ import conflux.net.http.response;
 import conflux.net.http.json_string;
 import conflux.utils;
 
-using namespace std::string_view_literals;
-
 namespace conflux::http {
+
+using namespace std::string_view_literals;
 
 export [[nodiscard]] conflux::http::Response make_rejection_response(
 	conflux::http::HttpRejectReason reason) {

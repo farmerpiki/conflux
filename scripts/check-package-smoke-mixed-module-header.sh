@@ -52,4 +52,5 @@ rm -rf "$probe_dir" "$probe_log"
     --interface-mode MODULE_INTERFACE \
     --mixed-module-header-smoke \
     -- \
+    "-DCMAKE_CXX_FLAGS_RELEASE=-O0 -DNDEBUG" \
     -DCONFLUX_USE_IMPORT_STD=OFF

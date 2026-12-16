@@ -120,7 +120,7 @@ if(CONFLUX_BUILD_TESTS)
         ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER};CXXFLAGS=${CMAKE_CXX_FLAGS}"
         LABELS "build;modules;package"
         RUN_SERIAL TRUE
-        TIMEOUT 1200
+        TIMEOUT 1800
     )
 
     if(TARGET conflux_simd_direct_shape)

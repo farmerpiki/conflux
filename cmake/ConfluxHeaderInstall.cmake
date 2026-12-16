@@ -121,7 +121,6 @@ function(conflux_install_registered_public_headers)
                 conflux/net/http/json_string.hxx
                 conflux/net/http/native_json.hxx
                 conflux/net/http/parse_helpers.hxx
-                conflux/net/http/realtime.hxx
                 conflux/net/http/request.hxx
                 conflux/net/http/response.hxx
                 conflux/net/http/response_json.hxx
@@ -152,6 +151,10 @@ function(conflux_install_registered_public_headers)
                 conflux/utils.hxx)
             conflux_install_generated_header_file("${_support_header}")
         endforeach()
+        conflux_install_generated_header_component("net/http/realtime")
+        if(CONFLUX_HAS_TLS)
+            conflux_install_generated_header_file("conflux/openssl_raii.hxx")
+        endif()
     endif()
 
     get_property(_hpp_names GLOBAL PROPERTY CONFLUX_HEADER_PUBLIC_HPP_NAMES)

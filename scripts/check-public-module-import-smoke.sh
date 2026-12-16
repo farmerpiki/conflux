@@ -34,6 +34,7 @@ trap 'rm -rf "$base"' EXIT
     --interface-mode MODULE_INTERFACE \
     --public-module-import-smoke \
     -- \
+    "-DCMAKE_CXX_FLAGS_RELEASE=-O0 -DNDEBUG" \
     -DCONFLUX_USE_IMPORT_STD=OFF
 
 printf 'public-module-import-smoke: ok (%s, %s)\n' "$feature_set" "$components"
